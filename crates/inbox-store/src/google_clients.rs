@@ -121,6 +121,10 @@ impl Store {
         self.db.execute("INSERT INTO google_clients(id,name,hint,project,domain,credential,host,added_ms,client_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)", params![c.id, c.name, c.hint, c.project, c.domain, c.credential, c.host, c.added_ms, c.client_id])?;
         Ok(Ok(()))
     }
+    /// The account signs in with the Google client the build carries (inbox_api::GOOGLE_BUILT_IN).
+    pub fn on_built_in_client(&self, a: &str) -> Result<bool> {
+        Ok(self.db.query_row("SELECT config_path=?2 FROM google_accounts WHERE a=?1", params![a, inbox_api::GOOGLE_BUILT_IN], |r| r.get(0)).optional()?.unwrap_or(false))
+    }
     /// The client an account signs in with, by name (None: a configuration file).
     pub fn client_name_of(&self, a: &str) -> Result<Option<String>> {
         Ok(self.db.query_row("SELECT c.name FROM google_accounts g JOIN google_clients c ON g.config_path='client:'||c.id WHERE g.a=?1", [a], |r| r.get(0)).optional()?)

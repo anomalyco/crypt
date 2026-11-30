@@ -47,6 +47,10 @@ pub struct SmtpServer {
     pub port: u16,
     pub tls: Tls,
 }
+/// `oauth_config` naming the Google client this build of Crypt carries (Anomaly's, set when it is
+/// compiled; `google_built_in()` says whether there is one) instead of a configuration file's
+/// path. An account signed in with it keeps this as its client, and signs in again with it.
+pub const GOOGLE_BUILT_IN: &str = "builtin:google";
 /// Only the configuration path is persisted; the client secret is read on demand.
 #[derive(Serialize, Deserialize)]
 pub struct GoogleInput {
@@ -367,10 +371,14 @@ pub struct Account {
     /// None while syncing works. Some while it fails: say what is true ("Offline since 9:40",
     /// "Sign in again", "Trying again at 9:52") instead of "Retrying in a moment".
     pub trouble: Option<Trouble>,
-    /// The Google client it signs in with, by name (None: the configuration file's client).
+    /// The Google client it signs in with, by name (None: the configuration file's client, or
+    /// the one Crypt carries when google_built_in).
     /// Trouble reasons "clientInvalid", "clientDeleted", "clientDisabled", "clientNotFound"
     /// are this client's to fix: say its name.
     pub google_client: Option<String>,
+    /// Signed in with the Google client this build of Crypt carries (GOOGLE_BUILT_IN).
+    #[serde(default)]
+    pub google_built_in: bool,
     /// Round 13: the Microsoft registration it signs in with, by name ("Inbox" for the one Inbox
     /// carries); None for other accounts. A Microsoft account's kind is "microsoft" (was
     /// "imap").

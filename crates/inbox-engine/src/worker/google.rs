@@ -77,9 +77,17 @@ pub(super) fn remove_client_secret(dir: &Path, handle: &str, host: &str, fixture
 }
 impl Worker {
     /// An account's or a sign-in's client: 'client:<id>' is one the person added (its text in
-    /// the credential store), anything else a configuration file's path.
+    /// the credential store), GOOGLE_BUILT_IN the one this build carries, anything else a
+    /// configuration file's path.
     pub(super) fn client_config(&self, config: &str) -> Result<source_gmail::oauth::ClientConfig> {
         use inbox_store::google_clients::CLIENT_PREFIX;
+        if config == crate::api::GOOGLE_BUILT_IN {
+            // A build without one (an account added by a build that had it): as a client
+            // removed, the person chooses another.
+            return source_gmail::oauth::built_in()
+                .map(|_| source_gmail::oauth::ClientConfig::BuiltIn)
+                .ok_or(Fault::Provider(s::ProviderFailure::local(s::FailureKind::Permission, "clientRemoved")));
+        }
         match config.strip_prefix(CLIENT_PREFIX) {
             Some(id) => {
                 // A client removed meanwhile (only possible with no account on it): sign in again.
@@ -393,8 +401,9 @@ impl Worker {
         if input.api_base.is_some() {
             input.api_base = Some(endpoints.origin());
         }
-        // A configuration file by its full path; a person's own client as 'client:<id>'.
-        let own = input.oauth_config.to_str().is_some_and(|p| p.starts_with(inbox_store::google_clients::CLIENT_PREFIX));
+        // A configuration file by its full path; a person's own client as 'client:<id>'; the one
+        // this build carries as GOOGLE_BUILT_IN.
+        let own = input.oauth_config.to_str().is_some_and(|p| p.starts_with(inbox_store::google_clients::CLIENT_PREFIX) || p == crate::api::GOOGLE_BUILT_IN);
         if !own {
             input.oauth_config = input
                 .oauth_config

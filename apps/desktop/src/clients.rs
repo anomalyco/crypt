@@ -1,6 +1,8 @@
-//! Google sign-in clients the person brought themselves: there's no app-wide client, so each
-//! Google account signs in through a client its owner made (a Desktop app client with the Gmail
-//! API enabled), and an organisation that blocks outside clients gets one of its own.
+//! Google sign-in clients the person brought themselves: each Google account signs in through a
+//! client its owner made (a Desktop app client with the Gmail API enabled), and an organisation
+//! that blocks outside clients gets one of its own. A build that carries Anomaly's own client
+//! (the engine's google_built_in()) lists it first, as BUILT_IN, and adding a Gmail account
+//! signs in with it unless the person picks one of theirs.
 //!
 //! The engine keeps them (round 8: AddGoogleClient, ListGoogleClients, Rename, Remove, Check; the
 //! ID and secret in the system credential store, never given back; each account's client by
@@ -19,6 +21,8 @@ use std::path::{Path, PathBuf};
 pub const CONSOLE: &str = "https://console.cloud.google.com/auth/clients/create";
 /// The key of the development client (a configuration file, not one of the engine's).
 pub const LEGACY: &str = "@development";
+/// The key of the client this build carries (the engine's GoogleInput.oauth_config for it).
+pub const BUILT_IN: &str = inbox_api::GOOGLE_BUILT_IN;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GoogleClient {
@@ -32,6 +36,8 @@ pub struct GoogleClient {
     /// Accounts signed in with it, by name.
     pub accounts: Vec<String>,
     pub legacy: bool,
+    /// The client this build carries (BUILT_IN): nothing of it to copy, rename or remove.
+    pub built_in: bool,
 }
 
 #[derive(Default)]
@@ -65,9 +71,10 @@ impl Clients {
     }
 
     /// The engine's list, with the development client (if this computer has one) first; its
-    /// accounts are the Google accounts that name no client.
-    pub fn replace(&mut self, engine: &[inbox_api::GoogleClient], legacy_accounts: Vec<String>) {
-        let mut list: Vec<GoogleClient> = engine.iter().map(|c| GoogleClient { id: c.id.clone(), name: c.name.clone(), hint: c.client_hint.clone(), project: c.project.clone(), accounts: c.accounts.clone(), legacy: false }).collect();
+    /// accounts are the Google accounts that name no client. Before both, the client this build
+    /// carries, if it carries one, with the accounts signed in with it.
+    pub fn replace(&mut self, engine: &[inbox_api::GoogleClient], legacy_accounts: Vec<String>, built_in_accounts: Vec<String>) {
+        let mut list: Vec<GoogleClient> = engine.iter().map(|c| GoogleClient { id: c.id.clone(), name: c.name.clone(), hint: c.client_hint.clone(), project: c.project.clone(), accounts: c.accounts.clone(), legacy: false, built_in: false }).collect();
         // A named client made from this computer's configuration file (the engine's round 9
         // does that for accounts connected with one): its whole ID is the file's, recognised by
         // the engine's shortened form ("1234567890-abcd…wxyz"), until the engine gives it.
@@ -79,7 +86,10 @@ impl Clients {
             }
         }
         if self.legacy.is_some() {
-            list.insert(0, GoogleClient { id: LEGACY.to_owned(), name: "Development client".to_owned(), hint: String::new(), project: String::new(), accounts: legacy_accounts, legacy: true });
+            list.insert(0, GoogleClient { id: LEGACY.to_owned(), name: "Development client".to_owned(), hint: String::new(), project: String::new(), accounts: legacy_accounts, legacy: true, built_in: false });
+        }
+        if crate::mailer::google_built_in() {
+            list.insert(0, GoogleClient { id: BUILT_IN.to_owned(), name: "Crypt's Google client".to_owned(), hint: String::new(), project: String::new(), accounts: built_in_accounts, legacy: false, built_in: true });
         }
         self.list = list;
         self.asked = true;
@@ -89,7 +99,7 @@ impl Clients {
     /// A client just added: listed at once (the engine's list follows).
     pub fn added(&mut self, c: &inbox_api::GoogleClient, whole: &str) {
         if !self.list.iter().any(|x| x.id == c.id) {
-            self.list.push(GoogleClient { id: c.id.clone(), name: c.name.clone(), hint: c.client_hint.clone(), project: c.project.clone(), accounts: c.accounts.clone(), legacy: false });
+            self.list.push(GoogleClient { id: c.id.clone(), name: c.name.clone(), hint: c.client_hint.clone(), project: c.project.clone(), accounts: c.accounts.clone(), legacy: false, built_in: false });
         }
         self.whole.retain(|(id, _)| *id != c.id);
         self.whole.push((c.id.clone(), whole.to_owned()));
@@ -105,11 +115,14 @@ impl Clients {
         self.whole.iter().find(|(x, _)| x == id).map(|(_, w)| w.as_str())
     }
 
-    /// The client an account signs in with: the one it names, else (none named) the
-    /// development client.
+    /// The client an account signs in with: the one this build carries, else the one it names,
+    /// else (none named) the development client.
     pub fn client_of(&self, a: &inbox_api::Account) -> Option<&GoogleClient> {
+        if a.google_built_in {
+            return self.list.iter().find(|x| x.built_in);
+        }
         match &a.google_client {
-            Some(name) => self.list.iter().find(|x| !x.legacy && x.name == *name),
+            Some(name) => self.list.iter().find(|x| !x.legacy && !x.built_in && x.name == *name),
             None => self.list.iter().find(|x| x.legacy),
         }
     }

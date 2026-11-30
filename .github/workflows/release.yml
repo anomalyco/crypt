@@ -110,7 +110,12 @@ jobs:
       - uses: *checkout
         with: *source
       - uses: ./.github/actions/toolchain
+      # The Google client Crypt signs Gmail accounts in with: public build inputs, like the update key.
+      # A Desktop-app client's secret ships in every binary; empty values mean no built-in client.
       - run: CARGO_BUILD_JOBS=$(sysctl -n hw.logicalcpu) scripts/bundle-mac.sh --unsigned
+        env: &google-client
+          CRYPT_GOOGLE_CLIENT_ID: ${{ vars.CRYPT_GOOGLE_CLIENT_ID }}
+          CRYPT_GOOGLE_CLIENT_SECRET: ${{ vars.CRYPT_GOOGLE_CLIENT_SECRET }}
       - id: upload
         uses: &upload actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -197,7 +202,7 @@ jobs:
       - uses: *checkout
         with: *source
       - uses: ./.github/actions/toolchain
-      - env: {ARCH: '${{ matrix.arch }}'}
+      - env: {ARCH: '${{ matrix.arch }}', CRYPT_GOOGLE_CLIENT_ID: '${{ vars.CRYPT_GOOGLE_CLIENT_ID }}', CRYPT_GOOGLE_CLIENT_SECRET: '${{ vars.CRYPT_GOOGLE_CLIENT_SECRET }}'}
         run: |
           bash scripts/bundle-linux.sh
           mkdir "$RUNNER_TEMP/dist"
@@ -224,6 +229,7 @@ jobs:
         with: *source
       - uses: ./.github/actions/toolchain
       - run: cargo build --locked --release --no-default-features -p inbox-desktop -p inboxctl
+        env: *google-client
       - id: upload
         uses: *upload
         with:

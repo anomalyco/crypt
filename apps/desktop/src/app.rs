@@ -1604,8 +1604,10 @@ impl App {
         match ask {
             ClientAsk::List => {
                 if let Ok(Answer::GoogleClients(list)) = result {
-                    let legacy_accounts = self.mail.directory().accounts.iter().filter(|a| a.info.kind == "google" && a.google_client.is_none()).map(|a| a.info.name.clone()).collect();
-                    self.accounts.clients.replace(&list, legacy_accounts);
+                    let google = || self.mail.directory().accounts.iter().filter(|a| a.info.kind == "google");
+                    let legacy_accounts = google().filter(|a| a.google_client.is_none() && !a.google_built_in).map(|a| a.info.name.clone()).collect();
+                    let built_in_accounts = google().filter(|a| a.google_built_in).map(|a| a.info.name.clone()).collect();
+                    self.accounts.clients.replace(&list, legacy_accounts, built_in_accounts);
                 }
             }
             ClientAsk::Add { whole } => {
@@ -1988,10 +1990,11 @@ impl App {
     /// The engine's answer to Continue: the step it leads to, filled in.
     fn apply_discovery(&mut self, d: crate::accounts::Discovery) {
         use crate::accounts::{Kind, Provider, Step};
-        // The client that fits this address (one an account at its domain uses, else the
-        // newest); with none, Google's step asks for one first.
+        // The client this build carries, when it carries one: no step asks for a client (the
+        // person's own stay under Change). Else the client that fits this address (one an account
+        // at its domain uses, else the newest); with none, Google's step asks for one first.
         self.load_clients();
-        let fit = self.accounts.fits.as_ref().and_then(|f| f.first().cloned()).or_else(|| self.accounts.clients.legacy_config().map(|_| crate::clients::LEGACY.to_owned()));
+        let fit = self.accounts.clients.by_id(crate::clients::BUILT_IN).map(|c| c.id.clone()).or_else(|| self.accounts.fits.as_ref().and_then(|f| f.first().cloned())).or_else(|| self.accounts.clients.legacy_config().map(|_| crate::clients::LEGACY.to_owned()));
         if matches!(d.provider, crate::accounts::Provider::Microsoft)
             && let Some(app) = crate::microsoft::built_in_for(self.accounts.form.address.text.trim())
         {
@@ -2281,7 +2284,7 @@ impl App {
         // A wait on the person's own client called off: Google may have said "Access blocked"
         // on its own page (a consent screen in testing, this address not a test user), which
         // never comes back here; said, with the page to fix it.
-        let own = form.status == Status::Browser && form.client.as_deref().is_some_and(|c| c != crate::clients::LEGACY);
+        let own = form.status == Status::Browser && form.client.as_deref().is_some_and(|c| c != crate::clients::LEGACY && c != crate::clients::BUILT_IN);
         form.status = if own { Status::Failed(Fault::Provider(inbox_api::ProviderFailure { kind: inbox_api::FailureKind::Permission, status: None, reason: "notTestUser", domain: "google", retry_after: None })) } else { Status::Editing };
         form.redirect = TextEdit::new("");
         if let Some(request) = request {
@@ -3832,6 +3835,8 @@ impl App {
         // One of the person's own clients (the engine's), or the development client's file.
         let client = self.sign_in_client();
         let input = match client {
+            // The client this build carries: named to the engine as its configuration.
+            Some(c) if c == crate::clients::BUILT_IN => self.accounts.form.google_input(&taken, Some(std::path::Path::new(crate::clients::BUILT_IN)), base).map(AccountInput::Google),
             Some(c) if c != crate::clients::LEGACY => self.accounts.form.google_input(&taken, Some(std::path::Path::new("")), base).map(|g| AccountInput::GoogleClient(inbox_api::GoogleClientInput { name: g.name, client: c, api_base: g.api_base, paste: g.paste })),
             _ => {
                 let config = self.accounts.clients.legacy_config().map(std::path::Path::to_path_buf);
@@ -3874,7 +3879,7 @@ impl App {
         if !self.accounts.clients.asked {
             let legacy = self.google_config();
             self.accounts.clients.place(&self.profile.path, legacy);
-            self.accounts.clients.replace(&[], Vec::new());
+            self.accounts.clients.replace(&[], Vec::new(), Vec::new());
         }
         self.list_clients();
     }

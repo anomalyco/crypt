@@ -107,6 +107,8 @@ pub fn check() {
         println!("profile schema {} (oldest readable profile: whatever its own oldest reader says)", crate::mailer::SCHEMA);
         let refused = if unsigned(why) { "won't open it" } else { "won't open it without INBOX_PROFILE, RUNE_DIRS_ROOT or a headless option" };
         println!("real profile: {} ({why})", if may { "may open it" } else { refused });
+        // Which Google client adding a Gmail account signs in with (never its ID or secret).
+        println!("Google client: {}", if crate::mailer::google_built_in() { "built in" } else { "none (each person adds their own)" });
         println!("test mode: {}", if crate::mailer::LAB { "yes (a development build: test profiles, INBOX_PROFILE, RUNE_DIRS_ROOT, headless runs)" } else { "no (a release build: its own profile only)" });
         std::process::exit(0);
     }

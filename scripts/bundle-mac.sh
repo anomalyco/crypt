@@ -98,8 +98,14 @@ case "$source_mode" in
         # provenance, check the synced checkout's actual Git tree before compiling.
         tree=$(git rev-parse 'HEAD^{tree}')
         case "$stamp" in *-dirty) tree=dirty ;; esac
+        # Anomaly's Google client is compiled in from these two (inbox --version names it). A local
+        # build inherits them; the Studio's gets them only when they are set here.
+        google=()
+        for name in CRYPT_GOOGLE_CLIENT_ID CRYPT_GOOGLE_CLIENT_SECRET; do
+            [ -z "${!name:-}" ] || google+=(-e "$name=${!name}")
+        done
         # shellcheck disable=SC2016 # Expand HOME/PATH and argv on the Studio.
-        ferry run anomastudio --cwd "$remote" -- /bin/sh -c '
+        ferry run anomastudio --cwd "$remote" ${google[@]+"${google[@]}"} -- /bin/sh -c '
             set -eu
             export PATH="$HOME/.cargo/bin:$PATH" MACOSX_DEPLOYMENT_TARGET="$1"
             if [ "$2" != dirty ]; then (

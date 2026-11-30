@@ -32,6 +32,10 @@ fn google(p: &Plan, g: &PlanGoogle) {
         }
         return;
     }
+    if g.config == inbox_engine::GOOGLE_BUILT_IN {
+        println!("  client: the one Crypt carries: nothing to adopt");
+        return;
+    }
     println!("  client: configuration file {}", g.config);
     if g.needs_auth {
         println!("  adoption: none until the account signs in again (it needs to)");

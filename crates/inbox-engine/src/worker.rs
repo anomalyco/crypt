@@ -1900,8 +1900,13 @@ impl Worker {
             }
             Command::MoveGoogleAccount { account, client, paste } => {
                 let c = self.google_config(&account)?.ok_or(Fault::Invalid)?;
-                let to = self.store.google_client(&client)?.ok_or(Fault::Stale)?;
-                self.google_auth(id, GoogleInput { name: c.name, api_base: c.base, oauth_config: format!("{}{}", inbox_store::google_clients::CLIENT_PREFIX, to.id).into(), paste }, true, true)?;
+                // To the client this build carries, or to one of the person's own.
+                let to = if client == crate::api::GOOGLE_BUILT_IN {
+                    client
+                } else {
+                    format!("{}{}", inbox_store::google_clients::CLIENT_PREFIX, self.store.google_client(&client)?.ok_or(Fault::Stale)?.id)
+                };
+                self.google_auth(id, GoogleInput { name: c.name, api_base: c.base, oauth_config: to.into(), paste }, true, true)?;
                 return Ok(());
             }
             Command::AddGoogleClient { name, source, domain, api_base } => match self.begin_client(id, Some((name, domain)), ClientToCheck::New(source), api_base)? {

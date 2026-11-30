@@ -415,6 +415,7 @@ pub(super) fn directory(store: &Store, revision: u64, meta: &Meta) -> Result<Dir
                 client_adoption: store.adoption(&info.id)?.filter(|a| a.state != "done").map(|a| crate::api::ClientAdoption { trying: a.state == "trying", reason: a.reason, tries: a.tries.clamp(0, u32::MAX as i64) as u32 }),
                 old_grant: store.revoke_offer(&info.id)?.map(|o| crate::api::OldGrant { client: o.old_config.strip_prefix(inbox_store::google_clients::CLIENT_PREFIX).and_then(|id| store.google_client(id).ok().flatten()).map(|c| c.name), since_ms: o.at_ms }),
                 google_client: store.client_name_of(&info.id)?,
+                google_built_in: store.on_built_in_client(&info.id)?,
                 microsoft_registration,
                 pending_changes,
                 send_limit: store.send_limits(&info.id)?.map(|v| v.0),

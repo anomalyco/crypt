@@ -77,6 +77,12 @@ pub(crate) fn step_from(at_ms: i64, ok: bool, rows: Vec<inbox_store::identity::S
 pub fn microsoft_built_in() -> bool {
     source_gmail::microsoft::built_in(false).is_some()
 }
+/// Whether this build carries Anomaly's Google client (CRYPT_GOOGLE_CLIENT_ID and
+/// CRYPT_GOOGLE_CLIENT_SECRET when it was compiled): adding a Gmail account signs in with it
+/// (GoogleInput.oauth_config GOOGLE_BUILT_IN) and asks for no client.
+pub fn google_built_in() -> bool {
+    source_gmail::oauth::built_in().is_some()
+}
 /// The damage hook (inbox_api::state): the check marker in the running engine's profile, so the
 /// next start checks it even if this run ends at once.
 pub(crate) fn write_check_marker() {

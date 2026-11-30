@@ -506,14 +506,16 @@ fn clients_block<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, words_w: f3
             None => ms.push((app.clone(), vec![name])),
         }
     }
-    if c.list.is_empty() && ms.is_empty() {
+    // The client this build carries, only once an account signs in with it.
+    let google: Vec<&crate::clients::GoogleClient> = c.list.iter().filter(|x| !x.built_in || !x.accounts.is_empty()).collect();
+    if google.is_empty() && ms.is_empty() {
         return None;
     }
     // Accounts by name (as the engine lists them), shown by address.
     let label_of = |name: &str| mail.directory().accounts.iter().find(|a| a.info.name == name).and_then(|a| a.info.address.clone()).unwrap_or_else(|| name.to_owned());
     // One list of the ways the person's accounts sign in: Google clients and Microsoft app
     // registrations alike (round 17).
-    let mut block = col().key("client-rows").w_full().px(12.0).pt(8.0).gap(2.0).child(row().key("clients-head").w_full().px(12.0).pb(2.0).child(text(match (c.list.is_empty(), ms.is_empty()) { (false, true) => "Google clients", (true, false) => "Microsoft app registrations", _ => "Google clients and Microsoft app registrations" }).font(weight(ty::META, 560.0)).color(i.muted).role("heading")));
+    let mut block = col().key("client-rows").w_full().px(12.0).pt(8.0).gap(2.0).child(row().key("clients-head").w_full().px(12.0).pb(2.0).child(text(match (google.is_empty(), ms.is_empty()) { (false, true) => "Google clients", (true, false) => "Microsoft app registrations", _ => "Google clients and Microsoft app registrations" }).font(weight(ty::META, 560.0)).color(i.muted).role("heading")));
     for (app, users) in &ms {
         let using: Vec<String> = users.iter().map(|a| label_of(a)).collect();
         let used = crate::words::fill("Used by {accounts}", &[("accounts", &using.join(", "))]);
@@ -535,7 +537,7 @@ fn clients_block<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, words_w: f3
                 .children((!app.is_empty()).then(|| button::<S>(k, &format!("copy-ms-{app}"), if copied { "Copied" } else { "Copy ID" }, false, false, true, Action::CopyLink(app.clone())))),
         );
     }
-    for x in &c.list {
+    for x in google {
         let using: Vec<String> = x.accounts.iter().map(|a| label_of(a)).collect();
         let used = if using.is_empty() { "Not used".to_owned() } else { crate::words::fill("Used by {accounts}", &[("accounts", &using.join(", "))]) };
         let name_font = weight(ty::CONTROL, 520.0);
@@ -572,11 +574,11 @@ fn clients_block<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, words_w: f3
                 let copied = accounts.copied.as_deref() == Some(x.id.as_str());
                 acts = acts.child(button::<S>(k, &format!("copy-client-{}", x.id), if copied { "Copied" } else { "Copy ID" }, false, false, true, Action::CopyClientId(x.id.clone())));
             }
-            if !x.legacy {
+            if !x.legacy && !x.built_in {
                 acts = acts.child(button::<S>(k, &format!("rename-client-{}", x.id), "Rename", false, false, true, Action::StartClientRename(x.id.clone()))).child(button::<S>(k, &format!("remove-client-{}", x.id), "Remove", false, false, true, Action::RemoveClient(x.id.clone())));
             }
             r = r.child(acts);
-        } else if c.whole_id(&x.id).is_some() || !x.legacy {
+        } else if c.whole_id(&x.id).is_some() || !(x.legacy || x.built_in) {
             r = r.child(button::<S>(k, &format!("more-client-{}", x.id), "More", false, false, true, Action::ClientMore(x.id.clone())).label(crate::words::fill("More for {name}", &[("name", &x.name)])));
         }
         block = block.child(r);
@@ -1306,10 +1308,14 @@ fn client_choice<S: Host>(k: &Kit, accounts: &Accounts) -> Option<El> {
     // The client a person already has, named by what they know: the account that signs in with
     // it (a second address offered the first one's client, the configuration file's included).
     let used_by = x.and_then(|x| x.accounts.first()).cloned();
-    if used_by.is_none() && c.list.len() < 2 && !f.picking_client {
+    // The client this build carries is named with its Change even alone: the person's own client
+    // is under it.
+    let built_in = x.is_some_and(|x| x.built_in);
+    if used_by.is_none() && c.list.len() < 2 && !f.picking_client && !built_in {
         return None;
     }
     let words = match (x, &used_by) {
+        (Some(_), _) if built_in => "With Crypt's Google client".to_owned(),
         // Signing an account in again: its own client.
         (Some(x), _) if f.reauth.is_some() && x.legacy => "With its configuration file's client".to_owned(),
         (Some(x), _) if f.reauth.is_some() => crate::words::fill("With its client “{name}”", &[("name", &x.name)]),

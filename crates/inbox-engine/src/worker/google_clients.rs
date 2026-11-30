@@ -59,7 +59,8 @@ impl Worker {
     /// Never with sync off (inboxctl's other commands, check-migration): no keychain there.
     pub(super) fn adopt_file_clients(&mut self) {
         let Ok(accounts) = self.store.google_accounts() else { return };
-        for acc in accounts.into_iter().filter(|c| !c.config.starts_with(CLIENT_PREFIX)) {
+        // The client this build carries is no file: nothing to adopt.
+        for acc in accounts.into_iter().filter(|c| !c.config.starts_with(CLIENT_PREFIX) && c.config != crate::api::GOOGLE_BUILT_IN) {
             match self.adopt_file_client(&acc, None) {
                 Ok(client) => self.prove_adoption(&acc, client, None),
                 Err(why) => {
@@ -212,7 +213,7 @@ impl Worker {
     /// thread (a dialog may wait for the person), then the adoption as at start, with that token.
     pub(super) fn adopt_now(&mut self, id: u64, a: &str) -> Result<()> {
         let acc = self.google_config(a)?.ok_or(Fault::Invalid)?;
-        if acc.config.starts_with(CLIENT_PREFIX) {
+        if acc.config.starts_with(CLIENT_PREFIX) || acc.config == crate::api::GOOGLE_BUILT_IN {
             self.reply(id, Ok(Answer::Configured));
             return Ok(());
         }

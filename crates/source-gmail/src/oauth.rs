@@ -24,19 +24,34 @@ pub struct Config {
 }
 /// Where a sign-in client's id, secret and redirect come from (round 8): a KEY=VALUE file (tests,
 /// the development client), or the text of a client the person added, kept in the system
-/// credential store (the same three lines).
+/// credential store (the same three lines), or the client this build carries (built_in).
 #[derive(Clone)]
 pub enum ClientConfig {
     File(PathBuf),
     Stored(Arc<dyn http::Vault>),
+    BuiltIn,
 }
 impl ClientConfig {
     pub fn load(&self) -> Result<Config> {
         match self {
             Self::File(p) => Config::load(p),
             Self::Stored(v) => Config::parse(&v.load()?),
+            Self::BuiltIn => built_in().ok_or(Error::Protocol),
         }
     }
+}
+/// The Google client this build of Crypt carries, if any: Anomaly's "Desktop app" client, named
+/// when the build is compiled by CRYPT_GOOGLE_CLIENT_ID and CRYPT_GOOGLE_CLIENT_SECRET (both set
+/// and not empty; neither is ever in the repository). An installed app's secret ships inside it
+/// and Google doesn't treat it as confidential; PKCE is what protects the sign-in. It signs in on
+/// the same loopback address as a person's own client.
+pub fn built_in() -> Option<Config> {
+    let id = option_env!("CRYPT_GOOGLE_CLIENT_ID")?.trim();
+    let secret = option_env!("CRYPT_GOOGLE_CLIENT_SECRET")?.trim();
+    if id.is_empty() || secret.is_empty() || id.contains(char::is_whitespace) || secret.contains(char::is_whitespace) {
+        return None;
+    }
+    Some(Config { id: id.to_owned(), secret: Zeroizing::new(secret.to_owned()), redirect: Url::parse(LOOPBACK).ok()? })
 }
 /// The loopback address a person's own desktop client signs in on (desktop clients take any
 /// loopback port; the same one the development client registers).
@@ -783,4 +798,25 @@ fn is_denied(e: &Error) -> bool {
 /// An organisation's policy stopped it (Provider Permission "adminPolicy").
 fn is_blocked(e: &Error) -> bool {
     matches!(e, Error::Provider(p) if p.reason == "adminPolicy")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// The built-in client is the build's own: none unless CRYPT_GOOGLE_CLIENT_ID and
+    /// CRYPT_GOOGLE_CLIENT_SECRET were both set when it was compiled; then exactly those, on the
+    /// loopback every sign-in uses. (The gate runs it both ways, the second with fake values.)
+    #[test]
+    fn built_in_client_is_the_builds() {
+        let named = option_env!("CRYPT_GOOGLE_CLIENT_ID").zip(option_env!("CRYPT_GOOGLE_CLIENT_SECRET")).filter(|(i, s)| !i.trim().is_empty() && !s.trim().is_empty());
+        match (named, ClientConfig::BuiltIn.load()) {
+            (None, loaded) => assert!(loaded.is_err() && built_in().is_none()),
+            (Some((id, secret)), Ok(c)) => {
+                assert_eq!(c.id(), id.trim());
+                assert_eq!(c.secret.as_str(), secret.trim());
+                assert_eq!(c.redirect.as_str(), LOOPBACK);
+            }
+            (Some(_), Err(_)) => panic!("CRYPT_GOOGLE_CLIENT_ID and CRYPT_GOOGLE_CLIENT_SECRET are set but no client was built in"),
+        }
+    }
 }

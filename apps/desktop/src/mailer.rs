@@ -443,7 +443,7 @@ pub fn stop_service(profile: &std::path::Path, limit: Duration) -> bool {
 /// What is read from the profile's folder itself, with no engine: the app does this at launch and
 /// when the mail can't be opened. A browser has no folder.
 #[cfg(not(target_arch = "wasm32"))]
-pub use inbox_engine::{SCHEMA, check_profile, microsoft_built_in, profile_facts, start_failure};
+pub use inbox_engine::{SCHEMA, check_profile, google_built_in, microsoft_built_in, profile_facts, start_failure};
 #[cfg(target_arch = "wasm32")]
 mod nowhere {
     use inbox_api::{ProfileCheck, ProfileFacts, StartFailure};
@@ -458,6 +458,9 @@ mod nowhere {
         None
     }
     pub fn microsoft_built_in() -> bool {
+        false
+    }
+    pub fn google_built_in() -> bool {
         false
     }
 }
