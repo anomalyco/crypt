@@ -32,7 +32,7 @@ pub(super) async fn ms_access(c: &ImapAccount, dir: &Path, fixture: bool) -> Res
         && secrets::policy() == secrets::Policy::Write
     {
         let (d, key, host, file) = (dir.to_owned(), c.credential.clone(), c.host.clone(), c.file);
-        let wrote = tokio::task::spawn_blocking(move || secrets::open(&d, &key, &host, fixture, file).and_then(|v| v.put(&new)).map_err(|e| secrets::reason(&*e))).await;
+        let wrote = tokio::task::spawn_blocking(move || secrets::open(&d, &key, &host, fixture, file).and_then(|v| v.replace(&new)).map_err(|e| secrets::reason(&*e))).await;
         if !matches!(wrote, Ok(Ok(()))) {
             crate::log::note("microsoft: rotated refresh token not kept", c.name.clone());
         }
@@ -156,7 +156,7 @@ impl Worker {
             // as given, and the account started afresh (as a new IMAP password does, but its
             // sending settings stay: they use the same token).
             if let Some(c) = self.store.imap_accounts()?.into_iter().find(|c| c.name == key && c.oauth.is_some()) {
-                secrets::open(&self.dir, &c.credential, &c.host, self.fixture, c.file).and_then(|v| v.replace(&refresh)).map_err(|_| Fault::Credentials)?;
+                secrets::open(&self.dir, &c.credential, &c.host, self.fixture, c.file).and_then(|v| v.replace(&refresh)).map_err(secrets::account_fault)?;
                 let json = client.to_json();
                 if c.oauth.as_deref() != Some(json.as_str()) {
                     self.store.set_imap_oauth(&key, &json)?;
@@ -200,7 +200,7 @@ impl Worker {
             };
             // The refresh token is the account's item, reserved before it is written.
             self.store.reserve_credential(&c)?;
-            let vault = secrets::open(&self.dir, &c.credential, &c.host, self.fixture, c.file).map_err(|_| Fault::Credentials)?;
+            let vault = secrets::open(&self.dir, &c.credential, &c.host, self.fixture, c.file).map_err(secrets::account_fault)?;
             if vault.put(&refresh).is_err() {
                 let _gone = vault.remove();
                 self.store.forget_reservation(&c.credential)?;
@@ -213,7 +213,7 @@ impl Worker {
             }
             // Sending: Exchange's SMTP with the same token; Exchange files Sent itself.
             let sent = d.collections.iter().find(|x| x.role == s::Role::Sent).map(|x| x.key.clone()).unwrap_or_default();
-            self.store.set_smtp(&key, &inbox_store::submission::SmtpSettings { host: smtp_host, port: smtp_port, starttls: true, user: address, credential: None, sent, append: false }, None)?;
+            self.store.set_smtp(&key, &inbox_store::submission::SmtpSettings { host: smtp_host, port: smtp_port, starttls: true, user: address, credential: None, sent, filing: inbox_store::submission::SentFiling::Provider }, None)?;
             named(self)?;
             self.track(key.clone());
             self.changed(vec![], vec![], true, true, true, true)?;

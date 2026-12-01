@@ -9,14 +9,14 @@ type Result<T> = std::result::Result<T, Fault>;
 #[derive(Default)]
 pub(super) struct Meta {
     pub states: RwLock<BTreeMap<String, SyncState>>,
+    /// A cancelled or finished job cannot publish over its replacement or leave a live wait.
+    pub history: RwLock<BTreeMap<String, std::sync::Weak<inbox_source::download::Progress>>>,
     pub warm: RwLock<BTreeMap<String, PrefetchStatus>>,
     pub body: RwLock<HashMap<(Key, String), ContentState>>,
     pub repairing: RwLock<std::collections::BTreeSet<String>>,
     pub trouble: RwLock<BTreeMap<String, Trouble>>,
-    /// Per account: (repair pending, messages here, when counted). Both are full counts
-    /// (30 and 10 ms at 500,000 messages); the directory reuses them for 5 seconds.
-    #[allow(clippy::type_complexity, reason = "a cache entry read in one place")]
-    pub counts: RwLock<BTreeMap<String, (usize, (usize, Option<usize>), std::time::Instant)>>,
+    /// The repair count can be reused for five seconds. Inventory uses the committed tally.
+    pub counts: RwLock<BTreeMap<String, (usize, std::time::Instant)>>,
     /// Per account: (UTC ms, messages here) seen while the directory was read, the last five
     /// minutes, for the backfill pace.
     pub pace: RwLock<BTreeMap<String, std::collections::VecDeque<(i64, usize)>>>,
@@ -36,8 +36,6 @@ pub(super) struct Meta {
     pub failed_sign_in: std::sync::Mutex<Option<FailedSignIn>>,
     /// Accounts whose backfill stopped for a metered or low-data path.
     pub paused: RwLock<std::collections::BTreeSet<String>>,
-    /// Accounts whose send check (run by itself, worker/sending.rs) didn't pass: why.
-    pub send_check: RwLock<BTreeMap<String, Fault>>,
 }
 fn path_from(code: u8) -> NetworkPath {
     match code {
@@ -65,10 +63,38 @@ pub(super) fn backfill_pause(code: u8) -> Option<&'static str> {
         _ => None,
     }
 }
-/// Older mail isn't downloading for the path: paused (metered, Low Data Mode) or offline.
-fn waiting_path(meta: &Meta, a: &str) -> bool {
-    let code = meta.path.load(std::sync::atomic::Ordering::Relaxed);
-    code == path_code(NetworkPath::Offline) || (backfill_pause(code).is_some() && meta.paused.read().unwrap_or_else(|p| p.into_inner()).contains(a))
+/// Combine the live job's observations with the scheduler's durable state. A visible
+/// new-mail check can update the sync time without having run any historical work.
+fn history_activity(sync: &SyncState, trouble: Option<Trouble>, paused: Option<&'static str>, offline: bool,
+                    job: Option<inbox_source::download::Observation>) -> HistoryActivity {
+    use HistoryState::*;
+    let mut activity = HistoryActivity { state: Waiting, stage: "scheduler", position: None, reason: None,
+        retry_at_ms: trouble.and_then(|t| t.next_attempt_ms) };
+    activity.reason = Some(match (sync, paused, job) {
+        (SyncState::SignInNeeded, _, _) => { activity.state = Stopped; "signInNeeded" }
+        (SyncState::Retry { cause: Fault::Provider(p), .. }, _, _) if let Some(stage) = p.at() => {
+            activity.state = Stopped;
+            activity.stage = stage;
+            p.reason
+        }
+        _ if offline => "offline",
+        (SyncState::Retry { cause, .. }, _, _) if cause.trouble_kind() == TroubleKind::RateLimited => "serverSlowdown",
+        (SyncState::Retry { .. }, _, _) => "retryTime",
+        (_, Some(path), _) => path,
+        (SyncState::Syncing { .. }, _, Some(job)) => {
+            activity.stage = job.stage;
+            activity.position = job.position;
+            activity.reason = job.waiting();
+            activity.state = if activity.reason.is_some() { Waiting } else { Running };
+            if let Some(remaining) = job.slow_until.and_then(|t| t.checked_duration_since(std::time::Instant::now())) {
+                activity.retry_at_ms = Some(jiff::Timestamp::now().as_millisecond().saturating_add(remaining.as_millis() as i64));
+            }
+            return activity;
+        }
+        (SyncState::Syncing { .. }, _, None) => "accountWork",
+        _ => "nextRound",
+    });
+    activity
 }
 /// Forget an account's pace (a pause or an absence is not pace): measured afresh from the
 /// next download.
@@ -78,7 +104,7 @@ pub(super) fn forget_pace(meta: &Meta, a: &str) {
 /// Backfill time left from what remains and the pace seen while downloading (or the quota's,
 /// at first). None while nothing downloads (`partial` false: done, paused or offline), and the
 /// pace seen so far is dropped then, so minutes spent waiting never count as pace.
-fn eta(meta: &Meta, a: &str, google: bool, partial: bool, messages: usize, of_about: Option<usize>) -> Option<crate::api::BackfillEta> {
+fn gmail_eta(meta: &Meta, a: &str, partial: bool, messages: usize, of_about: Option<usize>) -> Option<crate::api::BackfillEta> {
     let now = jiff::Timestamp::now().as_millisecond();
     let mut pace = meta.pace.write().unwrap_or_else(|p| p.into_inner());
     let s = pace.entry(a.to_owned()).or_default();
@@ -96,13 +122,12 @@ fn eta(meta: &Meta, a: &str, google: bool, partial: bool, messages: usize, of_ab
     if left == 0 {
         return None;
     }
-    let per = if google { 20 } else { 0 };
     let measured = match (s.front(), s.back()) {
         (Some((t0, m0)), Some((t1, m1))) if t1 - t0 >= 20_000 && m1 > m0 => Some((m1 - m0) as f64 * 1000.0 / (t1 - t0) as f64),
         _ => None,
     };
-    let rate = measured.unwrap_or(if google { 95.0 / 20.0 } else { 25.0 });
-    Some(crate::api::BackfillEta { seconds: (left as f64 / rate).ceil() as u64, messages_left: left, units_left: left * per, updated_ms: now, measured: measured.is_some() })
+    let rate = measured.unwrap_or(95.0 / 20.0);
+    Some(crate::api::BackfillEta { seconds: (left as f64 / rate).ceil() as u64, messages_left: left, units_left: left * 20, updated_ms: now, measured: measured.is_some() })
 }
 pub(super) type Request = Option<(u64, Command)>;
 pub(super) fn run(
@@ -368,15 +393,16 @@ pub(super) fn directory(store: &Store, revision: u64, meta: &Meta) -> Result<Dir
                 }
                 _ => BackfillState::Local,
             };
-            let cached = meta.counts.read().unwrap_or_else(|p| p.into_inner()).get(&info.id).copied().filter(|c| c.2.elapsed() < std::time::Duration::from_secs(5));
-            let (pending, (messages, of_about)) = match cached {
-                Some((p, m, _)) => (p, m),
+            let cached = meta.counts.read().unwrap_or_else(|p| p.into_inner()).get(&info.id).copied().filter(|c| c.1.elapsed() < std::time::Duration::from_secs(5));
+            let pending = match cached {
+                Some((p, _)) => p,
                 None => {
-                    let v = (store.repair_pending(&info.id)?, store.inventory(&info.id)?);
-                    meta.counts.write().unwrap_or_else(|p| p.into_inner()).insert(info.id.clone(), (v.0, v.1, std::time::Instant::now()));
+                    let v = store.repair_pending(&info.id)?;
+                    meta.counts.write().unwrap_or_else(|p| p.into_inner()).insert(info.id.clone(), (v, std::time::Instant::now()));
                     v
                 }
             };
+            let (messages, of_about) = store.inventory(&info.id)?;
             let repair = RepairStatus {
                 pending,
                 active: meta.repairing.read().unwrap_or_else(|p| p.into_inner()).contains(&info.id),
@@ -388,17 +414,8 @@ pub(super) fn directory(store: &Store, revision: u64, meta: &Meta) -> Result<Dir
                 }
             }
             let identity_facts = store.identity_facts(&info.id)?;
-            // Sending works once the account can send at all: its send check runs by itself, and what
-            // is sent meanwhile waits for it (worker/sending.rs). A copy of a profile sends nothing.
-            let copy = crate::api::PROFILE_COPY.lock().unwrap_or_else(|p| p.into_inner()).is_some();
-            let can_send = store.send_enabled(&info.id)? || !copy && store.transport_ready(&info.id)?;
-            let send_check_failed = meta.send_check.read().unwrap_or_else(|p| p.into_inner()).get(&info.id).copied();
-            // Round 13: no trouble reading, but the server won't take mail to send
-            // (submissionDisabled, kept until a send goes): said as the account's trouble.
-            let trouble = match meta.trouble.read().unwrap_or_else(|p| p.into_inner()).get(&info.id).copied() {
-                Some(t) => Some(t),
-                None => store.send_blocked(&info.id)?.map(|(since, reason)| Trouble { kind: crate::api::TroubleKind::ServerRefusing, since_ms: since, attempts: 1, next_attempt_ms: None, reason: Some(if reason == "submissionDisabled" { "submissionDisabled" } else { "sendingBlocked" }) }),
-            };
+            let can_send = crate::api::PROFILE_COPY.lock().unwrap_or_else(|p| p.into_inner()).is_none() && store.transport_ready(&info.id)?;
+            let trouble = meta.trouble.read().unwrap_or_else(|p| p.into_inner()).get(&info.id).copied();
             let pending_changes = store.pending_changes(&info.id)?;
             // Round 13: a Microsoft account is said as one, with its registration's name.
             let microsoft_registration = store.ms_registration_of(&info.id)?;
@@ -410,6 +427,21 @@ pub(super) fn directory(store: &Store, revision: u64, meta: &Meta) -> Result<Dir
                 let names: std::collections::HashMap<String, String> = cat.boxes.iter().filter(|b| b.account == info.id).map(|b| (b.id.clone(), b.name.clone())).collect();
                 crate::api::step_from(at, ok, rows, &names)
             });
+            let job = meta.history.read().unwrap_or_else(|p| p.into_inner()).get(&info.id).and_then(std::sync::Weak::upgrade).map(|p| p.snapshot());
+            let path = meta.path.load(std::sync::atomic::Ordering::Relaxed);
+            let paused = backfill_pause(path).filter(|_| meta.paused.read().unwrap_or_else(|p| p.into_inner()).contains(&info.id));
+            let activity = matches!(backfill, BackfillState::Partial | BackfillState::NotStarted)
+                .then(|| history_activity(&sync, trouble, paused, path == path_code(NetworkPath::Offline), job));
+            let of_about = job.and_then(|p| p.estimate).or(of_about);
+            let downloading = activity.is_some_and(|a| a.state == HistoryState::Running || a.reason == Some("budget"));
+            let eta = if info.kind == "google" {
+                gmail_eta(meta, &info.id, downloading, messages, of_about)
+            } else if downloading {
+                job.and_then(|p| p.stage_seconds_left()).map(|seconds| crate::api::BackfillEta {
+                    seconds, messages_left: of_about.unwrap_or(messages).saturating_sub(messages) as u64,
+                    units_left: 0, measured: true, updated_ms: jiff::Timestamp::now().as_millisecond(),
+                })
+            } else { None };
             Ok(Account {
                 step_check,
                 client_adoption: store.adoption(&info.id)?.filter(|a| a.state != "done").map(|a| crate::api::ClientAdoption { trying: a.state == "trying", reason: a.reason, tries: a.tries.clamp(0, u32::MAX as i64) as u32 }),
@@ -417,14 +449,16 @@ pub(super) fn directory(store: &Store, revision: u64, meta: &Meta) -> Result<Dir
                 google_client: store.client_name_of(&info.id)?,
                 google_built_in: store.on_built_in_client(&info.id)?,
                 microsoft_registration,
+                server: store.imap_host(&info.id)?,
                 pending_changes,
                 send_limit: store.send_limits(&info.id)?.map(|v| v.0),
                 trouble,
                 inventory: Inventory {
+                    activity,
                     messages,
                     of_about: of_about.map(|v| v.max(messages)),
-                    eta: eta(meta, &info.id, info.kind == "google", matches!(backfill, BackfillState::Partial | BackfillState::NotStarted) && !waiting_path(meta, &info.id), messages, of_about),
-                    paused: backfill_pause(meta.path.load(std::sync::atomic::Ordering::Relaxed)).filter(|_| meta.paused.read().unwrap_or_else(|p| p.into_inner()).contains(&info.id)),
+                    eta,
+                    paused,
                     missing_since: if info.kind == "google" && backfill == BackfillState::Partial {
                         source_gmail::front_missing(&store.progress(&info.id, source_gmail::STREAM)?, &store.progress(&info.id, source_gmail::FRONT_STREAM)?)
                     } else {
@@ -453,7 +487,6 @@ pub(super) fn directory(store: &Store, revision: u64, meta: &Meta) -> Result<Dir
                     server,
                 },
                 write_rights: writes,
-                send_check_failed,
             })
         })
         .collect::<Result<Vec<_>>>()?;

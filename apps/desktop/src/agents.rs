@@ -271,9 +271,11 @@ pub struct Agents {
 }
 
 impl Agents {
-    /// The section for this run; a headless one never asks the service.
+    /// The section for this run; a headless one never asks the service, unless a test asks it to
+    /// (INBOX_TEST_AGENTS=1: the section's controls run against a stand-in service).
     pub fn new(headless: bool) -> Agents {
-        Agents { quiet: headless, ..Agents::default() }
+        let asked = inbox_api::lab_var_os!("INBOX_TEST_AGENTS").is_some_and(|v| v == "1");
+        Agents { quiet: headless && !asked, ..Agents::default() }
     }
 
     /// What a choice shows: the press waiting for its answer, else the service's.
@@ -525,7 +527,8 @@ fn segment(id: &str) -> String {
 
 /// The command that adds Inbox's MCP server to `tool` for every project.
 pub fn setup(tool: Tool, inboxctl: &Path, profile: &Path) -> String {
-    let server = format!("{} --profile {} mcp", quoted(inboxctl), quoted(profile));
+    let client = match tool { Tool::OpenCode => OPENCODE_ID, Tool::ClaudeCode => CLAUDE_CODE_ID };
+    let server = format!("{} --profile {} mcp --client {client}", quoted(inboxctl), quoted(profile));
     match tool {
         Tool::OpenCode => format!("opencode mcp add inbox --global -- {server}"),
         Tool::ClaudeCode => format!("claude mcp add --scope user inbox -- {server}"),

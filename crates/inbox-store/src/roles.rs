@@ -19,6 +19,14 @@ pub(crate) fn apply(tx: &Transaction<'_>, a: &str) -> Result<()> {
     Ok(())
 }
 
+/// The account's assignments, as (role, folder).
+pub(crate) fn assigned(tx: &Transaction<'_>, a: &str) -> Result<Vec<(String, String)>> {
+    if !tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='role_override')", [], |r| r.get::<_, bool>(0))? {
+        return Ok(vec![]);
+    }
+    Ok(tx.prepare("SELECT role,box FROM role_override WHERE a=?1")?.query_map([a], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+}
+
 /// The role a folder's name suggests, in common languages ("Sent Items", "Gelöschte Elemente").
 pub fn suggest(name: &str) -> Option<&'static str> {
     let leaf = name.rsplit(['/', '.']).next().unwrap_or(name).trim().to_lowercase();

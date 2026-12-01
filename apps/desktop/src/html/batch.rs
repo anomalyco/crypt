@@ -210,7 +210,7 @@ fn run(args: &[String], out: &Path) -> Result<(), String> {
             let got = super::fetch(&blocked, true, ca.as_deref(), &|_| {});
             let bytes: usize = got.values().map(Vec::len).sum();
             eprintln!("inbox: html batch: {n:04} images: {} asked, {} fetched, {} bytes, {:.0} ms", blocked.len(), got.len(), bytes, t0.elapsed().as_secs_f64() * 1000.0);
-            Some(Arc::new(got))
+            Some(Arc::new(got.into_iter().map(|(k, v)| (k, Arc::new(v))).collect()))
         } else {
             None
         };
@@ -333,7 +333,7 @@ fn files(dir: &Path) -> Result<Vec<Item>, String> {
                 }
                 Err(_) => inbox_html::ExportHeader { subject: name.clone(), from: "Sender <sender@example.test>".into(), to: "Reader <reader@example.test>".into(), cc: String::new(), date: "Wednesday 25 November 2026 at 9:41 AM".into() },
             };
-            Some(Item { key: Key::new("files", name.clone()), message: name, header: Some(header), body: Some(Arc::new(Body { html, inline: inline.clone(), full: None, folded: None })) })
+            Some(Item { key: Key::new("files", name.clone()), message: name, header: Some(header), body: Some(Arc::new(Body::raw(html, inline.clone()))) })
         })
         .collect())
 }
@@ -484,7 +484,7 @@ struct Panel {
     rgba: Vec<u8>,
 }
 
-fn render(engine: &HtmlEngine, body: &Body, look: &Look, cap: f32, dark_mode: Option<inbox_html::DarkModePolicy>, band_dim: f32, images: Option<Arc<std::collections::HashMap<String, Vec<u8>>>>) -> Panel {
+fn render(engine: &HtmlEngine, body: &Body, look: &Look, cap: f32, dark_mode: Option<inbox_html::DarkModePolicy>, band_dim: f32, images: Option<Arc<std::collections::HashMap<String, Arc<Vec<u8>>>>>) -> Panel {
     let mut opts = options(look, images);
     // `--machine`: every message as machine mail (its code in the fixed-width face).
     if std::env::args().any(|a| a == "--machine") {

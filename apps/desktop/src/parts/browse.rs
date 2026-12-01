@@ -186,8 +186,8 @@ pub fn layer(s: &App, k: &Kit) -> El {
             s.mail.browse_visible(seen.tiles(r));
             false
         });
-    // The undo notice's room goes under the last row, as the list's does.
-    let content = col().key("files-column").w_full().pt(4.0).pb(64.0 + notice::room(mail)).child(rows);
+    // A notice's room under the last row, always, as the list's is.
+    let content = col().key("files-column").w_full().pt(4.0).pb(notice::LIST_ROOM).child(rows);
     let grid = col()
         .key(GRID_KEY)
         .transition(rune::Transition::none())

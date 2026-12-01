@@ -186,6 +186,134 @@ pub(crate) fn normalize_cid(raw: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// Bounded LRU cache of decoded, display-sized RGBA images shared across preparations on the
+/// HTML worker so streaming image arrivals, resizes and re-opens never re-decode unchanged bytes.
+pub(crate) struct ImageCache {
+    entries: HashMap<(u64, u32), CachedImage>,
+    bytes: usize,
+    tick: u64,
+}
+
+#[derive(Clone)]
+pub(crate) struct CachedImage {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) data: Arc<Vec<u8>>,
+    used: u64,
+}
+
+const IMAGE_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
+
+impl ImageCache {
+    pub(crate) fn new() -> Self {
+        Self { entries: HashMap::new(), bytes: 0, tick: 0 }
+    }
+
+    pub(crate) fn get(&mut self, hash: u64, max_side: u32) -> Option<(u32, u32, Arc<Vec<u8>>)> {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let e = self.entries.get_mut(&(hash, max_side))?;
+        e.used = tick;
+        Some((e.width, e.height, Arc::clone(&e.data)))
+    }
+
+    pub(crate) fn insert(&mut self, hash: u64, max_side: u32, width: u32, height: u32, data: Arc<Vec<u8>>) {
+        let len = data.len();
+        if len > IMAGE_CACHE_MAX_BYTES / 2 {
+            return;
+        }
+        self.tick = self.tick.wrapping_add(1);
+        if let Some(old) = self.entries.insert((hash, max_side), CachedImage { width, height, data, used: self.tick }) {
+            self.bytes = self.bytes.saturating_sub(old.data.len());
+        }
+        self.bytes += len;
+        while self.bytes > IMAGE_CACHE_MAX_BYTES {
+            let Some(victim) = self.entries.iter().min_by_key(|(_, v)| v.used).map(|(&k, _)| k) else { break };
+            if let Some(removed) = self.entries.remove(&victim) {
+                self.bytes = self.bytes.saturating_sub(removed.data.len());
+            }
+        }
+    }
+}
+
+/// Fast 64-bit content hash over image bytes (processes 8 bytes per step).
+pub(crate) fn hash_bytes(b: &[u8]) -> u64 {
+    let mut h: u64 = (b.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xcbf2_9ce4_8422_2325;
+    let (chunks, rem) = b.as_chunks::<8>();
+    for &c in chunks {
+        let v = u64::from_le_bytes(c);
+        h ^= v;
+        h = h.rotate_left(27).wrapping_mul(0x94d0_49bb_1331_11eb);
+    }
+    for &byte in rem {
+        h ^= u64::from(byte);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h ^ (h >> 33)
+}
+
+/// Downscale an RGBA8 image to fit within `max_side x max_side` using a 2x2 bilinear filter,
+/// preserving exact aspect ratio. Returns `None` if already within bounds.
+pub(crate) fn downscale_rgba(w: u32, h: u32, src: &[u8], max_side: u32) -> Option<(u32, u32, Vec<u8>)> {
+    if w <= max_side && h <= max_side || w == 0 || h == 0 || max_side == 0 {
+        return None;
+    }
+    if src.len() < (w as usize).saturating_mul(h as usize).saturating_mul(4) {
+        return None;
+    }
+    let (nw, nh) = if w >= h {
+        let nw = max_side;
+        let nh = ((h as u64 * max_side as u64 + (w as u64 / 2)) / w as u64).max(1) as u32;
+        (nw, nh)
+    } else {
+        let nh = max_side;
+        let nw = ((w as u64 * max_side as u64 + (h as u64 / 2)) / h as u64).max(1) as u32;
+        (nw, nh)
+    };
+    let (sw, sh) = (w as usize, h as usize);
+    let (dw, dh) = (nw as usize, nh as usize);
+    // Fast 2x2 bilinear downscale (4 taps per output pixel, O(dw * dh) regardless of scale ratio).
+    let mut dst = vec![0u8; dw * dh * 4];
+    let x_map: Vec<(usize, usize, u32)> = (0..dw)
+        .map(|dx| {
+            let fx = (((dx as u64) * 2 + 1) * (sw as u64) * 128) / (dw as u64);
+            let fx = fx.saturating_sub(128);
+            let x0 = ((fx >> 8) as usize).min(sw - 1);
+            let x1 = (x0 + 1).min(sw - 1);
+            let wx = (fx & 0xff) as u32;
+            (x0 * 4, x1 * 4, wx)
+        })
+        .collect();
+    let row_stride = sw * 4;
+    for (dy, dst_row) in dst.chunks_exact_mut(dw * 4).enumerate() {
+        let fy = (((dy as u64) * 2 + 1) * (sh as u64) * 128) / (dh as u64);
+        let fy = fy.saturating_sub(128);
+        let y0 = ((fy >> 8) as usize).min(sh - 1);
+        let y1 = (y0 + 1).min(sh - 1);
+        let wy = (fy & 0xff) as u32;
+        let iwy = 256 - wy;
+        let r0 = &src[y0 * row_stride..(y0 + 1) * row_stride];
+        let r1 = &src[y1 * row_stride..(y1 + 1) * row_stride];
+        for (dst_px, &(x0, x1, wx)) in dst_row.as_chunks_mut::<4>().0.iter_mut().zip(x_map.iter()) {
+            let iwx = 256 - wx;
+            let w00 = iwx.wrapping_mul(iwy);
+            let w10 = wx.wrapping_mul(iwy);
+            let w01 = iwx.wrapping_mul(wy);
+            let w11 = wx.wrapping_mul(wy);
+            for c in 0..4 {
+                let v = u32::from(r0[x0 + c]).wrapping_mul(w00)
+                    .wrapping_add(u32::from(r0[x1 + c]).wrapping_mul(w10))
+                    .wrapping_add(u32::from(r1[x0 + c]).wrapping_mul(w01))
+                    .wrapping_add(u32::from(r1[x1 + c]).wrapping_mul(w11));
+                dst_px[c] = (v.wrapping_add(32_768) >> 16) as u8;
+            }
+        }
+    }
+    Some((nw, nh, dst))
+}
+
+pub(crate) type CachedHit = (String, u32, u32, Arc<Vec<u8>>);
+
 pub(crate) struct MailNetProvider {
     cids: HashMap<String, Bytes>,
     policy: RemoteContentPolicy,
@@ -195,10 +323,21 @@ pub(crate) struct MailNetProvider {
     remote_fetched: Mutex<usize>,
     /// Pixels the message's pictures decode to so far, against `MAX_MESSAGE_PIXELS`.
     pixels: Mutex<u64>,
+    cache: Arc<Mutex<ImageCache>>,
+    max_side: u32,
+    /// Cache hits deferred to `doc.load_resource` right after `HtmlDocument::from_html`.
+    cached_hits: Mutex<Vec<CachedHit>>,
+    /// URLs decoded by Blitz in this pass (to downscale and populate `cache`).
+    decoded_misses: Mutex<HashMap<String, u64>>,
 }
 
 impl MailNetProvider {
-    pub(crate) fn new(inline_parts: &[InlinePart], policy: RemoteContentPolicy) -> Self {
+    pub(crate) fn new(
+        inline_parts: &[InlinePart],
+        policy: RemoteContentPolicy,
+        cache: Arc<Mutex<ImageCache>>,
+        max_side: u32,
+    ) -> Self {
         let mut cids = HashMap::with_capacity(inline_parts.len());
         for part in inline_parts {
             let key = normalize_cid(&part.content_id);
@@ -214,23 +353,66 @@ impl MailNetProvider {
             data_served: Mutex::new(0),
             remote_fetched: Mutex::new(0),
             pixels: Mutex::new(0),
+            cache,
+            max_side,
+            cached_hits: Mutex::new(Vec::new()),
+            decoded_misses: Mutex::new(HashMap::new()),
         }
     }
 
+    pub(crate) fn take_cached_hits(&self) -> Vec<CachedHit> {
+        self.cached_hits.lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default()
+    }
+
+    pub(crate) fn take_decoded_misses(&self) -> HashMap<String, u64> {
+        self.decoded_misses.lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default()
+    }
+
     /// Hands `bytes` to Blitz unless they would decode past a picture's or the message's
-    /// limit, in which case the picture fails (and shows its description, if it has one).
+    /// limit, or are already cached at display size in `self.cache`.
     fn serve(&self, url: String, bytes: Bytes, handler: Box<dyn NetHandler>) {
         if image_too_large(&bytes) {
             handler.error(url, "picture too large to decode".into());
             return;
         }
-        let px = image_size(&bytes).map_or(0, |(w, h)| w as u64 * h as u64);
+        let dims = image_size(&bytes);
+        let px = dims.map_or(0, |(w, h)| {
+            // Downscaled images consume at most max_side^2 pixels in memory.
+            let (sw, sh) = if w > self.max_side || h > self.max_side {
+                if w >= h {
+                    (self.max_side, ((h as u64 * self.max_side as u64) / w.max(1) as u64).max(1) as u32)
+                } else {
+                    (((w as u64 * self.max_side as u64) / h.max(1) as u64).max(1) as u32, self.max_side)
+                }
+            } else {
+                (w, h)
+            };
+            sw as u64 * sh as u64
+        });
         if let Ok(mut total) = self.pixels.lock() {
             if *total + px > MAX_MESSAGE_PIXELS {
                 handler.error(url, "the message's pictures are too large to decode".into());
                 return;
             }
             *total += px;
+        }
+        // Only cache raster images (image_size returns Some for PNG/JPEG/GIF/WebP/TIFF).
+        if dims.is_some() {
+            let h = hash_bytes(&bytes);
+            if let Ok(mut cache) = self.cache.lock()
+                && let Some((cw, ch, data)) = cache.get(h, self.max_side)
+            {
+                if let Ok(mut hits) = self.cached_hits.lock() {
+                    hits.push((url, cw, ch, data));
+                }
+                // Drop handler without calling bytes() or error(): Blitz keeps pending_images[url]
+                // and we fulfill it immediately via doc.load_resource after from_html returns.
+                drop(handler);
+                return;
+            }
+            if let Ok(mut misses) = self.decoded_misses.lock() {
+                misses.insert(url.clone(), h);
+            }
         }
         handler.bytes(url, bytes);
     }

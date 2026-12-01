@@ -1,6 +1,6 @@
 //! The clients that have connected to /mcp on this Mac, and what each may do:
-//! `<profile>/agent-clients.json`, written by the service alone. A client is known by the name it
-//! gives itself (MCP's clientInfo.name). Reading and organizing are open to every client, known or
+//! `<profile>/agent-clients.json`, written by the service alone. A client is known by the id in
+//! the owner's local bridge configuration. Reading and organizing are open to every client, known or
 //! not; sending and the setup only to one the person allowed.
 
 use std::io;
@@ -115,6 +115,7 @@ impl Clients {
 
     /// Allows or stops one tier (Send or Manage) for a known client; its row, None when unknown.
     pub fn set(&self, id: &str, tier: Tier, on: bool) -> Option<Client> {
+        if id == "unbound" && on { return None; }
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let at = state.rows.iter().position(|c| c.id == id)?;
         match tier {

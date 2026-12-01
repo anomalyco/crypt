@@ -103,6 +103,10 @@ pub struct PrepareOptions {
     pub base_style: BaseStyle,
     /// Remote network resource policy (defaults to RemoteContentPolicy::Blocked).
     pub remote_content: RemoteContentPolicy,
+    /// True while remote images are still downloading progressively: images not yet in the
+    /// fetcher keep their reserved placeholder box (no layout jump) rather than degrading to
+    /// broken-image alt text.
+    pub images_pending: bool,
     /// Maximum accepted HTML byte length (defaults to 8 MiB).
     pub max_html_bytes: usize,
     /// Mail that sets text colours or fonts but paints no backgrounds is shown as unstyled: on the
@@ -145,6 +149,7 @@ impl Default for PrepareOptions {
             dark_mode: DarkModePolicy::Auto,
             base_style: BaseStyle::light(),
             remote_content: RemoteContentPolicy::Blocked,
+            images_pending: false,
             max_html_bytes: DEFAULT_MAX_HTML_BYTES,
             follow_theme_ink: false,
             white_as_page: false,
@@ -347,6 +352,9 @@ pub struct Cleared {
     pub grounds_left: usize,
 }
 
+/// Reply payload for `WorkerCmd::Relayout`: updated content height plus pre-painted visible tiles.
+type RelayoutResult = Option<(f32, Vec<(usize, PaintedTile)>)>;
+
 enum WorkerCmd {
     Prepare {
         html: Vec<u8>,
@@ -364,7 +372,10 @@ enum WorkerCmd {
         doc_id: u64,
         width_pt: f32,
         scale: f32,
-        reply: mpsc::Sender<Option<f32>>,
+        /// Visible tile indices (start, count, tile_height_pt) to pre-paint on the worker before
+        /// replying, so live resize swaps in freshly painted tiles atomically with zero blank frames.
+        prepaint: Option<(usize, usize, f32)>,
+        reply: mpsc::Sender<RelayoutResult>,
         /// Run once the reply is sent (the host's wake), for a relayout not waited for.
         then: Option<Box<dyn FnOnce() + Send>>,
     },
@@ -442,11 +453,18 @@ struct WorkerState {
     ua_cache: HashMap<String, UserAgentStylesheet>,
     docs: HashMap<u64, StoredDoc>,
     next_id: AtomicU64,
+    image_cache: Arc<std::sync::Mutex<net::ImageCache>>,
 }
 
 impl WorkerState {
     fn new(font_ctx: FontContext) -> Self {
-        Self { font_ctx, ua_cache: HashMap::new(), docs: HashMap::new(), next_id: AtomicU64::new(1) }
+        Self {
+            font_ctx,
+            ua_cache: HashMap::new(),
+            docs: HashMap::new(),
+            next_id: AtomicU64::new(1),
+            image_cache: Arc::new(std::sync::Mutex::new(net::ImageCache::new())),
+        }
     }
 
     fn ua_stylesheets(&mut self, base: &BaseStyle, light_surface: bool) -> Vec<UserAgentStylesheet> {
@@ -486,10 +504,11 @@ impl WorkerState {
                 doc_id,
                 width_pt,
                 scale,
+                prepaint,
                 reply,
                 then,
             } => {
-                let h = self.docs.get_mut(&doc_id).map(|stored| {
+                let out = self.docs.get_mut(&doc_id).map(|stored| {
                     let w = width_pt.max(120.0);
                     let sc = scale.clamp(0.5, 4.0);
                     stored.width_pt = w;
@@ -498,9 +517,19 @@ impl WorkerState {
                     let (zoom, _) = lay_out(&mut stored.doc, w, sc, stored.scheme, stored.simple, stored.adapt, stored.narrow_floor);
                     stored.zoom = zoom;
                     stored.height_pt = measure_content_height(&stored.doc) * zoom;
-                    stored.height_pt
+                    let mut tiles = Vec::new();
+                    if let Some((start, count, tile_h)) = prepaint {
+                        let total = (stored.height_pt / tile_h).ceil().max(1.0) as usize;
+                        let end = (start + count).min(total);
+                        for idx in start..end {
+                            let y = idx as f32 * tile_h;
+                            let h = (stored.height_pt - y).clamp(1.0, tile_h);
+                            tiles.push((idx, paint_stored_tile(stored, y, h)));
+                        }
+                    }
+                    (stored.height_pt, tiles)
                 });
-                let _ = reply.send(h).ok();
+                let _ = reply.send(out).ok();
                 if let Some(then) = then {
                     then();
                 }
@@ -701,9 +730,16 @@ impl WorkerState {
         let light_surface = matches!(scheme, ColorScheme::Light);
         let ua_sheets = self.ua_stylesheets(&options.base_style, light_surface);
         let font_ctx = self.font_ctx.clone();
+        // Quantized display-size ceiling for decoded raster images (2x Retina crispness at reader
+        // column width without holding 2400-4096 px buffers in RAM or re-scaling per tile paint).
+        let needed_px = (width_pt.max(640.0) * scale).ceil() as u32;
+        let max_side_px = if needed_px <= 1440 { 1360 } else { 2048 };
+        let image_cache = Arc::clone(&self.image_cache);
         let net = Arc::new(net::MailNetProvider::new(
             inline_parts,
             options.remote_content.clone(),
+            Arc::clone(&image_cache),
+            max_side_px,
         ));
 
         let res = catch_unwind(AssertUnwindSafe(|| {
@@ -724,7 +760,8 @@ impl WorkerState {
                 RemoteContentPolicy::Blocked => true,
                 RemoteContentPolicy::Allowed(f) => !f.has(url),
             };
-            let mut pre = preprocess::preprocess_for_blitz(&html_lossy, &keep_out, !light_surface);
+            let degrade_missing = !block_remote && !options.images_pending;
+            let mut pre = preprocess::preprocess_for_blitz(&html_lossy, &keep_out, degrade_missing, !light_surface);
             if force_ink {
                 pre.html = preprocess::with_theme_ink(&pre.html, options.base_style.text_color, options.base_style.link_color);
             }
@@ -746,6 +783,63 @@ impl WorkerState {
                     ..Default::default()
                 },
             );
+            // Drain Blitz's queued ResourceLoad events from from_html so newly-decoded images are
+            // attached to their DOM nodes before downscaling and populating the LRU cache.
+            doc.handle_messages();
+            // Apply decoded images satisfied from the cross-prepare LRU cache (zero decode).
+            for (url, w, h, data) in net.take_cached_hits() {
+                doc.load_resource(blitz_dom::net::ResourceLoadResponse {
+                    request_id: 0,
+                    node_id: None,
+                    resolved_url: Some(url),
+                    result: Ok(blitz_dom::net::Resource::Image(blitz_dom::util::ImageType::Image, w, h, data)),
+                });
+            }
+            // Downscale newly-decoded oversized raster images to display size and populate the LRU cache.
+            let misses = net.take_decoded_misses();
+            if !misses.is_empty() {
+                let mut cid_misses: HashMap<String, u64> = HashMap::new();
+                for (u, h) in &misses {
+                    if u.to_ascii_lowercase().starts_with("cid:") {
+                        cid_misses.insert(net::normalize_cid(u), *h);
+                    }
+                }
+                let node_ids: Vec<blitz_dom::NodeId> = doc.tree().iter().map(|(id, _)| id).collect();
+                for id in node_ids {
+                    let Some(node) = doc.get_node_mut(id) else { continue };
+                    let Some(el) = node.element_data_mut() else { continue };
+                    let src_hash = el.attr(markup5ever::local_name!("src")).and_then(|s| {
+                        let t = s.trim();
+                        misses.get(t).copied().or_else(|| {
+                            t.get(..4)
+                                .is_some_and(|p| p.eq_ignore_ascii_case("cid:"))
+                                .then(|| cid_misses.get(&net::normalize_cid(t)).copied())
+                                .flatten()
+                        })
+                    });
+                    if let Some(img) = el.raster_image_data_mut() {
+                        if let Some(h) = src_hash {
+                            if let Ok(mut cache) = image_cache.lock()
+                                && let Some((cw, ch, cdata)) = cache.get(h, max_side_px)
+                            {
+                                *img = blitz_dom::node::RasterImageData::new(cw, ch, cdata);
+                                continue;
+                            }
+                            let (nw, nh, arc) = if let Some((dw, dh, down)) = net::downscale_rgba(img.width, img.height, img.data.as_ref(), max_side_px) {
+                                (dw, dh, Arc::new(down))
+                            } else {
+                                (img.width, img.height, Arc::new(img.data.as_ref().to_vec()))
+                            };
+                            *img = blitz_dom::node::RasterImageData::new(nw, nh, Arc::clone(&arc));
+                            if let Ok(mut cache) = image_cache.lock() {
+                                cache.insert(h, max_side_px, nw, nh, arc);
+                            }
+                        } else if let Some((dw, dh, down)) = net::downscale_rgba(img.width, img.height, img.data.as_ref(), max_side_px) {
+                            *img = blitz_dom::node::RasterImageData::new(dw, dh, Arc::new(down));
+                        }
+                    }
+                }
+            }
             stage("parse");
             // Only what's allowed, from the tree html5ever built (section 10 of docs/html.md).
             let _cleaned = sanitize::clean(&mut doc, sanitize::Media::Render);
@@ -793,7 +887,22 @@ impl WorkerState {
             let [pr, pg, pb, _] = options.base_style.page_bg;
             let page = adapt.is_none().then_some([pr, pg, pb]);
             let unseen = sanitize::unseen_and_fixed(&mut doc, page);
-            if unseen + side_space(&mut doc) + wrap_inline_runs(&mut doc) + share_column_widths(&mut doc) + ground::cell_percent_heights(&mut doc) + fixed_percent_cells(&mut doc) + stretch_fixed_cells(&mut doc) > 0 {
+            if unseen
+                + degrade_broken_images(&mut doc)
+                + hide_zero_height_images(&mut doc)
+                + stretch_single_column_cells(&mut doc)
+                + center_aligned_blocks(&mut doc)
+                + center_spacer_tables(&mut doc)
+                + side_space(&mut doc)
+                + wrap_inline_runs(&mut doc)
+                + share_column_widths(&mut doc)
+                + ground::cell_percent_heights(&mut doc)
+                + fixed_percent_cells(&mut doc)
+                + constrain_padded_cells(&mut doc)
+                + fit_narrow_tables(&mut doc)
+                + stretch_fixed_cells(&mut doc)
+                > 0
+            {
                 rebuild(&mut doc);
             }
             // Simple mail (a reply, a notification): the composer's sizes and faces give way to
@@ -813,7 +922,8 @@ impl WorkerState {
             // own when the host gave its room.
             if appearance != EmailAppearance::Unstyled {
                 if let (Some(d), Some([least, most])) = (design, options.design_room) {
-                    width_pt = d.min(most).max(least).floor().max(120.0);
+                    let want = if d > least + 0.5 { d + 32.0 } else { d };
+                    width_pt = want.min(most).max(least).floor().max(120.0);
                 }
                 lay_out_media(&mut doc, width_pt, scale, scheme, design);
             }
@@ -843,13 +953,15 @@ impl WorkerState {
             if options.base_style.machine && code::code_lines(&mut doc) > 0 {
                 rebuild(&mut doc);
             }
-            // Rows of nothing but blocked pictures wait as one band (on the layout just made).
-            if block_remote && ground::collapse_picture_runs(&mut doc) > 0 {
+            // Re-check oversized table rows and narrow tables at the final render width, and
+            // propagate an explicit opaque body background to the root html box (CSS Backgrounds 3 §2.11.2).
+            if oversized_cells(&mut doc) + fit_narrow_tables(&mut doc) + propagate_body_background(&mut doc) > 0 {
                 rebuild(&mut doc);
             }
             stage("collapse");
             let cleared = Cleared { page_grounds: grounds.around, white_boxes: grounds.white, collapsed_boxes: collapsed, grounds_left };
             let (zoom, overflow_pt) = lay_out(&mut doc, width_pt, scale, scheme, simple, adapt, options.narrow_floor);
+            doc.as_mut().handle_messages();
             stage("lay_out");
             // INBOX_HTML_DUMP_RECTS_FINAL=FILE: every element's rectangle (CSS px) as laid out to be
             // shown (a debugging aid, as INBOX_HTML_DUMP_RECTS is for the first layout).
@@ -921,15 +1033,39 @@ impl WorkerState {
             stage("tile0");
             let leading_blank_pt = leading_blank(&initial_tile, stored.backdrop_rgba) / scale;
 
-            let verdict = detect::detect_anomalies(
+            let mut verdict = detect::detect_anomalies(
                 stored.doc.as_ref(),
                 &initial_tile.rgba,
                 initial_tile.width_px,
                 initial_tile.height_px,
                 content_height,
-                pre.expected_text_chars,
-                pre.expected_alt_count,
+                // An image-only body with no available picture still needs the text fallback.
+                // While pictures are arriving, leave its place for the next preparation.
+                pre.expects_text_or_alts || (pre.missing_picture_only && !options.images_pending),
             );
+
+            // The first tile can be an empty hero slot. Only positive paint evidence
+            // below it can overturn a blank verdict; leave other fallback reasons alone.
+            let mut next_tile = None;
+            if verdict.reasons == [FallbackReason::BlankRender] && content_height > tile0_h {
+                let h = (content_height - tile0_h).min(INITIAL_TILE_HEIGHT_PT);
+                let tile = paint_stored_tile(&mut stored, tile0_h, h);
+                let confirmed = if detect::blank_tile(&tile) {
+                    // A long spacer need not cost one paint per tile. Probe the first
+                    // later text or picture at its laid-out position, at most once.
+                    detect::next_content_y(&stored, tile0_h + h).is_some_and(|y| {
+                        let h = (content_height - y).min(INITIAL_TILE_HEIGHT_PT);
+                        !detect::blank_tile(&paint_stored_tile(&mut stored, y, h))
+                    })
+                } else {
+                    next_tile = Some(tile);
+                    true
+                };
+                if confirmed {
+                    verdict.reasons.clear();
+                    verdict.should_fallback = false;
+                }
+            }
 
             let trackers: HashSet<String> = pre.tracker_urls.iter().cloned().collect();
             // What Show may download: the pictures behind the placeholders and the backgrounds
@@ -975,7 +1111,7 @@ impl WorkerState {
                 let pre_tiles = std::env::var("INBOX_HTML_PRE_TILES").ok().and_then(|v| v.parse().ok()).unwrap_or(screen);
                 while y < content_height && tiles.len() + 1 < pre_tiles {
                     let h = (content_height - y).min(INITIAL_TILE_HEIGHT_PT);
-                    tiles.push(paint_stored_tile(&mut stored, y, h));
+                    tiles.push(next_tile.take().unwrap_or_else(|| paint_stored_tile(&mut stored, y, h)));
                     y += INITIAL_TILE_HEIGHT_PT;
                 }
                 stage("more_tiles");
@@ -1168,7 +1304,7 @@ pub struct PreparedHtml {
     blocked_pictures: usize,
     design_on_page: bool,
     /// A relayout on its way (`relayout_then`): its answer, and the width and scale asked for.
-    relayout: Option<(mpsc::Receiver<Option<f32>>, f32, f32)>,
+    relayout: Option<(mpsc::Receiver<RelayoutResult>, f32, f32)>,
     /// Its elements, laid-out text and pictures' bytes as prepared (`approx_bytes`), kept here
     /// so a budget never waits on the worker for it.
     footprint: (usize, usize, usize),
@@ -1353,11 +1489,26 @@ impl PreparedHtml {
     /// ask the worker anything it would wait for (it would wait behind the layout). One already
     /// on its way is answered first; ask again for the next.
     pub fn relayout_then(&mut self, width_pt: f32, scale: f32, landed: impl FnOnce() + Send + 'static) -> bool {
+        self.relayout_with_tiles_then(width_pt, scale, None, landed)
+    }
+
+    /// Like `relayout_then`, additionally pre-painting `prepaint = Some((first_tile, count, tile_h))`
+    /// on the worker before replying so the host swaps in freshly painted tiles atomically.
+    pub fn relayout_with_tiles_then(
+        &mut self,
+        width_pt: f32,
+        scale: f32,
+        prepaint: Option<(usize, usize, f32)>,
+        landed: impl FnOnce() + Send + 'static,
+    ) -> bool {
         if self.released || !width_pt.is_finite() || width_pt <= 0.0 || !scale.is_finite() || scale <= 0.0 || self.relayout.is_some() {
             return false;
         }
         let (reply_tx, reply_rx) = mpsc::channel();
-        let sent = self.tx.send(WorkerCmd::Relayout { doc_id: self.doc_id, width_pt, scale, reply: reply_tx, then: Some(Box::new(landed)) }).is_ok();
+        let sent = self
+            .tx
+            .send(WorkerCmd::Relayout { doc_id: self.doc_id, width_pt, scale, prepaint, reply: reply_tx, then: Some(Box::new(landed)) })
+            .is_ok();
         if sent {
             self.relayout = Some((reply_rx, width_pt.max(120.0), scale.clamp(0.5, 4.0)));
         }
@@ -1374,22 +1525,22 @@ impl PreparedHtml {
         self.relayout.as_ref().map(|(_, w, s)| (*w, *s))
     }
 
-    /// The new height once the relayout asked for has landed (and the document's width, scale
-    /// and height are the new ones); None while it's on its way or when none was asked.
-    pub fn relayout_landed(&mut self) -> Option<f32> {
+    /// The new height and any pre-painted visible tiles once the relayout asked for has landed
+    /// (and the document's width, scale and height are the new ones); None while it's on its way.
+    pub fn relayout_landed(&mut self) -> Option<(f32, Vec<(usize, PaintedTile)>)> {
         let (rx, w, s) = self.relayout.as_ref()?;
         match rx.try_recv() {
-            Ok(h) => {
+            Ok(res) => {
                 let (w, s) = (*w, *s);
                 self.relayout = None;
                 self.initial_tile = None;
                 self.more_tiles.clear();
                 self.a11y = None;
-                let h = h?;
+                let (h, tiles) = res?;
                 self.width_pt = w;
                 self.scale = s;
                 self.height_pt = h;
-                Some(h)
+                Some((h, tiles))
             }
             Err(mpsc::TryRecvError::Empty) => None,
             Err(mpsc::TryRecvError::Disconnected) => {
@@ -1422,11 +1573,12 @@ impl PreparedHtml {
                 doc_id: self.doc_id,
                 width_pt,
                 scale,
+                prepaint: None,
                 reply: reply_tx,
                 then: None,
             })
             .is_ok()
-            && let Ok(Some(h)) = worker::answer(&reply_rx)
+            && let Ok(Some((h, _))) = worker::answer(&reply_rx)
         {
             self.width_pt = width_pt.max(120.0);
             self.scale = scale.clamp(0.5, 4.0);
@@ -2127,6 +2279,732 @@ fn lay_out_media(doc: &mut HtmlDocument, width_pt: f32, scale: f32, scheme: Colo
     }
 }
 
+/// In CSS 2.1 table layout, a single-column table wider than its only cell (e.g.
+/// `<table width="100%"><tr><td align="center" width="700"><table width="700">...`) stretches that
+/// single cell to fill the full table width, so `align="center"` centers the inner table. Blitz's
+/// table grid gives the single cell a fixed 700 px track pinned at x = 0 inside the 1040 px table.
+/// Widening such single-column cells to `width: 100%` restores standard CSS table behaviour.
+fn stretch_single_column_cells(doc: &mut HtmlDocument) -> usize {
+    use markup5ever::{QualName, local_name, ns};
+    let mut changes: Vec<(blitz_dom::NodeId, String)> = Vec::new();
+    {
+        let base: &blitz_dom::BaseDocument = doc;
+        for (_, node) in base.tree().iter() {
+            let Some(tel) = node.element_data() else { continue };
+            if tel.name.local != local_name!("table") || node.primary_styles().is_none() {
+                continue;
+            }
+            let tw = node.final_layout().size.width;
+            if tw <= 0.0 {
+                continue;
+            }
+            let mut rows = Vec::new();
+            for &c in &node.children {
+                let Some(cn) = base.get_node(c) else { continue };
+                match cn.element_data().map(|e| e.name.local.as_ref()) {
+                    Some("tr") => rows.push(c),
+                    Some("tbody" | "thead" | "tfoot") => {
+                        for &r in &cn.children {
+                            if base.get_node(r).and_then(|n| n.element_data()).is_some_and(|e| e.name.local == local_name!("tr")) {
+                                rows.push(r);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if rows.is_empty() {
+                continue;
+            }
+            let mut single_cells = Vec::new();
+            let mut all_single = true;
+            for r in rows {
+                let Some(rn) = base.get_node(r) else { continue };
+                let cells: Vec<blitz_dom::NodeId> = rn
+                    .children
+                    .iter()
+                    .copied()
+                    .filter(|&c| base.get_node(c).and_then(|n| n.element_data()).is_some_and(|e| matches!(e.name.local.as_ref(), "td" | "th")))
+                    .collect();
+                if cells.len() != 1 {
+                    all_single = false;
+                    break;
+                }
+                single_cells.push(cells[0]);
+            }
+            if !all_single {
+                continue;
+            }
+            let hpad_table = {
+                let l = node.final_layout();
+                l.padding.left + l.padding.right + l.border.left + l.border.right
+            };
+            let inner_tw = (tw - hpad_table).max(0.0);
+            for cid in single_cells {
+                let Some(cn) = base.get_node(cid) else { continue };
+                let Some(cel) = cn.element_data() else { continue };
+                let cw = cn.final_layout().size.width;
+                if cw > 0.0 && cw < inner_tw - 2.0 && declared_px(cel).is_some() {
+                    let old = cel.attr(local_name!("style")).unwrap_or("").trim().trim_end_matches(';').to_owned();
+                    let sep = if old.is_empty() { "" } else { ";" };
+                    changes.push((cid, format!("{old}{sep}width:100% !important;box-sizing:border-box !important")));
+                }
+            }
+        }
+    }
+    let n = changes.len();
+    if n > 0 {
+        let mut m = doc.mutate();
+        for (id, style) in changes {
+            m.set_attribute(id, QualName::new(None, ns!(), local_name!("style")), &style);
+        }
+    }
+    n
+}
+
+/// Honor HTML legacy block/table centering that browsers implement via `text-align: -webkit-center`
+/// / `-moz-center` (`<center>`, `<td align="center">`, `<div align="center">`, `<table align="center">`).
+/// Blitz maps `align="center"` to `TextAlign::MozCenter` for inline text only and never centers
+/// block or table children in Taffy layout, causing 600-700 px email tables to sit flush left in
+/// wider columns.
+fn center_aligned_blocks(doc: &mut HtmlDocument) -> usize {
+    use markup5ever::{QualName, local_name, ns};
+    let mut changes: Vec<(blitz_dom::NodeId, String)> = Vec::new();
+    {
+        let base: &blitz_dom::BaseDocument = doc;
+        let is_zero_or_auto = |v: &str| {
+            let t = v.trim().to_ascii_lowercase();
+            t.is_empty() || t == "auto" || t == "0" || t == "0px" || t == "0pt"
+        };
+        let has_explicit_nonzero_h_margin = |el: &blitz_dom::node::ElementData, id: blitz_dom::NodeId| -> bool {
+            let ml = base.resolved_style_value(id, "margin-left");
+            let mr = base.resolved_style_value(id, "margin-right");
+            if !is_zero_or_auto(&ml) || !is_zero_or_auto(&mr) {
+                return true;
+            }
+            let st = el.attr(local_name!("style")).unwrap_or("").to_ascii_lowercase();
+            // Respect explicit asymmetric `margin-left: auto; margin-right: 0` etc.
+            let has_ml = st.contains("margin-left");
+            let has_mr = st.contains("margin-right");
+            has_ml != has_mr
+        };
+        for (id, node) in base.tree().iter() {
+            let Some(el) = node.element_data() else { continue };
+            if node.primary_styles().is_none() {
+                continue;
+            }
+            let tag: &str = &el.name.local;
+            if matches!(tag, "html" | "body" | "head" | "style" | "script" | "title" | "tr" | "tbody" | "thead" | "tfoot" | "td" | "th") {
+                continue;
+            }
+            let disp = base.resolved_style_value(id, "display");
+            if !matches!(disp.as_str(), "table" | "block" | "flow-root" | "flex" | "grid") {
+                continue;
+            }
+            if base.resolved_style_value(id, "float") != "none" {
+                continue;
+            }
+            if matches!(base.resolved_style_value(id, "position").as_str(), "absolute" | "fixed") {
+                continue;
+            }
+            let own_table_align = (tag == "table")
+                .then(|| el.attr(local_name!("align")).map(|v| v.trim().to_ascii_lowercase()))
+                .flatten();
+            let parent_mode = node
+                .parent
+                .and_then(|p| base.get_node(p).filter(|pn| pn.is_element() && pn.primary_styles().is_some()).map(|pn| (p, pn)))
+                .and_then(|(p, pn)| {
+                    if let Some(pel) = pn.element_data() {
+                        if pel.name.local == local_name!("center") {
+                            return Some("center");
+                        }
+                        if let Some(pa) = pel.attr(local_name!("align")).map(|v| v.trim().to_ascii_lowercase()) {
+                            return match pa.as_str() {
+                                "center" => Some("center"),
+                                "right" => Some("right"),
+                                "left" => None,
+                                _ => None,
+                            };
+                        }
+                    }
+                    let ta = base.resolved_style_value(p, "text-align");
+                    if ta == "-moz-center" || ta == "-webkit-center" {
+                        Some("center")
+                    } else if ta == "-moz-right" || ta == "-webkit-right" {
+                        Some("right")
+                    } else {
+                        None
+                    }
+                });
+            let mode = match own_table_align.as_deref() {
+                Some("center") => Some("center"),
+                Some("right") => Some("right"),
+                Some("left") => None,
+                _ => parent_mode,
+            };
+            let Some(mode) = mode else { continue };
+            if has_explicit_nonzero_h_margin(el, id) {
+                continue;
+            }
+            // Only apply when the element is a table, or a block with a width/max-width constraint
+            // (plain unconstrained blocks already fill 100% width).
+            if tag != "table" {
+                let w = base.resolved_style_value(id, "width");
+                let mw = base.resolved_style_value(id, "max-width");
+                let constrained = (!w.is_empty() && w != "auto" && w != "100%") || (!mw.is_empty() && mw != "none");
+                if !constrained {
+                    continue;
+                }
+            }
+            let old = el.attr(local_name!("style")).unwrap_or("").trim().trim_end_matches(';').to_owned();
+            let sep = if old.is_empty() { "" } else { ";" };
+            let add = if mode == "center" {
+                "margin-left:auto !important;margin-right:auto !important"
+            } else {
+                "margin-left:auto !important;margin-right:0 !important"
+            };
+            changes.push((id, format!("{old}{sep}{add}")));
+        }
+    }
+    let n = changes.len();
+    if n > 0 {
+        let mut m = doc.mutate();
+        for (id, style) in changes {
+            m.set_attribute(id, QualName::new(None, ns!(), local_name!("style")), &style);
+        }
+    }
+    n
+}
+
+/// Honor classic 3-cell email centering tables (`<tr><td>&nbsp;</td><td width="600">...</td><td>&nbsp;</td></tr>`,
+/// used by Lee Munroe, Mailgun, etc.). In CSS 2.1 auto table layout, two unsized empty flanking
+/// cells split leftover width 50/50 around a fixed middle cell; Blitz's auto table grid leaves
+/// the flanking columns unsized and pins the middle cell left.
+fn center_spacer_tables(doc: &mut HtmlDocument) -> usize {
+    use markup5ever::{QualName, local_name, ns};
+    let mut changes: Vec<(blitz_dom::NodeId, markup5ever::LocalName, String)> = Vec::new();
+    {
+        let base: &blitz_dom::BaseDocument = doc;
+        let is_empty_spacer = |cid: blitz_dom::NodeId| -> bool {
+            let Some(cn) = base.get_node(cid) else { return false };
+            let Some(el) = cn.element_data() else { return false };
+            if !matches!(el.name.local.as_ref(), "td" | "th") {
+                return false;
+            }
+            if el.attr(local_name!("width")).is_some_and(|w| !w.trim().is_empty()) {
+                return false;
+            }
+            if el.attr(local_name!("style")).is_some_and(|s| s.to_ascii_lowercase().contains("width")) {
+                return false;
+            }
+            cn.children.iter().all(|&k| {
+                base.get_node(k).is_some_and(|kn| {
+                    kn.text_data().is_some_and(|t| {
+                        t.content.chars().all(|c| c.is_whitespace() || matches!(c, '\u{a0}' | '\u{200b}' | '\u{feff}'))
+                    })
+                })
+            })
+        };
+        for (tid, node) in base.tree().iter() {
+            let Some(tel) = node.element_data() else { continue };
+            if tel.name.local != local_name!("table") || node.primary_styles().is_none() {
+                continue;
+            }
+            // Only full-width outer wrapper tables.
+            let full_w = tel.attr(local_name!("width")).is_some_and(|w| w.trim() == "100%")
+                || tel.attr(local_name!("style")).is_some_and(|s| s.to_ascii_lowercase().replace(' ', "").contains("width:100%"));
+            if !full_w {
+                continue;
+            }
+            let mut rows = Vec::new();
+            for &c in &node.children {
+                let Some(cn) = base.get_node(c) else { continue };
+                match cn.element_data().map(|e| e.name.local.as_ref()) {
+                    Some("tr") => rows.push(c),
+                    Some("tbody" | "thead" | "tfoot") => {
+                        for &r in &cn.children {
+                            if base.get_node(r).and_then(|n| n.element_data()).is_some_and(|e| e.name.local == local_name!("tr")) {
+                                rows.push(r);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if rows.is_empty() {
+                continue;
+            }
+            let mut needs_fixed = false;
+            let mut hide_spacers: Vec<blitz_dom::NodeId> = Vec::new();
+            for r in rows {
+                let Some(rn) = base.get_node(r) else { continue };
+                let kids: Vec<blitz_dom::NodeId> = rn
+                    .children
+                    .iter()
+                    .copied()
+                    .filter(|&c| base.get_node(c).is_some_and(|n| n.is_element()))
+                    .collect();
+                if kids.len() != 3 {
+                    continue;
+                }
+                let (left, mid, right) = (kids[0], kids[1], kids[2]);
+                if !is_empty_spacer(left) || !is_empty_spacer(right) {
+                    continue;
+                }
+                let Some(mn) = base.get_node(mid) else { continue };
+                let Some(mel) = mn.element_data() else { continue };
+                if !matches!(mel.name.local.as_ref(), "td" | "th") {
+                    continue;
+                }
+                let mid_disp = base.resolved_style_value(mid, "display");
+                if mid_disp == "block" {
+                    // Mailgun pattern: `<td style="display:block; max-width:600px; margin:0 auto">`
+                    // flanked by empty `<td></td>` cells. Hiding the zero-content flanking spacers
+                    // lets the centered block cell use the full table width and its own `margin: 0 auto`.
+                    hide_spacers.push(left);
+                    hide_spacers.push(right);
+                } else if let Some((wanted, inline)) = declared_width(mel) {
+                    // Lee Munroe pattern: `<td>&nbsp;</td><td width="600">...</td><td>&nbsp;</td>`.
+                    // Under `table-layout: fixed`, Blitz's table grid assigns `minmax(0, 1fr)` to
+                    // both flanking columns, splitting free space 50/50.
+                    needs_fixed = true;
+                    // Fixed tracks don't shrink like the original auto-layout cell. Keep its
+                    // intended width on a wide table, but let it fit a narrow picture wrapper.
+                    // A width attribute must stay a hint below the sender's stylesheet rules.
+                    let table_width = node.final_layout().size.width;
+                    if table_width > 0.0 && wanted > table_width && base.resolved_style_value(tid, "table-layout") == "auto" {
+                        if inline {
+                            let old = mel.attr(local_name!("style")).unwrap_or("").trim().trim_end_matches(';');
+                            changes.push((mid, local_name!("style"), format!("{old};width:min(100%,{wanted}px)")));
+                        } else {
+                            changes.push((mid, local_name!("width"), "100%".to_owned()));
+                        }
+                    }
+                }
+            }
+            if needs_fixed && base.resolved_style_value(tid, "table-layout") != "fixed" {
+                let old = tel.attr(local_name!("style")).unwrap_or("").trim().trim_end_matches(';').to_owned();
+                let sep = if old.is_empty() { "" } else { ";" };
+                changes.push((tid, local_name!("style"), format!("{old}{sep}table-layout:fixed")));
+            }
+            for sid in hide_spacers {
+                if let Some(sel) = base.get_node(sid).and_then(|n| n.element_data()) {
+                    let old = sel.attr(local_name!("style")).unwrap_or("").trim().trim_end_matches(';').to_owned();
+                    let sep = if old.is_empty() { "" } else { ";" };
+                    changes.push((sid, local_name!("style"), format!("{old}{sep}display:none !important")));
+                }
+            }
+        }
+    }
+    let n = changes.len();
+    if n > 0 {
+        let mut m = doc.mutate();
+        for (id, name, value) in changes {
+            m.set_attribute(id, QualName::new(None, ns!(), name), &value);
+        }
+    }
+    n
+}
+
+/// Prevent content-box padded table cells (e.g. `.mini-block { width: 498px; padding: 12px 75px }`
+/// inside a 500 px parent cell) from overflowing their enclosing table in Blitz's table grid.
+fn constrain_padded_cells(doc: &mut HtmlDocument) -> usize {
+    use markup5ever::{QualName, local_name, ns};
+    let mut changes: Vec<(blitz_dom::NodeId, String)> = Vec::new();
+    {
+        let base: &blitz_dom::BaseDocument = doc;
+        let Some(root) = base.try_root_element() else { return 0 };
+        let vw = root.final_layout().size.width;
+        for (id, node) in base.tree().iter() {
+            let Some(el) = node.element_data() else { continue };
+            if !matches!(el.name.local.as_ref(), "td" | "th") || node.primary_styles().is_none() {
+                continue;
+            }
+            if base.resolved_style_value(id, "box-sizing") == "border-box" {
+                continue;
+            }
+            let l = node.final_layout();
+            let hpad = l.padding.left + l.padding.right + l.border.left + l.border.right;
+            if hpad <= 1.0 {
+                continue;
+            }
+            // Check if this cell exceeds its enclosing table or pushes past the viewport.
+            let mut table = node.parent;
+            while let Some(t) = table.and_then(|t| base.get_node(t)) {
+                if t.element_data().is_some_and(|e| e.name.local == local_name!("table")) {
+                    break;
+                }
+                table = t.parent;
+            }
+            let Some(tid) = table else { continue };
+            let Some(tn) = base.get_node(tid) else { continue };
+            let tw = tn.final_layout().size.width;
+            let parent_w = tn.parent.and_then(|p| base.get_node(p)).map_or(vw, |pn| {
+                let pl = pn.final_layout();
+                (pl.size.width - pl.padding.left - pl.padding.right).max(0.0)
+            });
+            let cell_r = base.get_client_bounding_rect(id).map_or(0.0, |r| r.x + r.width);
+            if l.size.width > parent_w + 1.0 || tw > parent_w + 1.0 || cell_r > f64::from(vw) + 1.0 {
+                let old = el.attr(local_name!("style")).unwrap_or("").trim().trim_end_matches(';').to_owned();
+                let sep = if old.is_empty() { "" } else { ";" };
+                changes.push((id, format!("{old}{sep}box-sizing:border-box !important")));
+            }
+        }
+    }
+    let n = changes.len();
+    if n > 0 {
+        let mut m = doc.mutate();
+        for (id, style) in changes {
+            m.set_attribute(id, QualName::new(None, ns!(), local_name!("style")), &style);
+        }
+    }
+    n
+}
+
+/// Propagate an explicit opaque background color from `<body>` to `<html>` when `<html>` has no
+/// background of its own (CSS Backgrounds 3 §2.11.2), so an email's own background reaches the
+/// full edges of its box.
+fn propagate_body_background(doc: &mut HtmlDocument) -> usize {
+    use markup5ever::{QualName, local_name, ns};
+    let change = {
+        let base: &blitz_dom::BaseDocument = doc;
+        let Some(root) = base.try_root_element() else { return 0 };
+        if ground::solid(&base.resolved_style_value(root.id, "background-color")).is_some()
+            || base.resolved_style_value(root.id, "background-image").contains("url(")
+        {
+            return 0;
+        }
+        let body = base.tree().iter().find(|(_, n)| {
+            n.element_data().is_some_and(|e| e.name.local == local_name!("body")) && n.primary_styles().is_some()
+        });
+        let Some((body_id, _)) = body else { return 0 };
+        let bg = base.resolved_style_value(body_id, "background-color");
+        let Some([r, g, b]) = ground::solid(&bg) else { return 0 };
+        let old = root
+            .element_data()
+            .and_then(|e| e.attr(local_name!("style")))
+            .unwrap_or("")
+            .trim()
+            .trim_end_matches(';')
+            .to_owned();
+        let sep = if old.is_empty() { "" } else { ";" };
+        Some((root.id, format!("{old}{sep}background-color:rgb({r},{g},{b})")))
+    };
+    if let Some((root_id, style)) = change {
+        let mut m = doc.mutate();
+        m.set_attribute(root_id, QualName::new(None, ns!(), local_name!("style")), &style);
+        1
+    } else {
+        0
+    }
+}
+
+/// Collapse `<img>` elements whose author CSS explicitly sets `height: 0px` (e.g. Oxygen's
+/// `.force-width-gmail { min-width: 600px; height: 0px !important }` spacer hack) that Blitz's
+/// replaced layout otherwise paints at natural height.
+fn hide_zero_height_images(doc: &mut HtmlDocument) -> usize {
+    use markup5ever::{QualName, local_name, ns};
+    let targets: Vec<(blitz_dom::NodeId, String)> = {
+        let base: &blitz_dom::BaseDocument = doc;
+        base.tree()
+            .iter()
+            .filter_map(|(id, node)| {
+                let el = node.element_data()?;
+                if el.name.local != local_name!("img") || node.final_layout().size.height <= 1.0 {
+                    return None;
+                }
+                let styles = node.primary_styles()?;
+                // resolved_style_value("height") returns the used layout height (e.g. 300px after
+                // min-width aspect clamping), so inspect the computed CSS height directly.
+                let h_dbg = format!("{:?}", styles.get_position().height);
+                let zero_attr = el.attr(local_name!("height")).is_some_and(|h| matches!(h.trim(), "0" | "0px"));
+                let zero_css = h_dbg.contains("Length(0.0)") && !h_dbg.contains("Calc");
+                if zero_attr || zero_css {
+                    let old = el.attr(local_name!("style")).unwrap_or("").trim().trim_end_matches(';').to_owned();
+                    let sep = if old.is_empty() { "" } else { ";" };
+                    Some((id, format!("{old}{sep}display:none !important")))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    };
+    if targets.is_empty() {
+        return 0;
+    }
+    let mut m = doc.mutate();
+    for (id, style) in &targets {
+        m.set_attribute(*id, QualName::new(None, ns!(), local_name!("style")), style);
+    }
+    targets.len()
+}
+
+/// CSS 2.1 §17.5.2.2: an auto-layout table expands to at least its cells' minimum content width
+/// (e.g. `<table width="300"><tr><td><div style="width:400px">` expands to 400 px so it centres
+/// cleanly instead of spilling 100 px right of a 300 px box), and a fixed-width or bounded table
+/// whose mixed/class-styled cells exceed its container width fits them proportionally inside it.
+fn fit_narrow_tables(doc: &mut HtmlDocument) -> usize {
+    use markup5ever::{QualName, local_name, ns};
+    let mut changes: Vec<(blitz_dom::NodeId, String)> = Vec::new();
+    {
+        let base: &blitz_dom::BaseDocument = doc;
+        let Some(root) = base.try_root_element() else { return 0 };
+        let vw = root.final_layout().size.width;
+        let parse_px = |v: &str| -> Option<f32> {
+            let t = v.trim();
+            t.strip_suffix("px").and_then(|n| n.trim().parse::<f32>().ok()).filter(|&n| n > 10.0)
+        };
+        for (tid, node) in base.tree().iter() {
+            let Some(tel) = node.element_data() else { continue };
+            if tel.name.local != local_name!("table") || node.primary_styles().is_none() {
+                continue;
+            }
+            if base.resolved_style_value(tid, "display") == "none" {
+                continue;
+            }
+            let tw = node.final_layout().size.width;
+            if tw <= 0.0 {
+                continue;
+            }
+            let tx = node.absolute_position(0.0, 0.0).x;
+            let cells: Vec<blitz_dom::NodeId> = node.layout_children.borrow().as_ref().map(|c| c.to_vec()).unwrap_or_default();
+            if cells.is_empty() {
+                continue;
+            }
+            // Case A: single-column fixed table narrower than its cell's direct child content
+            // (e.g. 47-repro-table-narrower-than-cells or Mailchimp 320px wrapper around 600px
+            // body): expand the table to wrap its child so it centres/scales cleanly.
+            let mut max_child_right = tx + tw;
+            let mut single_col = true;
+            let mut seen_parents = Vec::new();
+            for &c in &cells {
+                let Some(cn) = base.get_node(c) else { continue };
+                if !cn.element_data().is_some_and(|e| matches!(e.name.local.as_ref(), "td" | "th"))
+                    || cn.primary_styles().is_none()
+                    || base.resolved_style_value(c, "display") == "none"
+                {
+                    continue;
+                }
+                if seen_parents.contains(&cn.parent) {
+                    single_col = false;
+                } else {
+                    seen_parents.push(cn.parent);
+                }
+                for &k in &cn.children {
+                    let Some(kn) = base.get_node(k) else { continue };
+                    if !kn.is_element() || kn.primary_styles().is_none() || base.resolved_style_value(k, "display") == "none" {
+                        continue;
+                    }
+                    let kw = kn.final_layout().size.width;
+                    if kw <= 0.0 {
+                        continue;
+                    }
+                    let kr = kn.absolute_position(0.0, 0.0).x + kw;
+                    if kr > max_child_right {
+                        max_child_right = kr;
+                    }
+                }
+            }
+            if single_col && max_child_right > tx + tw + 2.0 && declared_px(tel).is_some() {
+                let needed = (max_child_right - tx).ceil();
+                if needed <= 2000.0 && needed > tw + 2.0 {
+                    let old = tel.attr(local_name!("style")).unwrap_or("").trim().trim_end_matches(';').to_owned();
+                    let sep = if old.is_empty() { "" } else { ";" };
+                    changes.push((tid, format!("{old}{sep}width:{needed:.0}px !important")));
+                    continue;
+                }
+            }
+            // Case B: multi-cell row (including mixed px/auto or stylesheet-class widths like
+            // Foundation .large-4 + .large-12 + .large-4) whose laid-out cells sum past the
+            // table's width OR an enclosing fixed-width container table: rescale proportionally.
+            if !single_col {
+                // Nearest explicitly declared px container cap on this table or an ancestor
+                // table/cell/div (never the transient viewport width, so fit_width and live
+                // resize stay symmetric).
+                let mut declared_cap: Option<f32> = None;
+                let mut cur = Some(tid);
+                while let Some(aid) = cur {
+                    let Some(an) = base.get_node(aid) else { break };
+                    if let Some(ael) = an.element_data() && an.primary_styles().is_some() {
+                        if let Some(px) = declared_px(ael).filter(|&p| p >= 120.0) {
+                            declared_cap = Some(declared_cap.map_or(px, |c| c.min(px)));
+                        }
+                        if let Some(px) = parse_px(&base.resolved_style_value(aid, "max-width")).filter(|&p| p >= 120.0) {
+                            declared_cap = Some(declared_cap.map_or(px, |c| c.min(px)));
+                        }
+                        if aid != tid
+                            && let Some(px) = parse_px(&base.resolved_style_value(aid, "width")).filter(|&p| p >= 120.0 && p < vw - 1.0)
+                        {
+                            declared_cap = Some(declared_cap.map_or(px, |c| c.min(px)));
+                        }
+                    }
+                    cur = an.parent;
+                }
+                let cap_w = declared_cap.map_or(tw, |c| tw.min(c));
+                let _ = vw;
+                type NarrowCell = (blitz_dom::NodeId, f32, Vec<(blitz_dom::NodeId, f32)>);
+                let mut rows: Vec<(Option<blitz_dom::NodeId>, Vec<NarrowCell>)> = Vec::new();
+                for &c in &cells {
+                    let Some(cn) = base.get_node(c) else { continue };
+                    if !cn.element_data().is_some_and(|e| matches!(e.name.local.as_ref(), "td" | "th"))
+                        || cn.primary_styles().is_none()
+                        || base.resolved_style_value(c, "display") != "table-cell"
+                    {
+                        continue;
+                    }
+                    let cw = cn.final_layout().size.width;
+                    let cx = cn.absolute_position(0.0, 0.0).x;
+                    // Find any descendant <img> painted wider than its own cell (e.g. an unsized
+                    // image inside a narrow sidebar cell that Blitz lets bleed over adjacent cells).
+                    let mut wide_imgs: Vec<(blitz_dom::NodeId, f32)> = Vec::new();
+                    let mut max_img_need = cw;
+                    let mut stack: Vec<blitz_dom::NodeId> = cn.children.to_vec();
+                    let mut seen = 0usize;
+                    while let Some(d) = stack.pop() {
+                        seen += 1;
+                        if seen > 250 {
+                            break;
+                        }
+                        let Some(dn) = base.get_node(d) else { continue };
+                        if !dn.is_element() || dn.primary_styles().is_none() || base.resolved_style_value(d, "display") == "none" {
+                            continue;
+                        }
+                        if dn.element_data().is_some_and(|e| e.name.local == local_name!("img")) {
+                            let iw = dn.final_layout().size.width;
+                            let ir = dn.absolute_position(0.0, 0.0).x + iw;
+                            if iw > 0.0 && ir > cx + cw + 4.0 {
+                                wide_imgs.push((d, iw));
+                                max_img_need = max_img_need.max(ir - cx);
+                            }
+                        } else {
+                            stack.extend(dn.children.iter().copied());
+                        }
+                    }
+                    match rows.iter_mut().find(|(r, _)| *r == cn.parent) {
+                        Some((_, v)) => v.push((c, max_img_need, wide_imgs)),
+                        None => rows.push((cn.parent, vec![(c, max_img_need, wide_imgs)])),
+                    }
+                }
+                let one_row = rows.len() == 1;
+                let mut touched_table = false;
+                for (_, row) in rows {
+                    if row.len() < 2 {
+                        continue;
+                    }
+                    let sum: f32 = row.iter().map(|(_, w, _)| *w).sum();
+                    let has_wide_img = row.iter().any(|(_, _, imgs)| !imgs.is_empty());
+                    let has_anon = row.iter().any(|(c, _, _)| {
+                        base.get_node(*c)
+                            .and_then(|n| n.element_data())
+                            .is_some_and(|e| e.attrs().iter().any(|a| &*a.name.local == ANON))
+                    });
+                    if sum <= cap_w + 4.0 && !has_wide_img {
+                        continue;
+                    }
+                    if sum > cap_w + 4.0 && !has_anon {
+                        if one_row && !touched_table {
+                            let old = tel.attr(local_name!("style")).unwrap_or("").trim().trim_end_matches(';').to_owned();
+                            let sep = if old.is_empty() { "" } else { ";" };
+                            let sizing = match declared_cap.filter(|&c| tw > c + 4.0) {
+                                Some(c) => format!(";width:100% !important;max-width:{c:.0}px !important"),
+                                None => String::new(),
+                            };
+                            changes.push((tid, format!("{old}{sep}table-layout:fixed !important{sizing}")));
+                            touched_table = true;
+                        }
+                        for (c, cw, imgs) in row {
+                            let Some(cel) = base.get_node(c).and_then(|n| n.element_data()) else { continue };
+                            let pct = ((cw.max(1.0) / sum) * 10000.0).floor() / 100.0;
+                            let old = cel.attr(local_name!("style")).unwrap_or("").trim().trim_end_matches(';').to_owned();
+                            let sep = if old.is_empty() { "" } else { ";" };
+                            changes.push((c, format!("{old}{sep}box-sizing:border-box !important;width:{pct}% !important;min-width:0 !important")));
+                            let share_px = cap_w * (pct / 100.0);
+                            for (img_id, iw) in imgs {
+                                if iw > share_px + 2.0
+                                    && let Some(iel) = base.get_node(img_id).and_then(|n| n.element_data())
+                                {
+                                    let iold = iel.attr(local_name!("style")).unwrap_or("").trim().trim_end_matches(';').to_owned();
+                                    let isep = if iold.is_empty() { "" } else { ";" };
+                                    changes.push((img_id, format!("{iold}{isep}max-width:100% !important;height:auto !important")));
+                                }
+                            }
+                        }
+                    } else if has_wide_img {
+                        for (_, _, imgs) in row {
+                            for (img_id, _) in imgs {
+                                if let Some(iel) = base.get_node(img_id).and_then(|n| n.element_data()) {
+                                    let iold = iel.attr(local_name!("style")).unwrap_or("").trim().trim_end_matches(';').to_owned();
+                                    let isep = if iold.is_empty() { "" } else { ";" };
+                                    changes.push((img_id, format!("{iold}{isep}max-width:100% !important;height:auto !important")));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let n = changes.len();
+    if n > 0 {
+        let mut m = doc.mutate();
+        for (id, style) in changes {
+            m.set_attribute(id, QualName::new(None, ns!(), local_name!("style")), &style);
+        }
+    }
+    n
+}
+
+/// Degrade any `<img>` whose resource failed to load or decode (missing `cid:`, invalid `data:`,
+/// corrupt bytes) to its `alt` text so broken images never leave invisible 0x0 gaps or empty boxes.
+fn degrade_broken_images(doc: &mut HtmlDocument) -> usize {
+    use markup5ever::{QualName, local_name, ns};
+    let broken: Vec<(blitz_dom::NodeId, String, bool)> = {
+        let base: &blitz_dom::BaseDocument = doc;
+        base.tree()
+            .iter()
+            .filter_map(|(id, node)| {
+                let el = node.element_data()?;
+                if el.name.local != local_name!("img") || node.primary_styles().is_none() {
+                    return None;
+                }
+                if el.raster_image_data().is_some() || el.svg_data().is_some() {
+                    return None;
+                }
+                let alt = el.attr(local_name!("alt")).unwrap_or("").trim().to_owned();
+                let block = base.resolved_style_value(id, "display") == "block";
+                Some((id, alt, block))
+            })
+            .collect()
+    };
+    if broken.is_empty() {
+        return 0;
+    }
+    let qual_style = QualName::new(None, ns!(), local_name!("style"));
+    let mut m = doc.mutate();
+    for (id, alt, block) in &broken {
+        if !m.node_has_parent(*id) {
+            continue;
+        }
+        if alt.is_empty() {
+            m.set_attribute(*id, qual_style.clone(), "display:none !important");
+        } else {
+            let disp = if *block { "block" } else { "inline-block" };
+            let span = m.create_element(
+                QualName::new(None, ns!(html), local_name!("span")),
+                vec![
+                    blitz_dom::Attribute { name: QualName::new(None, ns!(), "data-inbox-broken-img".into()), value: "1".into() },
+                    blitz_dom::Attribute { name: qual_style.clone(), value: format!("display:{disp};max-width:100%;color:inherit;font-size:13px;line-height:1.4;opacity:0.8;overflow-wrap:anywhere;") },
+                ],
+            );
+            let text = m.create_text_node(alt);
+            m.append_children(span, &[text]);
+            m.insert_nodes_before(*id, &[span]);
+            m.remove_and_drop_node(*id);
+        }
+    }
+    broken.len()
+}
+
 /// In a `table-layout: fixed` table, a cell given a share of the width (`width="100%"`) and
 /// padding came out its share plus its padding in Blitz: a page table's `<td width="100%"
 /// style="padding: 40px 16px">` ran 32 px past the page and cut off the card's right edge. A
@@ -2139,7 +3017,9 @@ fn fixed_percent_cells(doc: &mut HtmlDocument) -> usize {
         let base: &blitz_dom::BaseDocument = doc;
         for (id, node) in base.tree().iter() {
             let Some(el) = node.element_data() else { continue };
-            if !matches!(el.name.local.as_ref(), "td" | "th") {
+            let is_cell = matches!(el.name.local.as_ref(), "td" | "th")
+                || (node.primary_styles().is_some() && base.resolved_style_value(id, "display") == "table-cell");
+            if !is_cell {
                 continue;
             }
             let pad = node.final_layout().padding;
@@ -2258,6 +3138,26 @@ fn oversized_cells(doc: &mut HtmlDocument) -> usize {
             // share of it, so it's made fixed; a table of more rows is left automatic.
             let fixed_ok = one_row && node.element_data().is_some_and(|e| share_table || declared_width(e).is_some());
             for (_, row) in rows {
+                // A single-cell auto table can inflate past the containing cell. Keep its
+                // width hint inside that cell; fit_narrow_tables handles multi-column rows.
+                let mut width = width;
+                if row.len() == 1 && !share_table && node.element_data().and_then(declared_px).is_none() {
+                    let mut up = node.parent;
+                    while let Some(parent) = up.and_then(|p| base.get_node(p)) {
+                        if let Some(el) = parent.element_data()
+                            && matches!(el.name.local.as_ref(), "td" | "th")
+                            && declared_px(el).is_some()
+                        {
+                            let cell = parent.final_layout();
+                            let room = cell.size.width - cell.padding.left - cell.padding.right - cell.border.left - cell.border.right;
+                            if room > 0.0 {
+                                width = width.min(room);
+                            }
+                            break;
+                        }
+                        up = parent.parent;
+                    }
+                }
                 let sum: f32 = row.iter().map(|(_, g, _)| g).sum();
                 let all_given = row.iter().all(|(_, g, pad)| *g > *pad);
                 // A row that doesn't fit its table, or that fills a share-sized table exactly (it
@@ -2696,7 +3596,37 @@ fn free_page_height(doc: &mut HtmlDocument) {
         let base: &blitz_dom::BaseDocument = doc;
         let Some(root) = base.try_root_element() else { return };
         let body = root.children.iter().copied().find(|&c| base.get_node(c).and_then(|n| n.element_data()).is_some_and(|e| e.name.local == local_name!("body")));
-        for id in std::iter::once(root.id).chain(body) {
+        let mut targets: Vec<blitz_dom::NodeId> = std::iter::once(root.id).chain(body).collect();
+        // Also free percentage heights on top-level page wrapper tables/divs directly under <body>
+        // (or inside a direct <center> wrapper), since html/body are now auto-height and Blitz's
+        // table grid otherwise clamps wrapper rows to the synthetic media-viewport height.
+        let is_pct_height = |el: &blitz_dom::node::ElementData| {
+            el.attr(local_name!("height")).is_some_and(|h| h.trim().ends_with('%'))
+                || el.attr(local_name!("style")).is_some_and(|s| {
+                    s.split(';').filter_map(|d| d.split_once(':')).any(|(k, v)| {
+                        k.trim().eq_ignore_ascii_case("height")
+                            && v.replace("!important", "").trim().ends_with('%')
+                    })
+                })
+                || el.attr(local_name!("id")).is_some_and(|id| {
+                    id.eq_ignore_ascii_case("bodytable") || id.eq_ignore_ascii_case("backgroundtable")
+                })
+                || el.attr(local_name!("class")).is_some_and(|c| c.split_whitespace().any(|w| w.eq_ignore_ascii_case("body")))
+        };
+        if let Some(bid) = body && let Some(bn) = base.get_node(bid) {
+            let mut top_kids: Vec<blitz_dom::NodeId> = bn.children.to_vec();
+            while let Some(c) = top_kids.pop() {
+                let Some(cn) = base.get_node(c) else { continue };
+                let Some(el) = cn.element_data() else { continue };
+                let tag: &str = &el.name.local;
+                if tag == "center" {
+                    top_kids.extend(cn.children.iter().copied());
+                } else if matches!(tag, "table" | "div") && is_pct_height(el) {
+                    targets.push(c);
+                }
+            }
+        }
+        for id in targets {
             let Some(el) = base.get_node(id).and_then(|n| n.element_data()) else { continue };
             let old = el.attr(local_name!("style")).unwrap_or("").trim().trim_end_matches(';').to_owned();
             let sep = if old.is_empty() { "" } else { ";" };
@@ -2760,16 +3690,17 @@ fn lowest_bottom(base: &blitz_dom::BaseDocument, id: blitz_dom::NodeId, clip: f3
 fn adopt_orphan_boxes(doc: &mut HtmlDocument) -> usize {
     use markup5ever::{QualName, local_name, ns};
     let base: &blitz_dom::BaseDocument = doc;
-    let mut runs: Vec<(bool, Vec<blitz_dom::NodeId>)> = Vec::new();
+    // (in_row, sole_in_row, nodes_to_wrap)
+    let mut runs: Vec<(bool, bool, Vec<blitz_dom::NodeId>)> = Vec::new();
     let Some(root) = base.try_root_element() else { return 0 };
     let mut stack = vec![root.id];
     while let Some(id) = stack.pop() {
         let Some(node) = base.get_node(id) else { continue };
         stack.extend(node.children.iter().copied());
         let Some(el) = node.element_data() else { continue };
-        // Tables, the divs builders style as tables (`display: table` / `table-cell`), and
-        // cells a phone layout restyles as tables (`td.container{display:table}`).
-        if !matches!(el.name.local.as_ref(), "table" | "thead" | "tbody" | "tfoot" | "tr" | "div" | "td" | "th") {
+        // A CSS table can have any tag, including a newsletter’s outer <center>.
+        // Keep the row/group candidates too: those are not table roots in Blitz.
+        if !node.flags.is_table_root() && !matches!(el.name.local.as_ref(), "table" | "thead" | "tbody" | "tfoot" | "tr" | "div" | "td" | "th") {
             continue;
         }
         let in_row = match base.resolved_style_value(id, "display").as_str() {
@@ -2777,14 +3708,22 @@ fn adopt_orphan_boxes(doc: &mut HtmlDocument) -> usize {
             "table" | "inline-table" | "table-row-group" | "table-header-group" | "table-footer-group" => false,
             _ => continue,
         };
+        // A multi-cell <tr> with real sibling table-cells (e.g. a block-displayed spacer cell
+        // between fixed-width cells) must give its anonymous cell auto width per CSS 2.1 §17.2.1;
+        // width:100% belongs only when the wrapped run is the sole cell in its row.
+        let sole_in_row = !in_row
+            || !node.children.iter().any(|&c| {
+                base.get_node(c).is_some_and(|cn| cn.is_element())
+                    && base.resolved_style_value(c, "display") == "table-cell"
+            });
         let mut run: Vec<blitz_dom::NodeId> = Vec::new();
-        let flush = |run: &mut Vec<blitz_dom::NodeId>, runs: &mut Vec<(bool, Vec<blitz_dom::NodeId>)>| {
+        let flush = |run: &mut Vec<blitz_dom::NodeId>, runs: &mut Vec<(bool, bool, Vec<blitz_dom::NodeId>)>| {
             // Whitespace after the last box stays where it is.
             while run.last().is_some_and(|&c| base.get_node(c).is_some_and(|n| !n.is_element())) {
                 run.pop();
             }
             if !run.is_empty() {
-                runs.push((in_row, std::mem::take(run)));
+                runs.push((in_row, sole_in_row, std::mem::take(run)));
             }
         };
         for &c in node.children.iter() {
@@ -2831,12 +3770,35 @@ fn adopt_orphan_boxes(doc: &mut HtmlDocument) -> usize {
     let qual = |local| QualName::new(None, ns!(html), local);
     let mark = || blitz_dom::Attribute { name: QualName::new(None, ns!(), ANON.into()), value: String::new() };
     let mut m = doc.mutate();
-    for (in_row, run) in &runs {
-        let cell = m.create_element(qual(local_name!("td")), vec![blitz_dom::Attribute { name: QualName::new(None, ns!(), local_name!("style")), value: "padding:0;border:0".into() }, mark()]);
+    for (in_row, sole_in_row, run) in &runs {
+        let style = if *sole_in_row {
+            "display:table-cell !important;width:100% !important;padding:0 !important;border:0 !important"
+        } else {
+            "display:table-cell !important;padding:0 !important;border:0 !important"
+        };
+        let cell = m.create_element(
+            qual(local_name!("td")),
+            vec![
+                blitz_dom::Attribute {
+                    name: QualName::new(None, ns!(), local_name!("style")),
+                    value: style.into(),
+                },
+                mark(),
+            ],
+        );
         m.insert_nodes_before(run[0], &[cell]);
         m.append_children(cell, run);
         if !in_row {
-            let row = m.create_element(qual(local_name!("tr")), vec![mark()]);
+            let row = m.create_element(
+                qual(local_name!("tr")),
+                vec![
+                    blitz_dom::Attribute {
+                        name: QualName::new(None, ns!(), local_name!("style")),
+                        value: "display:table-row !important".into(),
+                    },
+                    mark(),
+                ],
+            );
             m.insert_nodes_before(cell, &[row]);
             m.append_children(row, &[cell]);
         }
@@ -2906,9 +3868,9 @@ fn release_orphan_boxes(doc: &mut HtmlDocument) -> usize {
     made.len()
 }
 
-/// The smallest zoom `fit_width` scales mail to; anything still wider is clipped. Below this,
-/// a sender's 13 pixel type falls under 8 points.
-const MIN_ZOOM: f32 = 0.6;
+/// The smallest zoom `fit_width` scales mail to so even very wide fixed newsletters (~1500 px)
+/// fit cleanly inside narrow reader columns (including 640x440) without clipping links or icons.
+const MIN_ZOOM: f32 = 0.35;
 
 /// When the laid-out mail reaches past `width_pt` (a fixed 600 pixel design in a 480 point
 /// pane, a table whose columns can't narrow enough), lays it out again as wide as it needs and
@@ -3090,28 +4052,9 @@ fn restyle(doc: &mut HtmlDocument) {
 /// attributes, cells added around boxes) on a full pass.
 fn rebuild(doc: &mut HtmlDocument) {
     PASSES.with(|p| p.set(p.get() + 1));
-    forget_row_boxes(doc);
     doc.set_incremental_layout(false);
     doc.resolve(0.0);
     doc.set_incremental_layout(true);
-}
-
-/// Blitz builds no boxes for a table's rows and row groups (a table lays out its cells
-/// directly), but a row a media query turned into a block got a box list of its own, and when
-/// it turns back into a row Blitz keeps that list while its cells now point at the table
-/// (blitz-dom 0.3.0-beta.5: `collect_table_cells` in `layout/table.rs` removes the row's
-/// construction damage, so `resolve_layout_children_recursive` never clears it; debug builds
-/// catch it in `resolve.rs`'s `assert_layout_parents_consistent` and panic, release builds keep
-/// the stale list, which nothing reaches). Dropping every row's and row group's list before a
-/// full rebuild gives each the list it would have in a fresh document.
-fn forget_row_boxes(doc: &mut HtmlDocument) {
-    let base: &blitz_dom::BaseDocument = doc;
-    for (_, node) in base.tree().iter() {
-        let row = node.element_data().is_some_and(|e| matches!(e.name.local.as_ref(), "tr" | "tbody" | "thead" | "tfoot"));
-        if row {
-            node.layout_children.borrow_mut().take();
-        }
-    }
 }
 
 /// Lays the document out at another viewport, from scratch, without the cells
@@ -3177,11 +4120,11 @@ fn fit_width(doc: &mut HtmlDocument, width_pt: f32, scale: f32, scheme: ColorSch
         // fitting) takes up to three more, with a point of slack each, so that sliver isn't cut
         // off. Mail further out is left to the check below, as before.
         let sliver = |over: f32, zoom: f32| over * zoom <= (width_pt * 0.01).max(4.0);
-        for step in 0..6 {
-            if over <= 1.0 || zoom <= min_zoom || (step >= 3 && !sliver(over, zoom)) {
+        for step in 0..7 {
+            if over <= 1.0 || zoom <= min_zoom || (step >= 4 && !sliver(over, zoom)) {
                 break;
             }
-            let css = width_pt / zoom + over + if step >= 3 { 1.0 } else { 0.0 };
+            let css = width_pt / zoom + over + 1.0;
             zoom = (width_pt / css).max(min_zoom);
             resize(doc, media_viewport(width_px, scale * zoom, scheme, if pinned { media } else { width_pt / zoom }));
             settle(doc);
@@ -3189,14 +4132,14 @@ fn fit_width(doc: &mut HtmlDocument, width_pt: f32, scale: f32, scheme: ColorSch
         }
         (zoom, over)
     };
-    // The queries follow the wider layout: the sender's wide design, scaled down. (Keeping
-    // them at the pane, as a phone does, gave narrow layouts Blitz builds wider than a browser:
-    // stand-ins shrunk and boxes clipped on real mail.)
+    // The queries follow the wider layout: the sender's wide design, scaled down cleanly and
+    // centred inside the pane (responsive mobile designs already fit via adopt_orphan_boxes).
+    let tol = (width_pt * 0.01).max(4.0);
     let (zoom, over) = widen(doc, false);
-    // Smaller type is only worth it when the whole mail then shows. When it still runs past
-    // (a layout Blitz builds differently from a browser, a box placed outside its column), it
-    // goes back to its own size, clipped as before.
-    if floor.is_none() && over * zoom > (width_pt * 0.01).max(4.0) {
+    // Only abandon scale-to-fit if zooming failed to reduce the overflow at all (e.g. a box
+    // placed far outside its column regardless of width); whenever scaling brings the email
+    // into (or meaningfully closer to) the column, keep it scaled so links and icons are never clipped.
+    if floor.is_none() && over * zoom > tol && over * zoom >= first * 0.85 {
         resize(doc, media_viewport(width_px, scale, scheme, media));
         settle(doc);
         return (1.0, first);

@@ -224,12 +224,40 @@ fn ink_at(text: Rgb, bg: Rgb, top: f32, target: f32) -> Option<Rgb> {
 /// Adapts the document's colours for the dark page `page` and the app's ink `text` (see the
 /// module); with `images_blocked`, boxes whose only pictures are remote ones are adapted too. Returns how many
 /// elements changed; the caller resolves styles again when any did.
-pub(crate) fn adapt(doc: &mut HtmlDocument, page: [u8; 4], text: [u8; 4], images_blocked: bool, sender_dark: bool) -> usize {
-    // A design dark in its own colours (most of what it paints, once the sender's page went, is
-    // dark) is the sender's card on the dark page as on the light one: nothing to adapt.
-    if !sender_dark && own_dark(doc) {
-        return 0;
+/// Whether `id` contains at least one blocked-image placeholder and no real visible text of its own.
+fn holds_only_blocked_imgs(base: &BaseDocument, id: NodeId) -> bool {
+    let mut stack = vec![id];
+    let mut found_blocked = false;
+    let mut seen = 0;
+    while let Some(n) = stack.pop() {
+        seen += 1;
+        if seen > 400 {
+            return false;
+        }
+        let Some(node) = base.get_node(n) else { continue };
+        if let Some(el) = node.element_data() {
+            if el.attr(markup5ever::LocalName::from("data-inbox-blocked-img")).is_some() {
+                found_blocked = true;
+                // Do not descend into the placeholder's own alt caption.
+                continue;
+            }
+            if matches!(el.name.local.as_ref(), "img" | "svg" | "video" | "canvas" | "input" | "button") {
+                return false;
+            }
+        } else if node.text_data().is_some_and(|t| !t.content.chars().all(|c| c.is_whitespace() || c == '\u{a0}')) {
+            return false;
+        }
+        stack.extend(node.children.iter().copied());
     }
+    found_blocked
+}
+
+pub(crate) fn adapt(doc: &mut HtmlDocument, page: [u8; 4], text: [u8; 4], images_blocked: bool, sender_dark: bool) -> usize {
+    // A design dark in its own colours keeps its dark palette intact; we still clear any
+    // opaque light/white cell behind blocked-only image placeholders (never a white bar on a
+    // dark newsletter) and lift illegible text/links.
+    let own = !sender_dark && own_dark(doc);
+    let sender_dark = sender_dark || own;
     let top = Rgb::from_u8(text).lab().l;
     let page_rgb = Rgb::from_u8(page);
     let page_lab = page_rgb.lab();
@@ -250,7 +278,7 @@ pub(crate) fn adapt(doc: &mut HtmlDocument, page: [u8; 4], text: [u8; 4], images
         // A small dark logo on a transparent ground at the top of the mail (a wordmark made for a
         // white page) vanished on the dark one: it gets a quiet light plate the size of the
         // picture.
-        if !sender_dark && tag == "img" && dark_logo(base, id, node) {
+        if !sender_dark && tag == "img" && behind.luminance() < 0.15 && sent_behind.luminance() > 0.4 && dark_logo(base, id, node) {
             let old = el.attr(local_name!("style")).unwrap_or("").trim().trim_end_matches(';').to_owned();
             let sep = if old.is_empty() { "" } else { ";" };
             changes.push((id, format!("{old}{sep}background-color:{PLATE} !important;border-radius:4px !important")));
@@ -300,12 +328,17 @@ pub(crate) fn adapt(doc: &mut HtmlDocument, page: [u8; 4], text: [u8; 4], images
         if let Some((bg, _)) = parse(&base.resolved_style_value(id, "background-color")).filter(|(_, a)| *a >= 0.5) {
             here = bg;
             sent_here = bg;
-            // A light ground steps down; in a sender's own dark design only a slab its dark rules
-            // left light (a white card or well they didn't cover), never a control they made
-            // light on purpose (a light-grey button).
+            // A light ground steps down; in a sender's own dark design keep intentional light
+            // cards/controls, EXCEPT a cell holding only blocked images (never a white bar behind
+            // hidden images in a dark newsletter) or an uncovered slab in a dark-aware email.
             let size = node.final_layout().size;
             let page_w = base.try_root_element().map_or(f32::MAX, |r| r.final_layout().size.width);
-            let slab = size.height >= 120.0 || (size.width >= page_w * 0.6 && size.height >= 60.0);
+            let blocked_img_cell = images_blocked && holds_only_blocked_imgs(base, id);
+            if blocked_img_cell && bg.luminance() > 0.45 {
+                here = behind;
+                style.push_str("background-color:transparent !important;background-image:none !important;");
+            } else {
+            let slab = !own && (size.height >= 120.0 || (size.width >= page_w * 0.6 && size.height >= 60.0));
             if let Some(dark) = background(bg, page_lab).filter(|_| !sender_dark || slab).filter(|_| !tint_of_kept(base, id, bg, sent_behind, page_lab))
                 // A small control in a light brand colour (a social chip's #7AC4F7, a pink call to
                 // action) keeps it, as its neighbours in deeper colours do; its words are lifted
@@ -332,6 +365,7 @@ pub(crate) fn adapt(doc: &mut HtmlDocument, page: [u8; 4], text: [u8; 4], images
                 // track) would vanish on the dark one: it turns light, as text does.
                 here = lifted;
                 style.push_str(&format!("background-color:{} !important;", lifted.css()));
+            }
             }
         }
         // A dark button on what's now as dark around it (a black button designed for a white page,
@@ -378,8 +412,8 @@ pub(crate) fn adapt(doc: &mut HtmlDocument, page: [u8; 4], text: [u8; 4], images
         let sent_ink = parse(&base.resolved_style_value(id, "color")).map(|(c, _)| c);
         let small = base.resolved_style_value(id, "font-size").trim_end_matches("px").trim().parse::<f32>().is_ok_and(|s| s < 14.0);
         // In a sender's own dark design their ink stands unless it's nearly invisible (dim fine
-        // print is theirs to choose).
-        let floor = if sender_dark { 1.6 } else if small { KEPT_FLOOR_SMALL } else { KEPT_FLOOR };
+        // print is theirs to choose); links always meet a readable contrast floor.
+        let floor = if tag == "a" { 3.5 } else if sender_dark { 1.6 } else if small { KEPT_FLOOR_SMALL } else { KEPT_FLOOR };
         let illegible = sent_ink.is_some_and(|c| contrast(c, here) < floor);
         let mut lifted_ink = false;
         if words

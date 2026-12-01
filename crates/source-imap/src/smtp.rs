@@ -131,6 +131,15 @@ impl Smtp {
             Err(Error::Offline)
         }
     }
+    /// As `test`, a sign-in the server turned down told apart from a server that refused.
+    pub async fn test_sign_in(&self) -> Result<()> {
+        match self.0.test_connection().await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(Error::Offline),
+            Err(e) if e.status().is_some_and(|c| matches!(c.to_string().as_str(), "530" | "534" | "535" | "538")) => Err(Error::Authorization),
+            Err(e) => Err(classify(e)),
+        }
+    }
     pub async fn submit(&self, from: &str, to: &[String], raw: &[u8]) -> Result<()> {
         let env = Envelope::new(
             Some(from.parse().map_err(|_| Error::Protocol)?),

@@ -1,0 +1,161 @@
+//! The coach's bar: a small bar at the foot of the list in the person's first minutes, teaching
+//! the keys one lesson at a time on their own mail, with Skip at its end, then (once, where
+//! another app opens email links) the offer to open them in Crypt. It floats over the
+//! list in a layer as the notice does, a little higher while one is up; a lesson's sentence
+//! rolls in as the last one leaves, and a counted press fills its keycap. The lessons, and how
+//! far the person is, live in `crate::coach`; this file only draws them.
+
+use rune::{El, Spring, SpringPair, Transition, Tx, col, icon, row, text};
+use rune_kit::{Kit, glyphs};
+
+use crate::app::App;
+use crate::coach::Coach;
+use crate::parts::reveal::{LEAVE, REVEAL, WORDS};
+use crate::theme::{self, ty, weight};
+
+/// As wide as this at most.
+const WIDTH: f32 = 520.0;
+/// And this at least: a sentence, its keycaps and Skip still read in it.
+const MIN_WIDTH: f32 = 280.0;
+/// What it leaves of its region either side.
+const MARGIN: f32 = 16.0;
+/// Its height on one line.
+const HEIGHT: f32 = 44.0;
+/// How far a sentence travels as the next one takes its place.
+const ROLL: f32 = 7.0;
+
+/// In from below and out upwards, fading: a lesson's sentence taking the last one's place (the
+/// roll the add-mail sheet's words use).
+fn roll() -> Transition {
+    Transition::asymmetric(Transition::offset(0.0, ROLL).combined(Transition::opacity()), Transition::offset(0.0, -ROLL).combined(Transition::opacity())).springs(SpringPair::new(WORDS, LEAVE))
+}
+
+/// A keycap the lesson asks for: a chip while its press waits, the accent at 22% and its key in
+/// full ink once it's done. Drawn here rather than with `keycap::chip` so the fill can follow
+/// the press.
+fn cap(k: &Kit, key: String, label: &str, pressed: bool) -> El {
+    let i = theme::ink(k.dark);
+    row()
+        .key(key)
+        .min_w(18.0)
+        .h(18.0)
+        .px(5.0)
+        .center()
+        .radius(5.0)
+        .fill(if pressed { k.alpha(i.accent, 0.22) } else { i.chip })
+        // A counted press changes the fill on the controls' spring; the bar's instant changes
+        // leave colours to theirs.
+        .motion(theme::motion::FAST)
+        .a11y_hidden()
+        .child(text(label.to_owned()).font(ty::KEY).color(if pressed { i.text } else { i.muted }))
+}
+
+/// A quiet button at the bar's end, as the notice's is, without a key of its own: Skip on a
+/// lesson's bar, "Use Crypt" and "Not now" on the last card.
+fn quiet(k: &Kit, key: &'static str, words: &'static str, press: fn(&mut App, &mut Tx)) -> El {
+    let i = theme::ink(k.dark);
+    row()
+        .key(key)
+        .role("button")
+        .label(words)
+        .h(28.0)
+        .px(10.0)
+        .center_y()
+        .radius(7.0)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, i.accent)
+        .hover(i.hover)
+        .press(i.pressed)
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+        .cursor(rune::Cursor::Pointer)
+        .child(text(words.to_owned()).font(weight(ty::CONTROL, 520.0)).color(i.text).a11y_hidden())
+        .on_press_tx(press)
+}
+
+/// The coach's layer over the list region (x, width), its bar `lift` points higher than the
+/// notice's foot (the coordinator passes a notice's room while one is up, so the two never
+/// overlap). The layer stays when there's no bar, so the bar leaves with its fade.
+pub fn bar(k: &Kit, coach: Option<&Coach>, region: (f32, f32), lift: f32) -> Option<El> {
+    let (x, w) = region;
+    let layer = col().key("coach-layer").absolute(x, 0.0).w(w).h_full().justify_end().items_center().pb(16.0 + lift);
+    let Some(coach) = coach else { return Some(layer) };
+    let i = theme::ink(k.dark);
+    // Once the closing line has gone, the last card: the offer to open email links in Crypt, in
+    // place of the lesson or the closing line.
+    let offering = coach.offering;
+    let lesson = if offering { None } else { coach.current() };
+    let said = if offering { crate::words::COACH_LINKS } else { lesson.map_or(crate::words::COACH_END, |l| l.words) };
+    // The sentence rolls from one lesson to the next; the rest of the bar lands in a frame, so
+    // this is the only thing moving inside it.
+    let sentence = text(said.to_owned())
+        .key(if offering { "coach-words-links".to_owned() } else { format!("coach-words-{}", coach.lesson) })
+        .font(weight(ty::CONTROL, 560.0))
+        .color(i.text)
+        .wrap()
+        .max_lines(2)
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .animated_changes()
+        .transition(roll())
+        .a11y_hidden();
+    // Up to WIDTH, clear of its region's margins, and at least MIN_WIDTH where the region has it.
+    let width = WIDTH.min(w - 2.0 * MARGIN).max(MIN_WIDTH);
+    let mut sheet = row()
+        .key("coach")
+        .role("status")
+        .label(said)
+        .w(width)
+        .min_h(HEIGHT)
+        .py(6.0)
+        .pl(14.0)
+        .pr(if lesson.is_some() || offering { 6.0 } else { 14.0 })
+        .gap(12.0)
+        .center_y()
+        .radius(10.0)
+        .fill(i.raised)
+        .border(1.0, i.edge)
+        // In with a short fade and a few points up from the foot, out the same way, as the notice
+        // comes and goes.
+        .transition(Transition::offset(0.0, 6.0).combined(Transition::opacity()).springs(SpringPair::new(Spring::new(0.18, 0.0), Spring::new(0.14, 0.0))))
+        .instant_changes()
+        .child(sentence);
+    match lesson {
+        Some(lesson) => {
+            // The keys come and go as one row, keyed by lesson and fading on the sentence's own
+            // springs: they and the words change together, never a frame apart. Skip stays out
+            // of it, so it doesn't fade with them.
+            let mut keys = row()
+                .key(format!("coach-keys-{}", coach.lesson))
+                .gap(12.0)
+                .center_y()
+                .animated_changes()
+                .transition(Transition::opacity().springs(SpringPair::new(WORDS, LEAVE)));
+            for (n, press) in lesson.presses.iter().enumerate() {
+                keys = keys.child(cap(k, format!("coach-key-{}-{n}", coach.lesson), press.cap(), n < coach.pressed));
+            }
+            sheet = sheet.child(keys);
+            sheet = sheet.child(quiet(k, "coach-skip", crate::words::COACH_SKIP, App::coach_skip));
+        }
+        // The last card's two answers, where the keys and Skip were: one row fading on the
+        // sentence's springs, so they come with its words, not a frame before them.
+        None if offering => {
+            let answers = row()
+                .key("coach-answers")
+                .gap(12.0)
+                .center_y()
+                .animated_changes()
+                .transition(Transition::opacity().springs(SpringPair::new(WORDS, LEAVE)))
+                .child(quiet(k, "coach-use-crypt", crate::words::COACH_USE_CRYPT, App::coach_use_crypt))
+                .child(quiet(k, "coach-skip", crate::words::COACH_NOT_NOW, App::coach_skip));
+            sheet = sheet.child(answers);
+        }
+        // All done: the closing line, and a check where the keys and Skip were.
+        None => {
+            sheet = sheet.child(icon(&glyphs::CHECK, 15.0).key("coach-check").color(i.accent).animated_changes().transition(Transition::scale(0.6).allow_small_scale().springs(SpringPair::new(REVEAL, LEAVE))).a11y_hidden());
+        }
+    }
+    // Lifted over a notice and back on a short spring, the bar whole (its own changes inside stay
+    // instant): it moves with the notice's rise, never jumps.
+    Some(layer.child(row().key("coach-lift").animated_changes().motion(Spring::new(0.22, 0.0)).child(k.elevate(sheet, &k.elevation.overlay))))
+}

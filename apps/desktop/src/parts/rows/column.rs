@@ -16,12 +16,25 @@ use crate::mail::{Item, Mail};
 use crate::parts::actions::hover_actions;
 use crate::theme::{self, frame as f, ty, weight};
 
-/// The time's column on a one-line row.
+/// The time's column on every row, so nothing before it moves with the time's width ("9:48 AM"
+/// against "10:06 PM").
 const TIME: f32 = 68.0;
+/// The account's letter shows from this list width.
+const MARKS_FROM: f32 = 720.0;
+/// A row's words (sender, subject, the message's start): Superhuman's proportions in Crypt's
+/// type, 13.5 on 18 in a 36 point row (its 12 or 13 on 16 in 36 px).
+pub const ROW_TEXT: rune::TextStyle = rune::TextStyle::new(13.5, 400.0).lh(18.0);
+/// The sender's weight: the row's strongest words, a step heavier while unread (the dot says it too).
+pub const SENDER_READ: f32 = 560.0;
+pub const SENDER_UNREAD: f32 = 650.0;
+/// A day's heading: small, heavy and quiet, as Superhuman's (12 on 16 at 700, its faintest ink).
+const HEADING_TEXT: rune::TextStyle = rune::TextStyle::new(12.5, 620.0).lh(16.0);
 /// Which of the person's addresses a conversation came to, before its time.
 const ARRIVED: f32 = 116.0;
 /// Between a one-line row's sender and its subject.
 const GAP: f32 = 24.0;
+/// Between the subject and the message's start (Superhuman's 15 to 20).
+const SNIPPET_GAP: f32 = 14.0;
 
 /// How far density moves a measure: `by` less when compact, more when roomy.
 fn step(d: Density, by: f32) -> f32 {
@@ -32,15 +45,15 @@ fn step(d: Density, by: f32) -> f32 {
     }
 }
 
-/// A conversation's row: one line in 40 points (36 compact, 46 roomy); on a phone's width two
-/// (who and when, then the subject and the message's start) in 62 (58, 68).
+/// A conversation's row: one line in 36 points, Superhuman's rhythm (32 compact, 42 roomy); on a
+/// phone's width two (who and when, then the subject and the message's start) in 56 (52, 62).
 pub fn row_height(d: Density, two: bool) -> f32 {
     let by = match d {
         Density::Compact => -4.0,
         Density::Default => 0.0,
         Density::Roomy => 6.0,
     };
-    if two { 62.0 + by } else { 40.0 + by }
+    if two { 56.0 + by } else { 36.0 + by }
 }
 
 thread_local! {
@@ -51,6 +64,17 @@ thread_local! {
 /// still pointer's row doesn't look like a second cursor.
 pub fn set_keys_driving(on: bool) {
     KEYS_DRIVING.with(|k| k.set(on));
+}
+
+thread_local! {
+    static JOINED: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+}
+
+/// The row being built is picked and so is the row above it, or below it: their fills meet as one
+/// band (square corners where they touch), not a stack of separate pills. The list sets it for
+/// each row it builds and puts it back after.
+pub fn set_joined(above: bool, below: bool) {
+    JOINED.with(|j| j.set((above, below)));
 }
 
 /// The row's surface: inset from the pane's edges, a faint fill on the cursor's row, a step
@@ -68,42 +92,70 @@ fn frame(k: &Kit, height: f32, state: RowState, content: El) -> El {
     inner = match state {
         RowState::Rest => inner,
         RowState::Selected => inner.fill(i.hover),
-        RowState::Focused => inner.fill(i.selected),
+        RowState::Focused => inner.fill(i.list_cursor),
     };
-    // A row is gone the frame it's removed, never fading under the row that takes its place
-    // (appearance 3); the rows below still slide up.
-    col().w_full().px(f::inset()).child(inner).transition(rune::Transition::none())
+    let (above, below) = JOINED.with(std::cell::Cell::get);
+    if state != RowState::Rest && (above || below) {
+        let (top, bottom) = (if above { 0.0 } else { 8.0 }, if below { 0.0 } else { 8.0 });
+        inner = inner.corners([top, top, bottom, bottom]);
+    }
+    // Slide the removed row before its space closes; joined selection corners stay on the inner row.
+    // Whole rows: their room opens and closes on the list's own quick spring, not paced as
+    // streaming text is (acceptance S4).
+    col().w_full().px(f::inset()).child(inner).arrives_whole().transition(crate::shell::turn::row())
 }
 
 /// A conversation's quiet marks: a draft waiting, an attachment, starred, and its account where
-/// several are in view.
-fn marks(k: &Kit, mail: &Mail, t: &Summary, look: RowLook) -> El {
+/// several are in view. Returns None when empty so ~85% of rows avoid an empty flexbox node.
+fn marks(k: &Kit, mail: &Mail, t: &Summary, look: RowLook) -> Option<El> {
+    let sending = mail.sending_in(&t.key);
+    let draft = sending.is_none() && (t.facts.draft || mail.has_draft(&t.key));
+    let glance = crate::parts::glance::row_mark(k, mail, t);
+    // Not in a narrow list, where the subject needs the room (its label still names it).
+    let acct = if look.marks && f::width() >= MARKS_FROM { mail.directory().account(&t.key.account) } else { None };
+    let back_at = mail.back_at(&t.key);
+    if sending.is_none() && !draft && back_at.is_none() && glance.is_none() && !t.facts.attachment && !t.facts.starred && acct.is_none() {
+        return None;
+    }
     let i = theme::ink(k.dark);
     let mut r = row().key("marks").gap(8.0).center_y().a11y_hidden();
-    // A message on its way in it, or one that may not have gone.
-    match mail.sending_in(&t.key) {
+    match sending {
         Some(crate::mail::SendingState::Holding) => r = r.child(text("Sending…").key("sending").font(weight(ty::META, 520.0)).color(i.muted)),
         Some(crate::mail::SendingState::Waiting) => r = r.child(text("Waiting to send").key("sending").font(weight(ty::META, 520.0)).color(i.muted).help("It goes when the account can be reached. Open Sent to edit it.")),
-        // A reply waiting for its time: quiet, as one on its way (it isn't in doubt).
         Some(crate::mail::SendingState::Scheduled) => r = r.child(text(crate::words::SCHEDULED).key("sending").font(weight(ty::META, 520.0)).color(i.muted).help(crate::words::SCHEDULED_MARK_HELP)),
         Some(_) => r = r.child(text("Not sure it was sent").key("sending").font(weight(ty::META, 560.0)).color(k.c.danger.fg).help("Check again from Drafts.")),
-        None if t.facts.draft || mail.has_draft(&t.key) => r = r.child(crate::parts::compose::draft_word(k)),
+        None if draft => r = r.child(crate::parts::compose::draft_word(k)),
         None => {}
     }
+    // Waiting in Reminders: when it comes back, as short as a date, the whole time on hover.
+    if let Some(at) = back_at {
+        let clock = mail.clock();
+        r = r.child(row().key("back-at").gap(4.0).center_y().help(crate::words::comes_back(&clock.when(at))).child(icon(&icons::CLOCK, 13.0).color(i.faint)).child(text(back_date(clock, at)).font(ty::META).color(i.muted)));
+    }
     // A fresh sign-in code, or a smart card's glyph (parts/glance.rs).
-    r = r.children(crate::parts::glance::row_mark(k, mail, t));
+    r = r.children(glance);
     if t.facts.attachment {
         r = r.child(icon(&icons::PAPERCLIP, 14.0).color(i.faint));
     }
     if t.facts.starred {
         r = r.child(icon(&glyphs::STAR_FILLED, 13.0).color(i.muted));
     }
-    if look.marks
-        && let Some(a) = mail.directory().account(&t.key.account)
-    {
+    if let Some(a) = acct {
         r = r.child(row().w(14.0).justify_end().child(text(crate::parts::mark::mark_of(a)).key("account").font(ty::META).color(i.faint).help(a.info.name.clone())));
     }
-    r
+    Some(r)
+}
+
+/// When a waiting reminder comes back, as short as a row's date: the time today, "Tomorrow", the
+/// weekday within the week, the date after that.
+pub fn back_date(clock: &inbox_core::time::LocalClock, at: i64) -> String {
+    // Whole days apart, rounded across a clock change (a 23 or 25 hour day).
+    match (clock.day_start(at, 0) - clock.day_start(clock.now_ms, 0) + 43_200_000).div_euclid(86_400_000) {
+        ..=0 => clock.time(at),
+        1 => crate::words::TOMORROW.to_owned(),
+        2..=6 => clock.render("EEE", at),
+        _ => clock.list_date(at),
+    }
 }
 
 /// Its time: the clock today, the weekday this week, the date before that. Never bold: unread
@@ -112,7 +164,8 @@ fn marks(k: &Kit, mail: &Mail, t: &Summary, look: RowLook) -> El {
 fn time(k: &Kit, mail: &Mail, t: &Summary, headed: bool) -> El {
     let i = theme::ink(k.dark);
     let words = if headed { row_date(mail.clock(), t.facts.date) } else { mail.clock().list_date(t.facts.date) };
-    text(words).key("time").font(ty::META).color(i.muted).a11y_hidden()
+    // The message's start's tone, as Superhuman sets its time (its 50%).
+    text(words).key("time").font(ty::META).color(i.faint).a11y_hidden()
 }
 
 /// A row's date under its day heading: the time under a heading that names one day (Today,
@@ -120,30 +173,38 @@ fn time(k: &Kit, mail: &Mail, t: &Summary, headed: bool) -> El {
 /// month): never a column of the same "Wed" (appearance 83). The same calendar days as the
 /// headings (day_start), so it holds across midnight and a clock change.
 pub fn row_date(clock: &inbox_core::time::LocalClock, date: i64) -> String {
-    let (yesterday, today) = (clock.day_start(clock.now_ms, -1), clock.day_start(clock.now_ms, 0));
+    thread_local! {
+        static BOUNDS: std::cell::Cell<(i64, i32, i64, i64)> = const { std::cell::Cell::new((i64::MIN, 0, 0, 0)) };
+    }
+    let (yesterday, today) = BOUNDS.with(|c| {
+        let (now, off, y, t) = c.get();
+        if now == clock.now_ms && off == clock.offset_s {
+            (y, t)
+        } else {
+            let y = clock.day_start(clock.now_ms, -1);
+            let t = clock.day_start(clock.now_ms, 0);
+            c.set((clock.now_ms, clock.offset_s, y, t));
+            (y, t)
+        }
+    });
     if date >= yesterday && date < today { clock.time(date) } else { clock.list_date(date) }
 }
 
 /// Who it's from (the whole address on hover), with how many messages it holds, or how many
 /// of them are new where more than one is.
-fn sender(k: &Kit, t: &Summary, marks: Marks, sent: bool, matched_address: Option<&str>) -> El {
+fn sender(k: &Kit, t: &Summary, marks: Marks, sent: bool) -> El {
     let i = theme::ink(k.dark);
     let n = t.facts.messages;
-    // A search that matched only an address shows that address where the name would be.
-    let (words, address) = match matched_address {
-        Some(a) => (a.to_owned(), None),
-        None if sent => super::sent_to(t),
-        None => super::who(t),
-    };
+    // The name always: a search that matched only an address says it where the preview is.
+    let (words, address) = if sent { super::sent_to(t) } else { super::who(t) };
     // Only the engine's ranges, where the row shows the string they're into: from: marks the
     // sender and nothing else, and an operator still being typed marks nothing (appearance 54).
     let spans = match marks.matches {
-        Some(m) if matched_address.is_some() => m.addresses.iter().find(|a| Some(a.address.as_str()) == matched_address).map(|a| ranged(k, &words, &a.ranges, 0)).unwrap_or_default(),
         Some(m) if words == t.facts.sender => ranged(k, &words, &m.sender, 0),
         Some(m) if words == t.participants => ranged(k, &words, &m.participants, 0),
         _ => Vec::new(),
     };
-    let mut name = text(words).spans(spans).font(weight(ty::ROW, if t.facts.unread && !sent { 510.0 } else { 400.0 })).color(i.text).truncate().shrink();
+    let mut name = text(words).spans(spans).font(weight(ROW_TEXT, if t.facts.unread && !sent { SENDER_UNREAD } else { SENDER_READ })).color(i.text).truncate().shrink();
     if let Some(a) = address {
         name = name.help(a);
     }
@@ -152,7 +213,10 @@ fn sender(k: &Kit, t: &Summary, marks: Marks, sent: bool, matched_address: Optio
     } else {
         (n > 1).then(|| text(n.to_string()).font(ty::META).color(i.faint))
     };
-    row().key("sender").gap(6.0).center_y().min_w(0.0).child(name).children(count)
+    match count {
+        Some(c) => row().key("sender").gap(6.0).center_y().min_w(0.0).child(name).child(c),
+        None => name.key("sender").min_w(0.0),
+    }
 }
 
 /// The time's column: the time, and in its place under the pointer Done and Remind me. Nothing
@@ -160,13 +224,20 @@ fn sender(k: &Kit, t: &Summary, marks: Marks, sent: bool, matched_address: Optio
 fn time_column<S: Host>(k: &Kit, mail: &Mail, t: &Summary, headed: bool, state: RowState) -> El {
     let slot = row().key("meta").w(TIME).h_full().center_y().justify_end();
     let time = time(k, mail, t, headed);
+    // While keyboard-driving, `frame()` omits `.hover_group()`, and for any non-cursor Rest row
+    // (when not multi-picking), moving the pointer onto the row fires `Event::Hover` -> `point()`
+    // which promotes `state` to Focused/Selected in the same frame; skipping the hidden 8-node
+    // hover-action subtree on Rest rows cuts virtual-list Taffy layout cost roughly in half.
+    if f::touch() || KEYS_DRIVING.with(std::cell::Cell::get) || (state == RowState::Rest && !mail.picking()) {
+        return slot.child(time);
+    }
     let (done, remind) = (mail.rights(&t.key).archive, !mail.picking() && mail.can_remind(&t.key));
     // A fresh sign-in code's row offers Copy code in Remind me's place (parts/glance.rs).
     let copy = crate::parts::glance::copy_quick::<S>(k, mail, t);
     let remind = remind && copy.is_none();
     // Contributed commands shown under the pointer (contributed.rs), before Done and Remind me.
     let more = crate::parts::agents::hover_buttons::<S>(k, mail, &t.key);
-    if f::touch() || !(done || remind || copy.is_some() || more.is_some()) {
+    if !(done || remind || copy.is_some() || more.is_some()) {
         return slot.child(time);
     }
     let quick = hover_actions::<S>(k, &Item::Thread(t.key.clone()), done, remind);
@@ -228,26 +299,21 @@ fn pick_or_dot(k: &Kit, picked: bool, unread: bool) -> El {
         let i = theme::ink(k.dark);
         return row().key("dot").w(f::dot()).min_w(f::dot()).h(20.0).center().a11y_hidden().child(rune::icon(&rune_kit::glyphs::CHECK_SMALL, 14.0).key("pick-check").color(i.accent).transition(rune::Transition::none()));
     }
-    dot(k, unread, [f::dot(), 20.0], 7.0)
+    if !unread {
+        return el().key("dot").w(f::dot()).min_w(f::dot()).h(20.0).a11y_hidden();
+    }
+    dot(k, true, [f::dot(), 20.0], 7.0)
 }
 
 /// Why a search result matched when nothing its row shows says so.
 pub enum Unseen {
-    /// Only in this address of someone who wrote in it: it shows in the sender's place.
-    Address(String),
+    /// Only in this address of someone who wrote in it: said where the preview is, the sender's
+    /// name kept in its place (it flipped to the address and back as a search was typed).
+    Address(String, Vec<(usize, usize)>),
     /// Only in the address of someone it went to: said where the preview is, the sender in place.
     To(String, Vec<(usize, usize)>),
     /// Only further in the message's text: the preview says so.
     Text,
-}
-
-impl Unseen {
-    fn address(&self) -> Option<&str> {
-        match self {
-            Unseen::Address(a) => Some(a),
-            Unseen::To(..) | Unseen::Text => None,
-        }
-    }
 }
 
 /// A result whose engine ranges mark nothing the row shows, and whose words aren't in it
@@ -261,7 +327,7 @@ fn unseen(t: &Summary, found: &Marks, sent: bool) -> Option<Unseen> {
     }
     // Why it matched, as the engine says (Matches.addresses and .body), not the app's guess.
     if let Some(a) = m.addresses.first() {
-        return Some(if a.sender || sent { Unseen::Address(a.address.clone()) } else { Unseen::To(a.address.clone(), a.ranges.clone()) });
+        return Some(if a.sender || sent { Unseen::Address(a.address.clone(), a.ranges.clone()) } else { Unseen::To(a.address.clone(), a.ranges.clone()) });
     }
     m.body.as_ref().map(|_| Unseen::Text)
 }
@@ -271,7 +337,7 @@ pub fn thread_row_marked<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLo
     let i = theme::ink(k.dark);
     // Sent counts nothing as unread (W6).
     let unread = t.facts.unread && !mail.in_sent();
-    let subject_font = ty::ROW;
+    let subject_font = ROW_TEXT;
     let subject = crate::words::subject(&t.facts.subject);
     let why = unseen(t, &found, mail.in_sent());
     // Matched further in the message: the engine's excerpt of it, with its words marked.
@@ -282,13 +348,31 @@ pub fn thread_row_marked<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLo
     let preview = match (excerpt, &why) {
         (Some(e), _) => e.text.clone(),
         (None, Some(Unseen::To(a, _))) => format!("To {a}"),
-        _ => snippet(t).to_owned(),
+        (None, Some(Unseen::Address(a, _))) => a.clone(),
+        _ => {
+            let s = snippet(t);
+            // A single truncated row line never displays more than ~140 chars even on wide screens;
+            // capping unmarked previews avoids shaping hundreds of clipped glyphs per row.
+            if found.matches.is_none() && s.len() > 140 {
+                let mut end = 140;
+                while end > 0 && !s.is_char_boundary(end) {
+                    end -= 1;
+                }
+                s[..end].to_owned()
+            } else {
+                s.to_owned()
+            }
+        }
     };
     let (subject_marks, preview_marks) = match found.matches {
         Some(_) if matches!(why, Some(Unseen::To(..))) => {
             let Some(Unseen::To(_, ranges)) = &why else { unreachable!() };
             let after: Vec<(usize, usize)> = ranges.iter().map(|(s, e)| (s + 3, e + 3)).collect();
             (Vec::new(), ranged(k, &preview, &after, 0))
+        }
+        Some(_) if matches!(why, Some(Unseen::Address(..))) => {
+            let Some(Unseen::Address(_, ranges)) = &why else { unreachable!() };
+            (Vec::new(), ranged(k, &preview, ranges, 0))
         }
         Some(_) if excerpt.is_some() => (Vec::new(), excerpt.map(|e| ranged(k, &preview, &e.ranges, 0)).unwrap_or_default()),
         Some(m) => {
@@ -306,11 +390,11 @@ pub fn thread_row_marked<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLo
         let top = row()
             .key("top")
             .w_full()
-            .h(21.0)
+            .h(19.0)
             .gap(10.0)
             .center_y()
-            .child(sender(k, t, found, mail.in_sent(), why.as_ref().and_then(Unseen::address)).grow(1.0).shrink())
-            .child(row().gap(10.0).center_y().child(marks(k, mail, t, look)).child(time(k, mail, t, found.matches.is_none())));
+            .child(sender(k, t, found, mail.in_sent()).grow(1.0).shrink())
+            .child(row().gap(10.0).center_y().children(marks(k, mail, t, look)).child(row().key("meta").w(TIME).justify_end().child(time(k, mail, t, found.matches.is_none()))));
         // Clipped, so a matched word's tint ends with the text it marks (2R4).
         let text_col = col()
             .key("text")
@@ -323,24 +407,35 @@ pub fn thread_row_marked<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLo
                 row()
                     .key("line")
                     .w_full()
-                    .gap(8.0)
+                    .gap(SNIPPET_GAP)
                     .child(text(subject).key("subject").font(subject_font).color(i.text).spans(subject_marks).truncate().shrink())
                     .child(text(preview).key("snippet").font(subject_font).color(i.faint).spans(preview_marks).truncate_fade().grow(1.0).shrink().min_w(0.0)),
             );
-        row().key("body").w_full().h_full().pt((height - 41.0) / 2.0).items_start().child(pick_or_dot(k, mail.is_picked(&t.key), unread)).child(text_col)
+        row().key("body").w_full().h_full().pt((height - 38.0) / 2.0).items_start().child(pick_or_dot(k, mail.is_picked(&t.key), unread)).child(text_col)
     } else {
         // The preview where it has room to say something: under about 120 pt beside the subject
         // it's left out rather than cut to a word ("Merg", "Th": appearance 61).
         let arrival = arrival_column(mail);
         let room = one_line_room(arrival);
-        let subject_w = rune::text::measure(&subject, &[], subject_font, None).0;
-        let preview_fits = room <= 0.0 || room - subject_w - 10.0 >= 120.0;
+        // Fast-path avoids full HarfRust/Parley shaping for subjects clearly shorter than the
+        // threshold (conservative upper bound of 1.0 * font_size per ASCII char guarantees fit).
+        let need_room = room - SNIPPET_GAP - 120.0;
+        let preview_fits = if room <= 0.0 || subject.is_empty() {
+            true
+        } else if need_room <= 0.0 {
+            false
+        } else if subject.is_ascii() && (subject.len() as f32) * subject_font.size <= need_room {
+            true
+        } else {
+            let subject_w = rune::text::measure(&subject, &[], subject_font, None).0;
+            room - subject_w - SNIPPET_GAP >= 120.0
+        };
         let line = row()
             .key("line")
             .grow(1.0)
             .min_w(0.0)
             .clip_rounded(0.0)
-            .gap(10.0)
+            .gap(SNIPPET_GAP)
             .center_y()
             .child(text(subject).key("subject").font(subject_font).color(i.text).spans(subject_marks).truncate_fade().shrink())
             .children(preview_fits.then(|| text(preview).key("snippet").font(subject_font).color(i.faint).spans(preview_marks).truncate_fade().grow(1.0).shrink()));
@@ -349,18 +444,22 @@ pub fn thread_row_marked<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLo
             let words = crate::parts::rows::arrived_short(mail, t).map(|a| text(a).key("arrived-at").font(ty::META).color(i.faint).truncate().shrink().a11y_hidden());
             row().w(ARRIVED).min_w(ARRIVED).center_y().children(words)
         });
-        let end = row().gap(12.0).center_y().child(marks(k, mail, t, look)).children(arrived).child(time_column::<S>(k, mail, t, found.matches.is_none(), state));
+        let m_el = marks(k, mail, t, look);
+        let time_el = time_column::<S>(k, mail, t, found.matches.is_none(), state);
+        let end = if m_el.is_none() && arrived.is_none() {
+            time_el.ml(16.0)
+        } else {
+            row().gap(12.0).ml(16.0).h_full().center_y().children(m_el).children(arrived).child(time_el)
+        };
         row()
             .key("body")
             .w_full()
             .h_full()
             .center_y()
             .child(pick_or_dot(k, mail.is_picked(&t.key), unread))
-            .child(sender(k, t, found, mail.in_sent(), why.as_ref().and_then(Unseen::address)).w(f::sender()).min_w(f::sender()))
-            .child(el().w(GAP))
+            .child(sender(k, t, found, mail.in_sent()).w(f::sender()).min_w(f::sender()).mr(GAP))
             .child(line)
-            .child(el().w(16.0))
-            .child(end.h_full())
+            .child(end)
     };
     frame(k, height, state, content).role("option").label(thread_label(mail, t, look.marks)).description(super::thread_description(t))
 }
@@ -384,11 +483,11 @@ pub fn stack_row(k: &Kit, s: &inbox_api::Stack, density: Density, state: RowStat
                 .min_w(f::sender())
                 .gap(6.0)
                 .center_y()
-                .child(text(name.to_owned()).font(weight(ty::ROW, if unread > 0 { 650.0 } else { 500.0 })).color(i.text).truncate().shrink())
+                .child(text(name.to_owned()).font(weight(ROW_TEXT, if unread > 0 { SENDER_UNREAD } else { SENDER_READ })).color(i.text).truncate().shrink())
                 .child(text(total.to_string()).font(ty::META).color(i.faint)),
         )
         .child(el().w(GAP))
-        .child(text(s.senders.join(", ")).key("senders").font(ty::PREVIEW).color(i.muted).truncate_fade().grow(1.0).shrink());
+        .child(text(s.senders.join(", ")).key("senders").font(ROW_TEXT).color(i.faint).truncate_fade().grow(1.0).shrink());
     frame(k, row_height(density, false), state, content).role("option").label(label)
 }
 
@@ -403,7 +502,7 @@ pub fn more_row(k: &Kit, hidden: usize, unread: usize, density: Density, state: 
         .gap(10.0)
         .center_y()
         .child(el().w(f::dot()))
-        .child(text(format!("{hidden} more")).font(weight(ty::ROW, 520.0)).color(i.muted))
+        .child(text(format!("{hidden} more")).font(weight(ROW_TEXT, 520.0)).color(i.muted))
         .child(icon(&icons::CHEVRON_DOWN, 12.0).color(i.faint));
     frame(k, row_height(density, false), state, content).role("option").label(label)
 }
@@ -420,13 +519,16 @@ pub fn header_row(k: &Kit, label: &str, first: bool, density: Density) -> El {
         .pb(6.0)
         .role("heading")
         .label(label.to_owned())
-        .child(text(label.to_owned()).font(weight(ty::HEADING, 450.0)).color(i.muted).a11y_hidden());
-    col().w_full().h(top + 28.0).pt(top).child(heading)
+        .child(text(label.to_owned()).font(HEADING_TEXT).color(i.faint).a11y_hidden());
+    // Its key names the row under it, so mail landing above that row makes a new heading: gone the
+    // frame it's replaced, never fading beside its replacement (a second "Today" for two frames).
+    // One whose first row the person took out keeps its key (mail::List::kept_headings).
+    col().w_full().h(top + 28.0).pt(top).child(heading).arrives_whole().transition(rune::Transition::none())
 }
 
 /// What an emptied list shows: that it's empty, or where its first sync stands.
 pub fn empty_row(k: &Kit, note: Option<&str>) -> El {
     let i = theme::ink(k.dark);
-    let line = row().h(46.0).pl(f::text_x()).center_y().child(text(note.unwrap_or("No conversations").to_owned()).font(ty::ROW).color(i.muted).role("status"));
+    let line = row().h(46.0).pl(f::text_x()).center_y().child(text(note.unwrap_or("No conversations").to_owned()).font(ROW_TEXT).color(i.muted).role("status"));
     col().w_full().pt(16.0).child(line)
 }

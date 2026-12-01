@@ -118,14 +118,36 @@ pub(crate) fn measure_non_bg_pixel_ratio(rgba: &[u8], width: u32, height: u32) -
     }
 }
 
+const BLANK_RATIO: f64 = 0.0005;
+
+pub(crate) fn blank_tile(tile: &crate::PaintedTile) -> bool {
+    measure_non_bg_pixel_ratio(&tile.rgba, tile.width_px, tile.height_px) < BLANK_RATIO
+}
+
+/// A bounded paint probe may skip a long spacer, but box geometry alone never proves ink.
+pub(super) fn next_content_y(doc: &crate::StoredDoc, below: f32) -> Option<f32> {
+    let base: &BaseDocument = doc.doc.as_ref();
+    base.tree().iter().filter_map(|(id, node)| {
+        let el = node.element_data()?;
+        if !el.inline_layout_data.as_ref().is_some_and(|l| !l.text.trim().is_empty())
+            && el.raster_image_data().is_none() && el.svg_data().is_none() {
+            return None;
+        }
+        let rect = base.get_client_bounding_rect(id)?;
+        let y = rect.y as f32 * doc.zoom;
+        (rect.width > 0.0 && rect.height > 0.0 && rect.x + rect.width > 0.0
+            && (rect.x as f32 * doc.zoom) < doc.width_pt && y >= below && y < doc.height_pt)
+            .then_some(y)
+    }).min_by(f32::total_cmp)
+}
+
 pub(crate) fn detect_anomalies(
     doc: &BaseDocument,
     probe_rgba: &[u8],
     probe_w: u32,
     probe_h: u32,
     content_height: f32,
-    expected_text_chars: usize,
-    expected_alt_count: usize,
+    expects_content: bool,
 ) -> FallbackVerdict {
     let t0 = Instant::now();
     let mut verdict = FallbackVerdict::default();
@@ -224,7 +246,7 @@ pub(crate) fn detect_anomalies(
 
     let ratio = measure_non_bg_pixel_ratio(probe_rgba, probe_w, probe_h);
     verdict.non_bg_pixel_ratio = (ratio * 10_000.0).round() / 10_000.0;
-    if (expected_text_chars >= 40 || expected_alt_count >= 3) && ratio < 0.0005 {
+    if expects_content && ratio < BLANK_RATIO {
         verdict.reasons.push(FallbackReason::BlankRender);
     }
 

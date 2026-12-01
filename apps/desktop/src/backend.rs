@@ -10,6 +10,7 @@ use crate::mail::Req;
 /// What an outstanding engine request was for.
 #[derive(Clone, Debug)]
 pub enum ClientAsk {
+    MicrosoftAgain,
     List,
     Add { whole: String },
     Rename,
@@ -18,9 +19,11 @@ pub enum ClientAsk {
 
 pub enum Pending {
     Mail(Box<Req>),
-    Test,
     /// What an address is (Discover), for the add steps.
     Discover,
+    /// What an address is, asked as it's typed (the same Discover), for the sheet to show whose
+    /// mail it is before Continue.
+    Peek,
     /// An IMAP account's new password (SetImapPassword).
     Password,
     /// Adding an IMAP account, step one: the engine tests it and keeps the result (PrepareImap).
@@ -68,6 +71,8 @@ pub enum Pending {
     Quiet,
     /// Muted conversations and blocked senders (Quiet): a local read.
     QuietList,
+    /// Conversations waiting in Reminders and when each comes back (Snoozes): a local read.
+    Snoozes,
     /// Draft with OpenCode: the words for the open draft (write.rs).
     Write,
     /// Reply chips for the open conversation's newest message (mail/chips.rs).
@@ -91,6 +96,7 @@ impl Pending {
             Pending::OpenCodeStatus => true,
             Pending::FollowUps => true,
             Pending::QuietList => true,
+            Pending::Snoozes => true,
             Pending::Rule(a) => a.local(),
             _ => false,
         }
@@ -131,6 +137,7 @@ pub fn command(req: &Req) -> Command {
         Req::DraftRows { account } => Command::DraftRows { account, limit: 300 },
         Req::CloseReader => Command::CloseReader,
         Req::VisibleScope { account, scope } => Command::VisibleScope { account, scope },
+        Req::RowsInView { account, conversations } => Command::RowsInView { account, conversations },
         // A Save dialog already asked before replacing a file, so saving overwrites.
         Req::Attachment(a) => match a.want {
             #[cfg(not(target_arch = "wasm32"))]

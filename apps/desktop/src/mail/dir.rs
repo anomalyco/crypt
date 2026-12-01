@@ -138,6 +138,8 @@ pub fn eta_secs(a: &Account, p: &Progress, now_ms: i64) -> Option<u64> {
     if let Some(e) = &a.inventory.eta {
         return (e.seconds >= 60).then_some(e.seconds);
     }
+    // IMAP has no quota-derived fallback: only its active stage knows its pace.
+    if a.info.kind != "google" { return None }
     let all = a.inventory.of_about?;
     let left = all.saturating_sub(a.inventory.messages);
     let quota = 300.0 / 60.0;
@@ -182,6 +184,16 @@ pub fn grouped(n: usize) -> String {
         out.push(c);
     }
     out
+}
+
+/// The list's line while an account's first download runs: how many messages have come so far
+/// (none yet: just that it's syncing).
+pub fn syncing_so_far(name: &str, added: usize) -> String {
+    match added {
+        0 => format!("Syncing {name}…"),
+        1 => format!("Syncing {name}, 1 message so far…"),
+        n => format!("Syncing {name}, {n} messages so far…"),
+    }
 }
 
 /// How much of an account's mailbox is here while its older mail downloads, in the engine's
@@ -492,23 +504,19 @@ impl Dir {
             MailScope::Mailbox(id) => self.mailbox(id).and_then(|b| self.account(&b.account)).into_iter().collect(),
             _ => self.accounts.iter().collect(),
         };
-        let first: Vec<&Account> = accounts
-            .into_iter()
-            .filter(|a| {
-                // First syncs only: an account that synced before, on any run, isn't one.
-                // A check records last_checked_ms as it starts, a failed one too, so it doesn't
-                // say the account has synced.
-                let p = self.progress(&a.info.id);
-                p.synced_ms.is_none() && p.checked_ms.is_none() && a.last_synced_ms.is_none()
-            })
-            .collect();
+        // First syncs only: an account that synced before, on any run, isn't one.
+        let first: Vec<&Account> = accounts.into_iter().filter(|a| self.never_synced(a)).collect();
         let named = |list: &[&Account]| match list {
             [one] => one.info.name.clone(),
             many => format!("{} accounts", many.len()),
         };
         let syncing: Vec<&Account> = first.iter().copied().filter(|a| matches!(a.sync, SyncState::Syncing { .. })).collect();
         if !syncing.is_empty() {
-            return Some(format!("Syncing {}…", named(&syncing)));
+            // How far it is, so the wait for a first inbox visibly moves.
+            return Some(match syncing.as_slice() {
+                [one] => syncing_so_far(&one.info.name, self.progress(&one.info.id).added),
+                many => format!("Syncing {}…", named(many)),
+            });
         }
         let waiting: Vec<&Account> = first.iter().copied().filter(|a| matches!(a.sync, SyncState::Retry { .. })).collect();
         if !waiting.is_empty() {
@@ -550,6 +558,13 @@ impl Dir {
             };
         }
         None
+    }
+
+    /// The account hasn't finished a sync on any run: its first download is all it has. (A check
+    /// records last_checked_ms as it starts, a failed one too, so that doesn't say it has synced.)
+    pub fn never_synced(&self, a: &Account) -> bool {
+        let p = self.progress(&a.info.id);
+        p.synced_ms.is_none() && p.checked_ms.is_none() && a.last_synced_ms.is_none()
     }
 
     pub fn progress(&self, account: &str) -> Progress {
@@ -616,12 +631,20 @@ fn provider_sentence(kind: FailureKind) -> &'static str {
     }
 }
 
+pub fn sync_sentence(f: Fault) -> &'static str {
+    match f {
+        Fault::Provider(p) if p.kind == FailureKind::Limit => provider_sentence(FailureKind::InvalidResponse),
+        _ => sentence(f),
+    }
+}
+
 pub fn sentence(f: Fault) -> &'static str {
     match f {
         Fault::Offline => "The server can't be reached. Crypt tries again when it can.",
         Fault::AuthRequired => "The account needs to be signed in again.",
         Fault::Certificate => "The server's certificate isn't trusted.",
         Fault::ServerRefused => "The server refused. Try again in a moment.",
+        Fault::Provider(p) if p.reason == "noSecretService" => p.sentence(),
         Fault::Provider(p) => provider_sentence(p.kind),
         Fault::Credentials => concat!("Crypt couldn't open ", mac!(keychain), ". Unlock it, then try again."),
         Fault::ReadOnly => crate::words::READ_ONLY,

@@ -2,7 +2,7 @@
 //! scheduled messages, what's on its way; the lines over it (trouble, the selection); and the
 //! window before any account exists.
 
-use rune::{Cursor, El, Tx, col, el, icon, row, text};
+use rune::{El, Tx, col, el, icon, row, text};
 use rune_kit::{Kit, glyphs};
 
 use super::Chrome;
@@ -15,6 +15,19 @@ use crate::{icons, keys};
 
 /// The list pane's search field.
 pub const FIND_KEY: &str = "find-input";
+
+thread_local! {
+    /// Whether the filters last drew folded into one "Filters" control (`find_head`).
+    static FOLDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The filters' last control as last drawn: where Shift-Tab from the search field lands, and
+/// where Tab leaves them for the field again (`app::search_cycle`), so every filter is reached.
+pub fn last_filter() -> &'static str {
+    if FOLDED.get() { "chip-filters" } else { "chip-files" }
+}
+/// The query in the band, in large type as Superhuman's search sets it (about 22 px there).
+const QUERY: rune::TextStyle = rune::TextStyle::new(20.0, 400.0).lh(26.0);
 /// The conversation band's menu button.
 const MORE_KEY: &str = "conversation-more";
 
@@ -34,7 +47,7 @@ pub fn find_field(s: &App, k: &Kit) -> El {
     let mail = &s.mail;
     let i = theme::ink(k.dark);
     // With suggestions under the field, the arrows move through them and Tab or Enter takes
-    // one; otherwise the arrows move the cursor through the results and Enter opens.
+    // one; otherwise Down, Tab and Enter take the keys into the results.
     let keys = |s: &mut App, ev: &rune::KeyEvent, tx: &mut Tx| -> bool {
         use rune::Key as K;
         if crate::app::search_cycle(s, ev, tx) {
@@ -54,7 +67,9 @@ pub fn find_field(s: &App, k: &Kit) -> El {
             K::Down | K::Tab => Event::FindToResults,
             // Nothing found: the model may read the words as filters (know.rs).
             K::Enter if s.mail.finder().is_some_and(|f| f.hits.is_empty()) => Event::Know(crate::mail::know::KnowEvent::Interpret),
-            K::Enter => Event::OpenCursor,
+            // Enter runs the search as Superhuman's does: the keys go to the results, the first
+            // one under the cursor, and Enter there opens it (J J Enter never replies to all).
+            K::Enter => Event::FindToResults,
             _ => return false,
         };
         s.send(e, tx);
@@ -63,12 +78,12 @@ pub fn find_field(s: &App, k: &Kit) -> El {
     // What the engine would quietly ignore is marked where it's typed.
     let danger = k.alpha(k.c.danger.fg, if k.dark { 0.32 } else { 0.18 });
     let problems: Vec<rune::TextHighlight> = mail.find_problems().into_iter().map(|(r, _)| rune::TextHighlight::new(r, danger)).collect();
-    rune::text_input(&s.find, ty::ROW)
+    rune::text_input(&s.find, QUERY)
         .key(FIND_KEY)
         .single_line()
         .grow(1.0)
         .min_w(80.0)
-        .py(5.5)
+        .py(2.5)
         .color(i.text)
         .placeholder("Search", i.faint)
         .caret(i.text, k.selection())
@@ -256,10 +271,27 @@ pub fn find_results(s: &App, k: &Kit) -> El {
     // Does the whole row fit the room it has (as last laid out)? If not, the filters fold into
     // one control rather than run off the pane cut mid-word (78).
     let room = rune::memo::layout_size("find-chips-scroll").map_or(f32::MAX, |[w, _]| w);
-    let chip_w = |w: &str| rune::text::measure(w, &[], weight(ty::UI, 600.0), None).0 + WORDS;
-    let scope_w = rune::text::measure(&mail.title(), &[], weight(ty::UI, 560.0), None).0 + rune::text::measure("Everywhere", &[], ty::UI, None).0 + 34.0 + 9.0;
-    let need = f::text_x() + 12.0 + scope_w + ["Unread", "Starred", "Has attachment", "From…", "Files"].iter().map(|w| chip_w(w)).sum::<f32>() + chip_w("Date") + 14.0;
+    let need = {
+        thread_local! {
+            static CHIPS_CACHE: std::cell::RefCell<(u32, String, f32)> = const { std::cell::RefCell::new((0, String::new(), 0.0)) };
+        }
+        let ui_bits = ty::UI.size.to_bits();
+        let title = mail.title();
+        let static_w = CHIPS_CACHE.with(|c| {
+            let mut g = c.borrow_mut();
+            if g.0 == ui_bits && g.1 == title {
+                return g.2;
+            }
+            let chip_w = |w: &str| rune::text::measure(w, &[], weight(ty::UI, 600.0), None).0 + WORDS;
+            let scope_w = rune::text::measure(&title, &[], weight(ty::UI, 560.0), None).0 + rune::text::measure("Everywhere", &[], ty::UI, None).0 + 34.0 + 9.0;
+            let w = 12.0 + scope_w + ["Unread", "Starred", "Has attachment", "From…", "Files"].iter().map(|w| chip_w(w)).sum::<f32>() + chip_w("Date") + 14.0;
+            *g = (ui_bits, title, w);
+            w
+        });
+        f::text_x() + static_w
+    };
     let fold = need > room;
+    FOLDED.set(fold);
     let chips = row()
         .key("find-chips")
         .on_key(crate::app::search_cycle)
@@ -437,8 +469,31 @@ pub fn find_results(s: &App, k: &Kit) -> El {
                 let open = item.clone();
                 let marks = crate::parts::rows::column::Marks { matches: (!split).then_some(&hit.matches) };
                 let selected = mail.is_picked(&t.key) || (mail.cursor().as_ref() == Some(&item) && !mail.picking());
-                crate::parts::rows::column::thread_row_marked::<App>(&kit, mail, t, look, state, marks)
-                    .key(crate::mail::key_str(&t.key))
+                crate::parts::rows::column::set_keys_driving(mail.keys_driving());
+                let row_key = crate::mail::key_str(&t.key);
+                let style = (theme::look(), mail.keys_driving(), mail.in_sent(), f::text_x().to_bits(), f::sender().to_bits());
+                let facts = (
+                    t.facts.unread, t.facts.starred, t.facts.messages, t.facts.date, t.fresh,
+                    t.facts.preview.len(), mail.has_draft(&t.key),
+                    (t.facts.draft, t.facts.unread_count, t.facts.attachment, mail.is_picked(&t.key)),
+                    mail.sending_in(&t.key),
+                );
+                let room = (crate::parts::rows::column::one_line_room(crate::parts::rows::column::arrival_column(mail)) / 24.0).round() as i32;
+                let match_sig = if split {
+                    0usize
+                } else {
+                    hit.matches.subject.len()
+                        ^ (hit.matches.preview.len() << 4)
+                        ^ (hit.matches.sender.len() << 8)
+                        ^ (hit.matches.addresses.len() << 12)
+                        ^ (usize::from(hit.matches.body.is_some()) << 16)
+                        ^ (hit.matches.subject.first().map_or(0, |r| r.0 ^ (r.1 << 8)) << 20)
+                        ^ (hit.matches.preview.first().map_or(0, |r| r.0 ^ (r.1 << 8)) << 24)
+                };
+                let answered = mail.finder().map_or("", |f| f.answered.as_str());
+                rune::memo(row_key, (facts, state, look, style, mail.picking(), mail.directory().revision, room, match_sig, answered), || {
+                    crate::parts::rows::column::thread_row_marked::<App>(&kit, mail, t, look, state, marks)
+                })
                     .focus_selected(selected)
                     .on_press_tx(move |s: &mut App, tx: &mut Tx| {
                         let m = tx.mods();
@@ -466,7 +521,8 @@ pub fn find_results(s: &App, k: &Kit) -> El {
     // can't. Not a "find-" key, which holder() reads as the search field's own controls.
     let body = col().key("find-list").w_full().pt(if split { 4.0 } else { 0.0 }).pb(64.0).child(col().key(RESULTS_KEY).role("listbox").label("Search results").active_descendant(mail.cursor().map(|c| crate::mail::item_key(&c)).unwrap_or_default()).focusable(true).no_focus_ring().on_key(super::splits::tab_keys).w_full().child(col().key("find-rows").w_full().child(rows)));
     let scroll = col().key("find-scroll").label("Results").w_full().grow(1.0).min_h(0.0).scroll(rune::ScrollSpec { stick_bottom: false }).scroll_margin(list::margin(look, "find-scroll")).items_center().child(body);
-    // Whole the frame it opens and gone the frame it closes: no text through text.
+    // Whole the frame it opens, its results landing at once as they're typed for, and gone the
+    // frame it closes, onto the list as it was (nothing of it fading over the list).
     let layer = col().key("find-layer").absolute(0.0, 0.0).w_full().h_full().fill(i.page).transition(rune::Transition::none()).instant_changes().children((!split).then(|| col().w_full().items_center().child(head)));
     if split && empty.is_some() {
         empty = Some(super::splits::nothing_here(k, &mail.list_name()));
@@ -551,8 +607,9 @@ fn line_height() -> f32 {
 /// A row set as the list's are: who, then the subject and how it starts, and what it ends with;
 /// on a phone's width two lines.
 fn line_row(r: El, who: El, subject: String, preview: String, preview_color: rune::Color, ink: rune::Color, end: El) -> El {
-    let subject = text(subject).font(ty::ROW).color(ink).truncate().shrink();
-    let preview = text(preview).font(ty::ROW).color(preview_color).truncate_fade().grow(1.0).shrink().min_w(0.0);
+    let row_text = crate::parts::rows::column::ROW_TEXT;
+    let subject = text(subject).font(row_text).color(ink).truncate().shrink();
+    let preview = text(preview).font(row_text).color(preview_color).truncate_fade().grow(1.0).shrink().min_w(0.0);
     let r = r
         .w_full()
         .h(line_height())
@@ -568,7 +625,7 @@ fn line_row(r: El, who: El, subject: String, preview: String, preview_color: run
     }
     r.child(row().w(f::sender()).min_w(f::sender()).child(who.truncate().shrink()).a11y_hidden())
         .child(el().w(24.0))
-        .child(row().grow(1.0).min_w(0.0).gap(10.0).clip_rounded(0.0).child(subject).child(preview).a11y_hidden())
+        .child(row().grow(1.0).min_w(0.0).gap(14.0).clip_rounded(0.0).child(subject).child(preview).a11y_hidden())
         .child(el().w(16.0))
         .child(end.a11y_hidden())
 }
@@ -606,7 +663,7 @@ pub fn drafts_list(s: &App, k: &Kit) -> El {
             Some(why) => (why, k.c.danger.fg),
             None => (d.preview.clone(), i.faint),
         };
-        let who = text(to).font(ty::ROW).color(if d.to.is_empty() { i.muted } else { i.text });
+        let who = text(to).font(weight(crate::parts::rows::column::ROW_TEXT, crate::parts::rows::column::SENDER_READ)).color(if d.to.is_empty() { i.muted } else { i.text });
         let here = n == mail.draft_at();
         let mut r = row()
             .key(format!("draft-{}", d.id))
@@ -661,7 +718,7 @@ pub fn scheduled_list(s: &App, k: &Kit) -> El {
             .role("option")
             .label(format!("{subject}, {when}"))
             .on_press_tx(move |s: &mut App, tx: &mut Tx| s.send(Event::OpenScheduled(n), tx));
-        r = line_row(r, text(to).font(ty::ROW).color(i.text), subject.clone(), preview, i.faint, i.text, text(when.clone()).key("goes").font(ty::META).color(i.muted));
+        r = line_row(r, text(to).font(weight(crate::parts::rows::column::ROW_TEXT, crate::parts::rows::column::SENDER_READ)).color(i.text), subject.clone(), preview, i.faint, i.text, text(when.clone()).key("goes").font(ty::META).color(i.muted));
         if n == at {
             r = r.fill(i.selected).focus_selected(true);
         }
@@ -699,57 +756,45 @@ pub fn more_button(k: &Kit, key: inbox_api::Key) -> El {
     k.interactive(b)
 }
 
-/// An account whose mail isn't coming in says so under
-/// the band, with the one thing to do (appearance 50): the foot that says it is out of sight.
-pub fn trouble_line(s: &App, k: &Kit) -> Option<El> {
-    let mail = &s.mail;
+/// A problem with the mail coming in that lasts: an account's, or the Mac being offline.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Trouble {
+    /// The account's id; None: the Mac is offline (every account).
+    pub account: Option<String>,
+    /// In its line's words (`parts::accounts::trouble_words`), the account named where there
+    /// are several: what's wrong, since when.
+    pub words: String,
+    /// Only the person can fix it (signing in again, a certificate): the stronger tone.
+    pub needs: bool,
+    /// What its notice's button does: Try again, or Sign in again (none offline).
+    pub action: crate::mail::UndoRef,
+    /// Which problem it is, so a different one of the same account (not syncing, then signing
+    /// in) is said again while the same one going on isn't.
+    pub what: String,
+}
+
+/// Every lasting problem with the mail coming in, each said once as a notice as it starts
+/// (`app::tend_troubles`) and on its account's own line while it lasts: the drawer's foot, the
+/// right column's foot (`aside`), Settings. Never a line over the list (it moved the list down
+/// for as long as the problem lasted). Plainly offline, nothing failing yet, is one, without an
+/// account.
+pub fn troubles(mail: &crate::mail::Mail) -> Vec<Trouble> {
     let dir = mail.directory();
     let own: Vec<&inbox_api::Account> = dir.accounts.iter().filter(|a| a.info.kind != "synthetic").collect();
-    let i = theme::ink(k.dark);
-    // Plainly offline (the Mac's network gone, nothing failing yet): said here too, since the
-    // foot that says it is out of sight (106).
-    let Some((a, (words, needs))) = own.iter().find_map(|a| crate::parts::accounts::trouble_words(mail, a).map(|w| (*a, w))) else {
-        if own.is_empty() || !own.iter().all(|a| a.prefetch.path == inbox_api::NetworkPath::Offline) {
-            return None;
-        }
-        let words = crate::words::OFFLINE_LINE.to_owned();
-        return Some(row().key("trouble-line").w_full().min_h(36.0).pl(f::text_x()).pr(f::end()).center_y().child(text(words.clone()).key("trouble-words").font(ty::META).color(i.muted).wrap().grow(1.0).shrink().min_w(0.0).role("status").label(words)));
-    };
-    let words = if own.len() > 1 { format!("{}: {words}", a.info.name) } else { words };
-    let trying = s.accounts.busy.contains(&a.info.id);
-    let (key, label, action) = if needs && crate::parts::accounts::sign_in_refused(a) || a.trouble.is_some_and(|t| t.kind == inbox_api::TroubleKind::SignIn) {
-        ("trouble-sign-in", "Sign in again", crate::accounts::Action::SignInAgain(a.info.name.clone()))
-    } else {
-        ("trouble-retry", if trying { "Trying…" } else { "Try again" }, crate::accounts::Action::Sync(a.info.id.clone()))
-    };
-    let b = row()
-        .key(key)
-        .role("button")
-        .label(label)
-        .h(28.0)
-        .px(10.0)
-        .center_y()
-        .radius(7.0)
-        .focusable(true)
-        .focus_ring(2.0, 1.0, i.accent)
-        .hover(i.hover)
-        .press(i.pressed)
-        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-        .cursor(Cursor::Pointer)
-        .child(text(label).font(weight(ty::CONTROL, 520.0)).color(i.text).a11y_hidden())
-        .on_press_tx(move |s: &mut App, tx: &mut Tx| s.account(action.clone(), tx));
-    Some(
-        row()
-            .key("trouble-line")
-            .w_full()
-            .min_h(36.0)
-            .pl(f::text_x())
-            .pr(f::end())
-            .gap(10.0)
-            .center_y()
-            .child(text(words.clone()).key("trouble-words").font(ty::META).color(if needs { k.c.danger.fg } else { i.muted }).wrap().grow(1.0).shrink().min_w(0.0).role("status").label(words))
-            .child(k.interactive(b)),
-    )
+    let mut out = Vec::new();
+    for a in &own {
+        let Some((words, needs)) = crate::parts::accounts::trouble_words(mail, a) else { continue };
+        let words = if own.len() > 1 { format!("{}: {words}", a.info.name) } else { words };
+        let sign_in = needs && crate::parts::accounts::sign_in_refused(a) || a.trouble.is_some_and(|t| t.kind == inbox_api::TroubleKind::SignIn);
+        let id = a.info.id.clone();
+        let action = if sign_in { crate::mail::UndoRef::SignIn(id.clone()) } else { crate::mail::UndoRef::Retry(id.clone()) };
+        let what = format!("{:?} {needs} {sign_in}", a.trouble.map(|t| t.kind));
+        out.push(Trouble { account: Some(id), words, needs, action, what });
+    }
+    if out.is_empty() && !own.is_empty() && own.iter().all(|a| a.prefetch.path == inbox_api::NetworkPath::Offline) {
+        out.push(Trouble { account: None, words: crate::words::OFFLINE_LINE.to_owned(), needs: false, action: crate::mail::UndoRef::None, what: "offline".to_owned() });
+    }
+    out
 }
 
 /// With conversations picked: how many, what to do with all of them, the rest of the mailbox
@@ -821,68 +866,10 @@ pub fn selection_line(s: &App, k: &Kit) -> Option<El> {
 }
 
 
-/// The last sign-in failed with no account here (the engine's failed_sign_in): said above the
-/// steps, with its reason and Sign in again, never covered by the demo.
-fn failed_sign_in(s: &App, k: &Kit) -> Option<El> {
-    let f = s.mail.directory().failed_sign_in.as_ref()?;
-    // A sign-in on its way, or one that has just said why it failed: that says it, not twice.
-    if s.accounts.form.busy() || matches!(s.accounts.form.status, crate::accounts::Status::Failed(_)) {
-        return None;
-    }
-    let i = theme::ink(k.dark);
-    if s.accounts.failed_seen {
-        return None;
-    }
-    // The reason in one sentence (116): a client's problem by its first clause (the rest, with
-    // what an administrator does, comes again if the next sign-in meets it).
-    let reason = crate::words::client_problem(&f.fault).map(|(w, _)| first_clause(w)).or_else(|| crate::words::sign_in_fault(&f.fault).map(str::to_owned)).unwrap_or_else(|| "Try again.".to_owned());
-    // The one action has the keys: Space or Return signs in again.
-    let again = glyph_less_button(k, "sign-in-unfinished-again", "Sign in again").autofocus();
-    Some(
-        col()
-            .key("sign-in-unfinished")
-            .role("status")
-            .w_full()
-            .px(24.0)
-            .pb(12.0)
-            .gap(4.0)
-            .child(text(crate::words::SIGN_IN_UNFINISHED).font(weight(ty::CONTROL, 560.0)).color(k.c.danger.fg))
-            .child(text(reason).font(ty::UI).color(i.muted).wrap().w_full())
-            .child(row().ml(-12.0).child(again)),
-    )
-}
-
-/// A quiet button that takes the person back to the address (signing in again from the start).
-fn glyph_less_button(k: &Kit, key: &str, label: &str) -> El {
-    let i = theme::ink(k.dark);
-    k.interactive(
-        row()
-            .key(key.to_owned())
-            .role("button")
-            .label(label.to_owned())
-            .h(30.0)
-            .px(12.0)
-            .center()
-            .radius(8.0)
-            .fill(i.chip)
-            .focusable(true)
-            .focus_ring(2.0, 1.0, i.accent)
-            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-            .cursor(Cursor::Pointer)
-            .child(text(label.to_owned()).font(ty::UI_MEDIUM).color(i.text).a11y_hidden()),
-    )
-    .on_press_tx(|s: &mut App, tx: &mut Tx| s.account(crate::accounts::Action::FailedSignInAgain, tx))
-}
-
-/// A sentence's first clause, ended with a full stop: "Your organization blocks this client."
-fn first_clause(s: &str) -> String {
-    let end = s.find([':', '.']).unwrap_or(s.len());
-    format!("{}.", s[..end].trim_end())
-}
-
-/// Before any account exists: no panes, no sidebar, no rules: one calm column on the page's
-/// optical centre (the app's name, the address, Continue, and the steps after it), Settings in
-/// the corner (appearance 75, 77). It becomes the app once there's mail.
+/// Before any account exists: no panes, no sidebar, no rules: one calm column over the page's
+/// middle (the app's name, the address, Continue, and the steps after it), Settings in the corner
+/// (appearance 75, 77). The name stays where it is from step to step. It becomes the app once
+/// there's mail.
 pub fn welcome(s: &App, k: &Kit, chrome: Chrome) -> El {
     let i = theme::ink(k.dark);
     let band = row()
@@ -896,23 +883,29 @@ pub fn welcome(s: &App, k: &Kit, chrome: Chrome) -> El {
         .child(el().grow(1.0).a11y_hidden())
         .child(glyph_button(k, "open-settings", &icons::SLIDERS, "Settings", Some(keys::label(&inbox_core::Hotkey::primary(inbox_core::Key::Char(',')))), *s.mail.overlay() == Overlay::Settings, Event::OpenSettings));
     let width = (chrome.width - 48.0).clamp(280.0, 460.0);
-    // A short window: the column starts under the band (not centred past the top), with a
-    // small gap below, and the form gets what's left after the name.
+    // A short window: the column starts under the band, with a small gap below; the form gets
+    // what's left after the name.
     let short = chrome.height < 620.0;
-    let below = if short { 16.0 } else { BAND + 60.0 };
-    let room = chrome.height - BAND - below - 40.0;
+    let above = if short { BAND } else { (chrome.height * 0.28).round() };
+    let below = 16.0;
+    let room = chrome.height - above - below - 40.0;
+    // The column is a card that shows only once Crypt knows whose mail the address is: the
+    // provider's tint, as the sheet takes it when an account is added from Settings.
+    let (card, edge) = s.accounts.form.look.as_ref().and_then(|l| crate::parts::mark::brand_color(&l.id)).map_or((i.page.alpha(0.0), i.edge.alpha(0.0)), |c| crate::parts::mark::tinted(i.page, i.edge, c));
     let column = col()
         .key("welcome")
         .role("main")
         .label("Crypt")
         .w(width)
         .gap(6.0)
+        .pt(18.0)
+        .pb(6.0)
+        .radius(16.0)
+        .fill(card)
+        .border(1.0, edge)
+        .motion(crate::parts::reveal::REVEAL)
         .child(row().key("welcome-name").w_full().px(24.0).pb(10.0).child(text("Crypt").font(ty::TITLE).color(i.text).role("heading")))
-        // One way on (116): the failure and Sign in again, then the address step.
-        .children(match failed_sign_in(s, k) {
-            Some(block) => vec![block],
-            None => vec![crate::parts::accounts::form_on_page::<App>(k, &s.accounts, room)],
-        });
+        .child(crate::parts::accounts::form_on_page::<App>(k, &s.accounts, room));
     col()
         .key("split")
         .w_full()
@@ -920,6 +913,6 @@ pub fn welcome(s: &App, k: &Kit, chrome: Chrome) -> El {
         .fill(i.page)
         // The column first, then the band over its top: VoiceOver reads the heading and the
         // field before Settings in the corner (appearance 101); where they sit is unchanged.
-        .child(if short { col().key("welcome-room").w_full().grow(1.0).min_h(0.0).center_y().pt(BAND).pb(below).child(column) } else { col().key("welcome-room").w_full().grow(1.0).min_h(0.0).center().pt(BAND).pb(below).child(column) })
+        .child(col().key("welcome-room").w_full().grow(1.0).min_h(0.0).items_center().pt(above).pb(below).child(column))
         .child(band.absolute(0.0, 0.0))
 }

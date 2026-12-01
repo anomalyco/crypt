@@ -17,6 +17,7 @@ mod request;
 mod roles;
 mod drafts;
 mod live;
+mod pacing;
 mod scheduling;
 mod submission;
 mod outfiles;
@@ -79,11 +80,6 @@ pub(super) enum Push {
         command: Command,
         reply: oneshot::Sender<Result<Answer>>,
     },
-    /// The send check Inbox runs by itself: its message frozen to the account's own address.
-    AutoCheck {
-        account: String,
-        reply: oneshot::Sender<Result<Answer>>,
-    },
     Claim {
         job: MailReceipt,
         epoch: u64,
@@ -120,6 +116,7 @@ pub(super) enum Push {
     },
 }
 struct Watch {
+    cooldown: Arc<std::sync::Mutex<pacing::Cooldown>>,
     writing: bool,
     run: u64,
     limit: Option<usize>,
@@ -219,11 +216,6 @@ enum Done {
     },
     FinishedCheck {
         request: u64,
-        result: Result<Answer>,
-    },
-    /// The send check Inbox ran by itself (sending.rs).
-    AutoCheck {
-        a: String,
         result: Result<Answer>,
     },
     /// An IMAP account's outgoing server, set up by itself: what it is and its SIZE.
@@ -365,14 +357,14 @@ enum Done {
         b: String,
         epochs: (u64, u64),
         /// Both copies, and the Message-ID they were found by (the provider's own if it gave one).
-        result: Result<(Option<s::FoundMail>, Option<s::FoundMail>, String, bool)>,
+        result: Result<(Option<s::FoundMail>, Option<s::FoundMail>, String)>,
     },
     SmtpTest {
         id: u64,
         a: String,
         epoch: u64,
-        /// Kept only while the account has no sending server (another device asked).
-        first: bool,
+        /// For remote changes, the settings before the test; a concurrent change wins.
+        expected: Option<Option<inbox_store::submission::SmtpSettings>>,
         settings: inbox_store::submission::SmtpSettings,
         password: Option<zeroize::Zeroizing<String>>,
         result: Result<Option<u64>>,
@@ -411,9 +403,7 @@ enum Done {
     Snippet {
         a: String,
         serial: u64,
-        key: Key,
-        msg: String,
-        result: Result<String>,
+        result: Result<Vec<(Key, String, Result<String>)>>,
     },
     Head {
         a: String,
@@ -523,13 +513,16 @@ struct HeadWatch {
     abort: AbortHandle,
 }
 struct Worker {
+    delivery_diagnostic: bool,
     /// Outgoing changes for the app, cloned into a large send for its progress.
     out_tx: broadcast::Sender<OutgoingChange>,
     /// Sends being handed over: progress and cancel.
     sending: Arc<std::sync::Mutex<BTreeMap<i64, outfiles::Sending>>>,
     /// Sends under way, with their account: whether any of the message may have left.
+    link: Arc<pacing::Link>,
+    server_searches: usize,
     sendoffs: BTreeMap<i64, (String, submission::Sendoff)>,
-    /// Sending switched on by itself: each account's send check (sending.rs).
+    /// Outgoing transport setup.
     send_setup: sending::Setup,
     /// Gmail accounts whose has:attachment scan is running.
     /// The has:attachment scans under way, by account (cancelled when the account is fetched elsewhere).
@@ -556,7 +549,7 @@ struct Worker {
     monitor: Option<network::Monitor>,
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     native_network: bool,
-    snippets: BTreeMap<String, (u64, String, AbortHandle)>,
+    snippets: BTreeMap<String, (u64, AbortHandle)>,
     repairs: BTreeMap<String, (u64, AbortHandle)>,
     /// Accounts deleting provider copies of drafts sent or discarded here.
     cleaning: BTreeSet<String>,
@@ -572,6 +565,8 @@ struct Worker {
     open_request: Option<u64>,
     opened: Option<Key>,
     scopes: BTreeMap<String, String>,
+    /// Each account's conversations on screen and the next screenful (RowsInView).
+    in_view: BTreeMap<String, Vec<String>>,
     skips: BTreeMap<String, BTreeSet<String>>,
     down: BTreeSet<String>,
     heads: BTreeMap<String, HeadWatch>,
@@ -592,6 +587,8 @@ struct Worker {
     clock: LocalClock,
     poll: Duration,
     auto: bool,
+    /// Options::prefetch: whether this engine fetches ahead at all.
+    prefetch: bool,
     revision: u64,
     epoch: u64,
     accounts: BTreeMap<String, Watch>,
@@ -657,7 +654,6 @@ pub(super) fn run(
     let clock=LocalClock::now();
     inbox_api::state::on_damage(crate::api::write_check_marker);
     *crate::api::PROFILE_DIR.lock().unwrap_or_else(|p|p.into_inner())=Some(o.profile.clone());
-    *crate::api::SEND_FOR_RUN.lock().unwrap_or_else(|p|p.into_inner())=o.send_for_run.clone();
     // Opened and set up, with what the start reads read once: damage met here (accounts,
     // credentials, the list rows) is repaired now and the start goes on, rather than failing it
     // and repairing one launch later. The check marker note_damage wrote makes the second open
@@ -700,8 +696,6 @@ pub(super) fn run(
      let by=format!("version={} build={} bundled={bundled} exe={}",env!("CARGO_PKG_VERSION"),if cfg!(debug_assertions){"debug"}else{"release"},exe.file_name().map(|n|n.to_string_lossy().into_owned()).unwrap_or_default());
      crate::log::ok_or_note("last-opened not written",inbox_store::plan::note_opened(&o.profile,&by));}
     let fixture=store.fixture()?;if o.fixture&&!fixture{return Err(Fault::Invalid);}
-    // Accounts allowed to send for this run, by name or ID: both kept.
-    {let mut v=crate::api::SEND_FOR_RUN.lock().unwrap_or_else(|p|p.into_inner());if !v.is_empty(){let names=v.clone();for acc in store.catalog()?.accounts{if names.iter().any(|n|*n==acc.name||*n==acc.id){v.push(acc.id.clone());}}}}
     // A table added without a schema version, or left out of TABLES, stops a debug build here.
     #[cfg(debug_assertions)]
     if let Err(e)=store.check_shape(){panic!("profile shape: {e}");}
@@ -723,8 +717,8 @@ attach::clean_partial(&o.profile);
     if o.automatic_sync&&!fixture&&let Ok((named,_))=inbox_store::plan::credential_handles(&o.profile){for h in named{secrets::tag(&h,true);}}
     }
     store.init_local_journal()?;
-    let(push,incoming)=mpsc::channel(4);let mut w=Worker{out_tx:outgoing.clone(),sending:Default::default(),sendoffs:Default::default(),send_setup:Default::default(),scanning:Default::default(),compacted:false,last_command:Instant::now(),transfers:transfers.clone(),fetching:Default::default(),checks:checks.clone(),sign_in:sign_in.clone(),google_port:Default::default(),google_generation:tokio::sync::watch::channel(0).0,check_steps:Default::default(),step_id:1<<63,snippets:Default::default(),repairs:Default::default(),cleaning:Default::default(),idlers:Default::default(),foreground:false,prepared:Default::default(),diagnostics:o.http_diagnostics,demo:o.demo,#[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]monitor:None,#[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]native_network:o.automatic_sync&&o.network_path==NetworkPath::Unknown&&(!fixture||inbox_source::lab_var_os!("INBOX_TEST_NATIVE_PATH").is_some_and(|v|v=="1")),path:o.network_path,real_path:o.network_path,anyway:false,open_request:None,opened:None,scopes:Default::default(),skips:Default::default(),down:Default::default(),heads:Default::default(),flows:Default::default(),google_clients:Default::default(),meta:Arc::new(read::Meta::default()),open:opencode::Open::load(&store),store,dir:o.profile.clone(),fixture,clock,poll:o.poll_interval.clamp(Duration::from_millis(100),Duration::from_secs(3600)),
-      auto:o.automatic_sync,revision:1,epoch:0,accounts:Default::default(),hydrating:Default::default(),thread_bodies:Default::default(),thread_skip:Default::default(),adopt_waiting:Default::default(),snooze_waiting:Default::default(),rereading:Default::default(),reread_waiting:vec![],reread_fixed:0,
+    let(push,incoming)=mpsc::channel(4);let mut w=Worker{link:Default::default(),server_searches:0,delivery_diagnostic:o.delivery_diagnostic,out_tx:outgoing.clone(),sending:Default::default(),sendoffs:Default::default(),send_setup:Default::default(),scanning:Default::default(),compacted:false,last_command:Instant::now(),transfers:transfers.clone(),fetching:Default::default(),checks:checks.clone(),sign_in:sign_in.clone(),google_port:Default::default(),google_generation:tokio::sync::watch::channel(0).0,check_steps:Default::default(),step_id:1<<63,snippets:Default::default(),repairs:Default::default(),cleaning:Default::default(),idlers:Default::default(),foreground:false,prepared:Default::default(),diagnostics:o.http_diagnostics,demo:o.demo,#[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]monitor:None,#[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]native_network:o.automatic_sync&&o.network_path==NetworkPath::Unknown&&(!fixture||inbox_source::lab_var_os!("INBOX_TEST_NATIVE_PATH").is_some_and(|v|v=="1")),path:o.network_path,real_path:o.network_path,anyway:false,open_request:None,opened:None,scopes:Default::default(),in_view:Default::default(),skips:Default::default(),down:Default::default(),heads:Default::default(),flows:Default::default(),google_clients:Default::default(),meta:Arc::new(read::Meta::default()),open:opencode::Open::load(&store),store,dir:o.profile.clone(),fixture,clock,poll:o.poll_interval.clamp(Duration::from_millis(100),Duration::from_secs(3600)),
+      auto:o.automatic_sync,prefetch:o.prefetch,revision:1,epoch:0,accounts:Default::default(),hydrating:Default::default(),thread_bodies:Default::default(),thread_skip:Default::default(),adopt_waiting:Default::default(),snooze_waiting:Default::default(),rereading:Default::default(),reread_waiting:vec![],reread_fixed:0,
       jobs:JoinSet::new(),push,events:events.clone(),notes:notes.clone(),wake:wake.clone(),repaired_in_session:false,drafts:Default::default(),draft_tx:drafts.clone(),repair_tx:repairs.clone(),peers:o.peers.clone().filter(|_|copy.is_none()),told:told.clone(),mesh:Default::default(),requests:Default::default()};
     w.meta.told_path.store(read::path_code(o.network_path),std::sync::atomic::Ordering::Relaxed);
     // Copies of attached files nothing names any more (sent, discarded, removed).
@@ -776,7 +770,7 @@ attach::clean_partial(&o.profile);
     w.launch_check();
     w.resume_drafts();
     crate::log::ok_or_note("check messages", w.tidy_checks());
-    // Accounts that can send but never passed the send check: checked now, quietly.
+    // Set up any outstanding outgoing transport.
     w.send_setup_soon();
 
     let mut autopilot_due=Instant::now();
@@ -788,11 +782,15 @@ attach::clean_partial(&o.profile);
       let now_clock=LocalClock::now();
       if now_clock.offset_s!=w.clock.offset_s{w.clock=now_clock;w.store.enable_projection(now_clock.offset_s)?;w.changed(vec![],vec![],false,true,false,true)?;}
       let due=if w.auto && w.path!=NetworkPath::Offline && w.accounts.values().filter(|a|a.job.is_some()).count()<4{w.accounts.values().filter(|a|a.job.is_none()&&a.state!=SyncState::SignInNeeded).map(|a|a.due).min()}else{None};
-      let hd=if w.auto&&w.path!=NetworkPath::Offline{w.accounts.iter().filter(|(a,s)|s.job.is_some()&&s.deep&&w.google_clients.contains_key(*a)&&!w.heads.contains_key(*a)).map(|(_,s)|s.next_head).min()}else{None};
+      let busy = w.server_searches > 0 || !w.sendoffs.is_empty() || !w.heads.is_empty()
+          || !w.thread_bodies.is_empty() || !w.fetching.is_empty() || w.hydrating.values().any(|j| !j.spec)
+          || w.accounts.values().any(|a| a.writing);
+      w.link.busy.send_if_modified(|old| { let changed = *old != busy; *old = busy; changed });
+      let hd=if w.auto&&w.path!=NetworkPath::Offline{w.accounts.iter().filter(|(a,s)|s.job.is_some()&&s.deep&&!w.heads.contains_key(*a)).map(|(_,s)|s.next_head).min()}else{None};
       let mut send_due=None;
       if w.auto && w.path!=NetworkPath::Offline{
           for(a,s) in &w.accounts{if !s.writing && s.state!=SyncState::SignInNeeded
-              && let Some(t)=w.store.next_hold(a,!w.awaits_check(a))?{
+              && let Some(t)=w.store.next_hold(a)?{
                   let at=Instant::now()+Duration::from_millis((t-submission::now()).clamp(0,10_000) as u64);
                   let at=if matches!(s.state,SyncState::Retry{..}) {at.max(s.due)}else{at};
                   if send_due.as_ref().is_none_or(|(prev,_):&(Instant,String)|at<*prev){send_due=Some((at,a.clone()));}
@@ -820,7 +818,7 @@ attach::clean_partial(&o.profile);
       tokio::select!{
         _=tokio::time::sleep_until(expiry.unwrap_or_else(Instant::now).into()),if expiry.is_some()=>w.prepared.retain(|_,p|p.expires>Instant::now()),
         _=tokio::time::sleep(Duration::from_millis(5)),if indexing=>{crate::log::ok_or_note("search index step failed", w.store.index_some());},
-        _=tokio::time::sleep_until(hd.unwrap_or_else(Instant::now).into()),if hd.is_some()=>{let ready=w.accounts.iter().filter(|(a,s)|s.job.is_some()&&w.google_clients.contains_key(*a)&&!w.heads.contains_key(*a)&&s.next_head<=Instant::now()).map(|(a,_)|a.clone()).collect::<Vec<_>>();let every=w.pass_head_interval();for a in ready{if let Some(s)=w.accounts.get_mut(&a){s.next_head=Instant::now()+every;}crate::log::ok_or_note("check_head failed",w.check_head(&a,None));}}
+        _=tokio::time::sleep_until(hd.unwrap_or_else(Instant::now).into()),if hd.is_some()=>{let ready=w.accounts.iter().filter(|(a,s)|s.job.is_some()&&s.deep&&!w.heads.contains_key(*a)&&s.next_head<=Instant::now()).map(|(a,_)|a.clone()).collect::<Vec<_>>();let every=w.pass_head_interval();for a in ready{if let Some(s)=w.accounts.get_mut(&a){s.next_head=Instant::now()+every;}crate::log::ok_or_note("check_head failed",w.check_head(&a,None));}}
         _=tokio::time::sleep_until(send_due.as_ref().map(|v|v.0).unwrap_or_else(Instant::now).into()),if send_due.is_some()=>{if let Some((_,a))=send_due{w.schedule_mail(&a)?;}}
         _=tokio::time::sleep_until(clean_due.as_ref().map(|v|v.0).unwrap_or_else(Instant::now).into()),if clean_due.is_some()=>{if let Some((_,a))=clean_due&& !w.clean_drafts_for(&a,None).unwrap_or(false){crate::log::ok_or_note("store: draft_cleanup_defer failed",w.store.draft_cleanup_defer(&a));}}
         _=tokio::time::sleep_until(draft_due.unwrap_or_else(Instant::now).into()),if draft_due.is_some()=>w.drafts_tick(),
@@ -944,6 +942,7 @@ impl Worker {
         self.accounts.insert(
             a,
             Watch {
+                cooldown: Default::default(),
                 writing: false,
                 epoch: self.epoch,
                 run: self.epoch,
@@ -1045,8 +1044,6 @@ impl Worker {
             ("held" | "uncertain" | "unconfirmed", _) if self.path == NetworkPath::Offline => Some(Waiting { reason: "offline", next_try_ms: None }),
             ("held" | "uncertain" | "unconfirmed", Some(t)) => Some(Waiting { reason: kind(t), next_try_ms: t.next_attempt_ms }),
             ("uncertain" | "unconfirmed", None) => Some(Waiting { reason: "checking", next_try_ms: None }),
-            // Its account's send check hasn't passed yet: it goes once it has (sending.rs).
-            ("held", None) if self.awaits_check(&o.account) => Some(Waiting { reason: "sendCheck", next_try_ms: self.check_retry_ms(&o.account) }),
             // Due and the account is fine: it goes on the next turn of the worker, where automatic
             // sync runs (the app); elsewhere only DriveOutgoing sends it.
             ("held", None) if self.auto => Some(Waiting { reason: "held", next_try_ms: Some(now) }),
@@ -1322,7 +1319,7 @@ impl Worker {
                         return Ok(());
                     }
                 }
-                Answer::Submission(self.begin_send_check(&a, &b, reply, false)?)
+                Answer::Submission(self.begin_send_check(&a, &b, reply)?)
             }
             Command::ConfirmSendCheck(op) => {
                 self.confirm_send_check(id, op)?;
@@ -1340,7 +1337,8 @@ impl Worker {
                 if !retry
                     && (s.state == "held" && s.due_ms > submission::now()
                         || !matches!(s.state.as_str(), "held" | "uncertain")
-                            && !matches!(s.filing.as_str(), "pending" | "uncertain"))
+                            && !(s.state == "unconfirmed" && s.check_to.as_deref() == Some(&s.account))
+                            && !matches!(s.filing.as_str(), "deciding" | "pending" | "uncertain"))
                 {
                     Answer::Submission(s)
                 } else {
@@ -1494,7 +1492,13 @@ impl Worker {
                 return Ok(());
             }
             Command::DiscoverAccount { address } => {
-                let fits = self.client_fits(&address);
+                let mut fits = self.client_fits(&address);
+                if public && crate::google_built_in() {
+                    let client = GoogleClient { id: crate::api::GOOGLE_BUILT_IN.to_owned(), name: "Crypt".into(),
+                        client_hint: String::new(), project: String::new(), client_id: None, internal: false,
+                        domain: None, added_ms: 0, accounts: vec![] };
+                    fits.insert(0, ClientFit { client, internal: false });
+                }
                 if self.path == NetworkPath::Offline {
                     let mut d = futures_now(&address);
                     d.complete = false;
@@ -1568,8 +1572,8 @@ impl Worker {
             }
             Command::Unsubscribe { key, message, how } => {
                 let a = key.account.clone();
-                if how != UnsubscribeHow::Agent && !self.store.send_enabled(&a)? {
-                    return Err(Fault::Provider(s::ProviderFailure::local(s::FailureKind::Permission, "sendCheckRequired")));
+                if how == UnsubscribeHow::Mail && !self.store.transport_ready(&a)? {
+                    return Err(Fault::Provider(s::ProviderFailure::local(s::FailureKind::Permission, "smtpTestRequired")));
                 }
                 let u = self.store.unsubscribe(&a, &message)?.ok_or(Fault::Invalid)?;
                 match how {
@@ -1726,7 +1730,10 @@ impl Worker {
                 Answer::Removed
             }
             Command::SendDraft { id, revision } => {
-                let d = self.store.draft(&id)?;
+                let mut d = self.store.draft(&id)?;
+                if self.delivery_diagnostic {
+                    d.action = Some(inbox_mail::DraftAction::DeliveryDiagnostic);
+                }
                 if d.revision != revision {
                     return Err(Fault::Stale);
                 }
@@ -2098,7 +2105,7 @@ impl Worker {
                 }
                 let key = self.account_id(&account)?;
                 if self.accounts.get(&key).is_some_and(|w| w.job.is_some())
-                    && self.google_config(&key)?.is_some()
+                    && !self.accounts[&key].writing
                 {
                     self.check_head(&key, Some(id))?;
                 } else {
@@ -2121,7 +2128,7 @@ impl Worker {
                     .ok_or(Fault::Stale)?;
                 let a = p.discovery.account.clone();
                 self.save(p.input, p.discovery, p.caps, p.public)?;
-                self.smtp_with_add(&a, p.smtp);
+                self.smtp_with_add(&a, p.public, p.smtp)?;
                 self.note_sign_in("imap", &Ok(Answer::Connected));
                 Answer::Connected
             }
@@ -2169,6 +2176,9 @@ impl Worker {
                 if let Some(j) = self.idlers.remove(&key) {
                     j.abort();
                 }
+                // remove_imap queues a separate SMTP password for recovery across a crash.
+                // Also erase it on this request, before acknowledging the removal.
+                let smtp = self.store.smtp(&key)?;
                 let a = if let Some(c) = self.google_config(&a)? {
                     self.retire_google(&c.id);
                     let host = google::credential_host(c.base.as_deref(), self.fixture)?;
@@ -2225,6 +2235,14 @@ impl Worker {
                 }
 
                 self.changed(vec![], vec![], true, true, true, true)?;
+                if let Some(smtp) = smtp
+                    && let Some(handle) = smtp.credential
+                {
+                    secrets::open(&self.dir, &handle, &smtp.host, self.fixture, self.fixture)
+                        .and_then(|v| v.remove())
+                        .map_err(secrets::account_fault)?;
+                    self.store.forget_reservation(&handle)?;
+                }
                 Answer::Removed
             }
             Command::ConfigureImapWrites {
@@ -2246,9 +2264,10 @@ impl Worker {
                 c.writes = true;
                 let epoch = self.accounts[&a].epoch;
                 let dir = self.dir.clone();
+                let fixture = self.fixture;
                 self.jobs.spawn(async move {
                     let result = async {
-                        Ok(connect(c, dir, true, vec![], false)
+                        Ok(connect(c, dir, fixture, vec![], false)
                             .await?
                             .writable_folders()
                             .await?)
@@ -2518,6 +2537,20 @@ impl Worker {
                 self.warm(&a)?;
                 Answer::Configured
             }
+            Command::RowsInView { account, mut conversations } => {
+                if conversations.len() > 200 || conversations.iter().any(|c| c.is_empty() || c.len() > 512) {
+                    return Err(Fault::Invalid);
+                }
+                // Each once, in the order given.
+                let mut seen = BTreeSet::new();
+                conversations.retain(|c| seen.insert(c.clone()));
+                let a = self.account_id(&account)?;
+                if self.in_view.get(&a) != Some(&conversations) {
+                    self.in_view.insert(a.clone(), conversations);
+                    self.warm(&a)?;
+                }
+                Answer::Configured
+            }
             Command::CheckNow(account) => {
                 self.check_now(account.as_deref())?;
                 Answer::Configured
@@ -2664,10 +2697,13 @@ impl Worker {
         }
         let key = self.account_key("imap", &input.name)?;
         let fixture = self.fixture;
-        // Its outgoing server, as its discovery named it: tested with the same sign-in as the
-        // account is added, on its own server only, so that it can send once it is here. Another
-        // device's add leaves it to Settings (the person at this computer decides).
-        let smtp = input.smtp.clone().filter(|h| add && !public && submission::same_server(&h.host, &input.host) && (!fixture || source_imap::loopback(&h.host)));
+        // Its outgoing server: the person's own choice, or the one its discovery named on the
+        // account's own server. Tested with the same sign-in as the account is added, so that it
+        // can send once it is here. Remote adds resolve and pin both endpoints before dialing.
+        if input.smtp.as_ref().is_some_and(|h| h.chosen && !Self::outgoing_host(&h.host, h.port, fixture)) {
+            return Err(Fault::Invalid);
+        }
+        let smtp = input.smtp.clone().filter(|h| add && (h.chosen || submission::same_server(&h.host, &input.host) && (!fixture || source_imap::loopback(&h.host))));
         self.jobs.spawn(async move {
             let mut config = Config {
                 name: key,
@@ -2696,27 +2732,27 @@ impl Worker {
                     d.identity.endpoint = Some(input.user.clone());
                 }
                 let sent = d.collections.iter().find(|c| c.role == s::Role::Sent).map(|c| c.key.clone());
-                let tested = match (smtp, sent) {
-                    (Some(h), Some(sent)) => {
-                        let settings = inbox_store::submission::SmtpSettings { host: h.host, port: h.port, starttls: matches!(h.tls, Tls::Starttls), user: input.user.clone(), credential: None, sent, append: false };
+                let tested = match smtp {
+                    Some(h) => {
+                        let starttls = matches!(h.tls, Tls::Starttls);
                         let tried = async {
-                            let client = source_imap::smtp::Smtp::new(&settings.host, settings.port, settings.starttls, &settings.user, &input.password, input.test_ca.as_deref(), fixture, false, None)?;
-                            client.test().await?;
-                            let size = client.size_limit().await.ok().flatten();
-                            source.validate_sent(&settings.sent, false).await?;
-                            Ok::<_, Fault>(size)
+                            let at = match public && !fixture {
+                                true => network::public_addresses(&h.host, h.port).await?.first().map(|v| v.ip()),
+                                false => None,
+                            };
+                            let client = source_imap::smtp::Smtp::new(&h.host, h.port, starttls, &input.user, &input.password, input.test_ca.as_deref(), fixture, false, at)?;
+                            client.test_sign_in().await?;
+                            Ok::<_, Fault>(client.size_limit().await.ok().flatten())
                         }
                         .await;
-                        match tried {
-                            Ok(size) => Some((settings, size)),
-                            Err(f) => {
-                                // Set up again after the add (sending.rs), and said if it fails then.
-                                crate::log::note("send check", format!("{}: its outgoing server didn't answer as it was added ({f:?})", input.name));
-                                None
-                            }
-                        }
+                        let size = tried.map_err(submission::outgoing_fault)?;
+                        Some((inbox_store::submission::SmtpSettings {
+                            host: h.host, port: h.port, starttls, user: input.user.clone(),
+                            credential: None, sent: sent.unwrap_or_default(),
+                            filing: inbox_store::submission::SentFiling::Observe,
+                        }, size))
                     }
-                    _ => None,
+                    None => None,
                 };
                 Ok((d, source.capabilities().join(" "), tested))
             }
@@ -2780,9 +2816,11 @@ impl Worker {
         Ok(())
     }
     fn save(&mut self, mut i: ImapInput, d: s::Discovery, caps: String, public: bool) -> Result<()> {
-        // Its outgoing server, as its discovery named it: set up as soon as it is kept (sending.rs).
-        if let Some(h) = i.smtp.take() {
-            self.send_setup.hints.insert(i.name.clone(), h);
+        // Its outgoing server: set up as soon as it is kept (sending.rs). The person at this
+        // computer alone names one on another domain.
+        if let Some(mut h) = i.smtp.take() {
+            h.chosen &= !public;
+            self.send_setup.hint(d.account.clone(), h);
         }
         if self
             .store
@@ -2816,7 +2854,7 @@ impl Worker {
             smtp_public: false,
         };
         let vault = secrets::open(&self.dir, &c.credential, &c.host, self.fixture, c.file)
-            .map_err(|_| Fault::Credentials)?;
+            .map_err(secrets::account_fault)?;
         self.store.reserve_credential(&c)?;
         if vault.put(&i.password).is_err() {
             vault.remove().map_err(|_| Fault::Credentials)?;
@@ -2827,6 +2865,9 @@ impl Worker {
             vault.remove().map_err(|_| Fault::Credentials)?;
             self.store.forget_reservation(&c.credential)?;
             return Err(e.into());
+        }
+        if i.receive_only {
+            self.store.set_receive_only(&a)?;
         }
         self.track(a.clone());
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
@@ -2849,7 +2890,7 @@ impl Worker {
         if self.accounts.values().filter(|w| w.job.is_some()).count() >= 4 {
             return Err(Fault::Full);
         }
-        if let Some(op) = self.store.next_submission(a, submission::now(), !self.awaits_check(a))? {
+        if let Some(op) = self.store.next_submission(a, submission::now())? {
             return self.start_delivery(op, id, page_limit, false, false);
         }
         // What was frozen here is sent from here; the rest is the lead's.
@@ -2879,14 +2920,33 @@ impl Worker {
         let a1 = a.to_owned();
         let refresh_aliases = gmail && self.store.aliases_due(a, submission::now())?;
         let check_rights = !gmail && self.store.policy_enabled(a)?;
+        let cooldown = self.accounts[a].cooldown.clone();
+        let gmail_imap = matches!(&remote, google::Remote::Imap(c, _) if c.caps.split_whitespace().any(|v| v.eq_ignore_ascii_case("X-GM-EXT-1")) || matches!(c.host.as_str(), "imap.gmail.com" | "imap.googlemail.com"));
+        let pace = Arc::new(pacing::Backfill::new(self.link.clone(), gmail_imap));
+        let progress = pace.progress.clone();
         let self_visible = self.auto || self.path == NetworkPath::Unmetered;
         let front_due = self.accounts.get(a).is_some_and(|w| w.front_due);
         let fronting = gmail && self.fronting(a)?;
         let meta = self.meta.clone();
         meta.path.store(read::path_code(self.path), std::sync::atomic::Ordering::Relaxed);
         let share = self.peers.as_ref().map(|_| self.mesh.share.clone());
+        self.meta.history.write().unwrap_or_else(|p| p.into_inner()).insert(a.to_owned(), Arc::downgrade(&progress));
         let handle = self.jobs.spawn(async move {
-            let result = async {
+            let mut pages = 0;
+            let result = loop {
+              use s::download::Download;
+              let (wait, recovering) = {
+                  let c = cooldown.lock().unwrap_or_else(|p| p.into_inner());
+                  (c.remaining(), c.recovering())
+              };
+              if wait > Duration::from_secs(30) { break Err(Fault::RateLimited(wait.as_secs_f64().ceil() as u64)) }
+              if !wait.is_zero() {
+                  progress.slowdown(Instant::now() + wait);
+                  tokio::time::sleep(wait).await;
+              }
+              if recovering { pace.throttled(); }
+              progress.stage("connect", None);
+              let round = async {
                 let foreground = Lane::new(if id.is_some() {
                     Priority::Interactive
                 } else {
@@ -2894,10 +2954,23 @@ impl Worker {
                 });
                 let deep = Lane::new(Priority::Backfill);
                 let fresh = Lane::new(Priority::Fresh);
-                let (src, folders, d, caps) = foreground.run(remote.open(&dir, true)).await?;
+                let (mut src, folders, d, caps) = foreground.run(remote.clone().open(&dir, true)).await?;
                 let (tx, rx) = oneshot::channel();
+                let mut folder_problem = None;
                 let writable = if check_rights {
-                    Some(src.write_folders().await?)
+                    match src.write_folders().await {
+                        Ok(folders) => Some(folders),
+                        // A malformed SELECT during the rights refresh must not prevent
+                        // EXAMINE and inventory of the other folders on a clean connection.
+                        Err(e) if s::unreadable(&e).is_some() => {
+                            let Fault::Provider(mut p) = Fault::from(e) else { return Err(Fault::Invalid) };
+                            p.domain = "client at IMAP SELECT rights: unexpected response";
+                            folder_problem = Some(p);
+                            src = foreground.run(remote.clone().open_source(&dir, true)).await?.0;
+                            None
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
                 } else {
                     None
                 };
@@ -2906,6 +2979,7 @@ impl Worker {
                 } else {
                     None
                 };
+                progress.stage("catalog", None);
                 send.send(Push::Catalog {
                     aliases,
                     writable,
@@ -2919,11 +2993,11 @@ impl Worker {
                 .map_err(|_| Fault::Closed)?;
                 rx.await.map_err(|_| Fault::Closed)??;
                 let db = Store::open(&dir, false)?;
-                let mut pages = 0;
                 // A first pass goes on from where it was: what came since it began is in no page
                 // of it. That comes first: the newest mail, walked back to what the pass had
                 // (after a start, an offline spell or a sleep), then the history since.
                 if gmail && page_limit.is_none() {
+                    progress.stage("Gmail new mail", None);
                     use source_gmail::{FRONT_STREAM, LIVE_STREAM, STREAM};
                     let main = db.progress(&a1, STREAM)?;
                     let live = db.progress(&a1, LIVE_STREAM)?;
@@ -2940,7 +3014,8 @@ impl Worker {
                                 other => other?,
                             };
                             let more = match &page.end {
-                                s::PageEnd::More(next) => Some(next.clone()),
+                                s::PageEnd::More(next) | s::PageEnd::Window(next) => Some(next.clone()),
+                                s::PageEnd::Deferred(p) => return Err(Fault::Provider(*p)),
                                 s::PageEnd::Complete(_) => None,
                             };
                             send_page(&send, &a1, epoch, FRONT_STREAM, page).await?;
@@ -2967,7 +3042,8 @@ impl Worker {
                                 other => other?,
                             };
                             let more = match &page.end {
-                                s::PageEnd::More(next) => Some(next.clone()),
+                                s::PageEnd::More(next) | s::PageEnd::Window(next) => Some(next.clone()),
+                                s::PageEnd::Deferred(p) => return Err(Fault::Provider(*p)),
                                 s::PageEnd::Complete(_) => None,
                             };
                             send_page(&send, &a1, epoch, LIVE_STREAM, page).await?;
@@ -2976,14 +3052,16 @@ impl Worker {
                         }
                     }
                 }
+                let mut paused = false;
                 for stream in folders {
                     let mut progress = db.progress(&a1, &stream)?;
                     let mut first =
                         progress.continuation.is_none() && progress.checkpoint.is_none();
+                    let mut recent = first;
                     let mut round_first = true;
                     loop {
                         if page_limit.is_some_and(|n| pages >= n) {
-                            return Ok(false);
+                            return folder_problem.map_or(Ok(false), |p| Err(Fault::Provider(p)));
                         }
                         // Too short an inbox to fill a screen; or the history after changes made
                         // here (what it says of them and of changes made elsewhere meanwhile
@@ -2992,8 +3070,8 @@ impl Worker {
                             && !first
                             && (self_visible && db.visible_inbox_count(&a1)? < 20
                                 || !source_gmail::inventory_pending(&progress) && db.any_label_due(&a1)?);
-                        let lane = if first
-                            || page_limit.is_some()
+                        let metered = read::backfill_pause(meta.path.load(std::sync::atomic::Ordering::Relaxed)).is_some();
+                        let lane = if first || recent && !metered || metered && round_first && !gmail
                             || progress.continuation.is_none() && progress.checkpoint.is_some()
                         {
                             &foreground
@@ -3011,9 +3089,10 @@ impl Worker {
                             {
                                 meta.paused.write().unwrap_or_else(|p| p.into_inner()).insert(a1.clone());
                                 read::forget_pace(&meta, &a1);
-                                return Ok(false);
+                                paused = true;
+                                break;
                             }
-                            meta.paused.write().unwrap_or_else(|p| p.into_inner()).remove(&a1);
+                            if !metered { meta.paused.write().unwrap_or_else(|p| p.into_inner()).remove(&a1); }
                             // Alone among the person's servers for a while: what is new only.
                             if share.as_ref().is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed) == roles::SHARE_NEW_ONLY) && (gmail || !round_first) {
                                 return Ok(false);
@@ -3029,12 +3108,11 @@ impl Worker {
                         let background = std::ptr::eq(lane, &deep);
                         let asked = Instant::now();
                         let new_only = !gmail && read::backfill_pause(meta.path.load(std::sync::atomic::Ordering::Relaxed)).is_some();
-                        let page = lane
-                            .run(src.pull(s::PullRequest {
+                        let pull = lane.run(src.pull(s::PullRequest {
                                 new_only,
                                 stream: stream.clone(),
                                 progress: progress.clone(),
-                                page_size: if page_limit.is_some() {
+                                page_size: if background { pace.window() } else if page_limit.is_some() {
                                     64
                                 } else if gmail && round_first && progress.checkpoint.is_some() {
                                     // New mail since the last round: a small first page so the
@@ -3045,10 +3123,25 @@ impl Worker {
                                 } else {
                                     32
                                 },
-                            }))
-                            .await?;
+                            }));
+                        if gmail { pace.progress.stage("Gmail inventory", None); }
+                        let page = if background {
+                            {
+                                let _wait = pace.progress.waiting(s::download::Wait::Budget);
+                                tokio::time::sleep(s::download::WINDOW_PAUSE).await;
+                            }
+                            let meter: Arc<dyn s::download::Download> = pace.clone();
+                            source_imap::INVENTORY_READ.scope(Some(meter.clone()), source_gmail::INVENTORY_READ.scope(meter, pull)).await?
+                        } else { pull.await? };
+                        if let Some(oldest) = page.changes.iter().filter_map(|c| match c {
+                            s::Change::Entry(e) => Some(e.date_ms), _ => None,
+                        }).min() {
+                            recent = oldest >= submission::now() - s::download::RECENT_MS;
+                        }
+                        if !gmail && matches!(&page.end, s::PageEnd::Window(cursor) if cursor.ends_with(":0")) { recent = false; }
                         // Half of the quota left to who may be using it: as long again before the next.
                         if background && gmail && share.as_ref().is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed) == roles::SHARE_HALF) {
+                            let _wait = pace.progress.waiting(s::download::Wait::Budget);
                             tokio::time::sleep(asked.elapsed().min(Duration::from_secs(5))).await;
                         }
                         let ends_page = !gmail || !source_gmail::inside_listing(&page.end);
@@ -3056,13 +3149,18 @@ impl Worker {
                             pages += 1;
                         }
                         let done = match &page.end {
-                            s::PageEnd::More(next) => {
+                            s::PageEnd::Deferred(p) => {
+                                folder_problem.get_or_insert(*p);
+                                true
+                            }
+                            s::PageEnd::More(next) | s::PageEnd::Window(next) => {
                                 progress.continuation = Some(next.clone());
                                 false
                             }
                             s::PageEnd::Complete(_) => true,
                         };
                         let (tx, rx) = oneshot::channel();
+                        pace.progress.stage("commit", None);
                         send.send(Push::Page {
                             a: a1.clone(),
                             epoch,
@@ -3074,14 +3172,31 @@ impl Worker {
                         .await
                         .map_err(|_| Fault::Closed)?;
                         rx.await.map_err(|_| Fault::Closed)??;
+                        if new_only && !done {
+                            meta.paused.write().unwrap_or_else(|p| p.into_inner()).insert(a1.clone());
+                            paused = true;
+                            break;
+                        }
                         if done {
                             break;
                         }
                     }
                 }
-                Ok(true)
-            }
-            .await;
+                match folder_problem {
+                    Some(p) => Err(Fault::Provider(p)),
+                    None => Ok(!paused),
+                }
+              };
+              let result = source_imap::HISTORY.scope(progress.clone(), source_gmail::HISTORY.scope(progress.clone(), source_imap::INVENTORY_READ.scope(None, round))).await;
+              let Err(f) = result else {
+                  *cooldown.lock().unwrap_or_else(|p| p.into_inner()) = pacing::Cooldown::default();
+                  break result;
+              };
+              if f.trouble_kind() != TroubleKind::RateLimited { break result }
+              cooldown.lock().unwrap_or_else(|p| p.into_inner()).slow(f.retry_after());
+              // Reopen from the last committed page (also required after BYE). The old session
+              // has gone out of scope, so a retry never keeps two inventory connections open.
+            };
             Done::Sync {
                 a: a1,
                 epoch,
@@ -3090,8 +3205,8 @@ impl Worker {
         });
         let w = self.accounts.get_mut(a).ok_or(Fault::Invalid)?;
         w.job = Some(handle);
-        w.deep = gmail
-            && self
+        w.deep = !gmail
+            || self
                 .store
                 .progress(a, source_gmail::STREAM)
                 .map(|p| p.checkpoint.is_none() || p.continuation.is_some())
@@ -3110,10 +3225,6 @@ impl Worker {
     async fn push_page(&mut self, p: Push) {
         match p {
             Push::CheckStep { .. } => unreachable!("handled by owner loop"),
-            Push::AutoCheck { account, reply } => {
-                // Nothing to do if the check has gone: its job was cancelled.
-                let _unheard = reply.send(self.begin_auto_check(&account));
-            }
             // The loop repairs (it checks DAMAGED after every turn); this only wakes it.
             Push::Damaged => {}
             Push::Witnesses { pairs, ack } => {
@@ -3386,7 +3497,6 @@ impl Worker {
             self.provider_answered(a);
         }
         if r.as_ref().is_ok_and(|complete| *complete) {
-            self.tidy_after_check(a);
             self.scan_attachments(a);
             if self.peers.is_some() {
                 self.read_to_its_end(a);
@@ -3471,10 +3581,11 @@ impl Worker {
                 let delay = if progressed { delay.min(Duration::from_secs(5)) } else { delay };
                 // A send waiting: at most 30 s between tries for as long as it waits (a long outage
                 // too: it goes within 30 s of the server's return, not on the sync backoff).
-                let sending = self.store.next_hold(a, !self.send_setup.waits(a)).ok().flatten().is_some();
+                let sending = self.store.next_hold(a).ok().flatten().is_some();
                 let delay = if sending { delay.min(Duration::from_secs(30)) } else { delay };
                 let delay = if let Some(secs) = f.retry_after() {
-                    let seconds = secs.saturating_add(1);
+                    let inventory_wait = w.cooldown.lock().unwrap_or_else(|p| p.into_inner()).recovering();
+                    let seconds = if inventory_wait { secs } else { secs.saturating_add(1) };
                     if self.google_clients.contains_key(a) {
                         let saved = self
                             .store
@@ -3493,7 +3604,7 @@ impl Worker {
                             return;
                         }
                     }
-                    delay.max(Duration::from_secs(seconds))
+                    if inventory_wait { Duration::from_secs(seconds) } else { delay.max(Duration::from_secs(seconds)) }
                 } else {
                     delay
                 };
@@ -3504,13 +3615,14 @@ impl Worker {
         let req = w.request.take();
         let delta = w.delta.clone();
         self.notify_account(a);
-        if r.is_ok() && !self.google_clients.contains_key(a) && self.path == NetworkPath::Unmetered
+        // An IMAP account's previews come on any path but none (warm); its bodies on an unmetered one.
+        if r.is_ok() && !self.google_clients.contains_key(a) && self.path != NetworkPath::Offline
         {
             crate::log::ok_or_note("warm failed", self.warm(a));
         }
         if r.is_ok() {
             let restored = self.down.remove(a);
-            let needs = self.path == NetworkPath::Unmetered
+            let needs = scheduling::unmetered(self.path)
                 && self
                     .meta
                     .warm
@@ -3939,7 +4051,7 @@ impl Worker {
                     self.store
                         .save_aliases(&account, &aliases, submission::now())?;
                     Ok(Answer::Submission(
-                        self.begin_send_check(&from, &to, reply, false)?,
+                        self.begin_send_check(&from, &to, reply)?,
                     ))
                 });
                 self.reply(id, r)
@@ -3953,22 +4065,21 @@ impl Worker {
                 result,
             } => {
                 let r = result
-                    .and_then(|(sent, inbox, mid, appended)| self.finish_check(op, &a, &b, epochs, sent, inbox, &mid, appended));
+                    .and_then(|(sent, inbox, mid)| self.finish_check(op, &a, &b, epochs, sent, inbox, &mid));
                 self.reply(id, r)
             }
-            Done::AutoCheck { a, result } => self.auto_check_done(a, result),
             Done::SmtpSetUp { a, epoch, result } => self.smtp_set_up(a, epoch, result),
             Done::SmtpTest {
                 id,
                 a,
                 epoch,
-                first,
+                expected,
                 settings,
                 password,
                 result,
             } => {
                 let r = result.and_then(|size| {
-                    self.save_smtp(&a, epoch, first, settings, password)?;
+                    self.save_smtp(&a, epoch, expected, settings, password)?;
                     // The server's SIZE, for Account.send_limit and the check before Send.
                     self.store.set_smtp_size(&a, size, submission::now())?;
                     Ok(())
@@ -4030,13 +4141,7 @@ impl Worker {
                 self.reply(id, r);
             }
             Done::Write { job, epoch, result } => self.finish_mail(job, epoch, result),
-            Done::Snippet {
-                a,
-                serial,
-                key,
-                msg,
-                result,
-            } => self.finish_snippet(a, serial, key, msg, result),
+            Done::Snippet { a, serial, result } => self.finish_snippet(a, serial, result),
             Done::Google {
                 id,
                 input,
@@ -4148,7 +4253,7 @@ impl Worker {
                     DialMode::Add => {
                         let a = d.account.clone();
                         self.save(input, d, c, public)?;
-                        self.smtp_with_add(&a, smtp);
+                        self.smtp_with_add(&a, public, smtp)?;
                         Ok(Answer::Connected)
                     }
                     DialMode::Test => Ok(Answer::Connected),

@@ -109,9 +109,75 @@ const KEYED: [Keyed; 28] = [
 
 /// Runs the command item `I`'s key runs, as pressing it would.
 fn run_keyed<const I: usize>(s: &mut App, tx: &mut Tx) {
-    if let Some(event) = s.mail.event_for_key(KEYED[I].key).filter(|e| (KEYED[I].want)(e)) {
+    let commands = s.mail.commands();
+    if let Some(event) = keyed_command(s, &commands, I).map(|(c, _)| c.event.clone()) {
         s.send(event, tx);
     }
+}
+
+/// The command keyed item `i` runs now, and the key that runs it: the item's own key where that
+/// key runs it (the switcher's J is another command's), else the first key the command lists, so
+/// an item follows the keymap when a command's key changes. None while nothing it's for applies.
+fn keyed_command<'a>(s: &App, commands: &'a [crate::mail::commands::Command], i: usize) -> Option<(&'a crate::mail::commands::Command, Hotkey)> {
+    let k = &KEYED[i];
+    if let Some(event) = s.mail.event_for_key_in(Some(commands), k.key).filter(|e| (k.want)(e))
+        && let Some(c) = commands.iter().find(|c| c.event == event && c.keys.contains(&k.key))
+    {
+        return Some((c, k.key));
+    }
+    commands.iter().find(|c| (k.want)(&c.event)).and_then(|c| c.keys.first().map(|key| (c, *key)))
+}
+
+/// A key as Rune names it for a menu: "j", "shift+c", "mod+shift+n", "shift+3" for "#".
+fn shortcut_of(h: Hotkey) -> Option<String> {
+    let (key, shifted) = match h.key {
+        K::Char(c) => match c {
+            '!' => ("1".to_owned(), true),
+            '@' => ("2".to_owned(), true),
+            '#' => ("3".to_owned(), true),
+            '$' => ("4".to_owned(), true),
+            '%' => ("5".to_owned(), true),
+            '^' => ("6".to_owned(), true),
+            '&' => ("7".to_owned(), true),
+            '*' => ("8".to_owned(), true),
+            '(' => ("9".to_owned(), true),
+            ')' => ("0".to_owned(), true),
+            '?' => ("slash".to_owned(), true),
+            ':' => ("semicolon".to_owned(), true),
+            '<' => ("comma".to_owned(), true),
+            '>' => ("period".to_owned(), true),
+            '_' => ("minus".to_owned(), true),
+            '+' => ("plus".to_owned(), false),
+            '/' => ("slash".to_owned(), false),
+            '\\' => ("backslash".to_owned(), false),
+            ',' => ("comma".to_owned(), false),
+            '.' => ("period".to_owned(), false),
+            '-' => ("minus".to_owned(), false),
+            ';' => ("semicolon".to_owned(), false),
+            '[' => ("bracketleft".to_owned(), false),
+            ']' => ("bracketright".to_owned(), false),
+            c if c.is_ascii_alphanumeric() => (c.to_ascii_lowercase().to_string(), false),
+            _ => return None,
+        },
+        K::Enter => ("enter".to_owned(), false),
+        K::Escape => ("escape".to_owned(), false),
+        K::Up => ("up".to_owned(), false),
+        K::Down => ("down".to_owned(), false),
+        K::Left => ("left".to_owned(), false),
+        K::Right => ("right".to_owned(), false),
+        K::Delete => ("delete".to_owned(), false),
+        K::Backspace => ("backspace".to_owned(), false),
+        K::Tab => ("tab".to_owned(), false),
+    };
+    let mut out = String::new();
+    if h.primary {
+        out.push_str("mod+");
+    }
+    if h.shift || shifted {
+        out.push_str("shift+");
+    }
+    out.push_str(&key);
+    Some(out)
 }
 
 const RUN_KEYED: [Act; 28] = [
@@ -158,7 +224,7 @@ pub struct Bar {
 #[derive(Clone, PartialEq)]
 struct Key {
     mail: crate::mail::Revisions,
-    composer: u64,
+    composer_open: bool,
     accounts: u64,
     shown: bool,
     full_screen: bool,
@@ -168,6 +234,8 @@ struct Key {
     /// A print job under way: Print and Print All are off while it runs and on again after (the
     /// reader agent's ask: without it the menu wasn't rebuilt when a job ended).
     printing: bool,
+    /// Where updating stands: the app menu's Check for Updates / Restart to Update.
+    update: super::Update,
 }
 
 /// What an item shows: compared to the last set, so Rune hears only of changes.
@@ -175,7 +243,7 @@ struct Key {
 struct Shown {
     id: String,
     title: String,
-    key: Option<&'static str>,
+    key: Option<String>,
     enabled: bool,
     checked: bool,
 }
@@ -193,7 +261,7 @@ struct Item {
     title: String,
     place: Place,
     after: Option<&'static str>,
-    key: Option<&'static str>,
+    key: Option<String>,
     enabled: bool,
     checked: bool,
     act: Option<Act>,
@@ -206,8 +274,8 @@ impl Item {
     fn separator(place: Place) -> Item {
         Item { id: String::new(), title: String::new(), place, after: None, key: None, enabled: true, checked: false, act: None }
     }
-    fn key(mut self, key: &'static str) -> Item {
-        self.key = Some(key);
+    fn key(mut self, key: impl Into<String>) -> Item {
+        self.key = Some(key.into());
         self
     }
     fn on(mut self, enabled: bool) -> Item {
@@ -224,7 +292,7 @@ impl Item {
     }
 
     fn shown(&self) -> Shown {
-        Shown { id: self.id.clone(), title: self.title.clone(), key: self.key, enabled: self.enabled, checked: self.checked }
+        Shown { id: self.id.clone(), title: self.title.clone(), key: self.key.clone(), enabled: self.enabled, checked: self.checked }
     }
 
     fn native(self) -> MenuItem<App> {
@@ -242,7 +310,7 @@ impl Item {
         }
         // The window's own key handling sees the key first (a field types it, `on_key` runs the
         // command as the keyboard always has); the item runs it only when nothing took it.
-        if let Some(shortcut) = self.key.and_then(|k| k.parse::<Shortcut>().ok()) {
+        if let Some(shortcut) = self.key.as_deref().and_then(|k| k.parse::<Shortcut>().ok()) {
             m = m.key_equivalent(shortcut).keys_first();
         }
         m
@@ -262,7 +330,7 @@ pub(super) enum Ran {
 /// Runs the item whose key is `pressed`, as the menus are now.
 pub(super) fn run_chord(s: &mut App, tx: &mut Tx, pressed: &inbox_mac::Chord) -> Ran {
     let (items, _) = items(s);
-    let Some(item) = items.into_iter().find(|i| i.key.and_then(super::keys::parse).is_some_and(|k| super::keys::same(&k, pressed))) else { return Ran::Gone };
+    let Some(item) = items.into_iter().find(|i| i.key.as_deref().and_then(super::keys::parse).is_some_and(|k| super::keys::same(&k, pressed))) else { return Ran::Gone };
     match item.act {
         Some(act) if item.enabled => {
             act(s, tx);
@@ -327,14 +395,15 @@ pub(super) fn sync(s: &mut App) {
         let _ = s;
         return;
     }
-    let key = Key { mail: s.mail.revisions(), composer: s.composer.revision, accounts: s.accounts.revision, shown: s.native.shown(), full_screen: full_screen(s), typing: s.native.typing, keys_elsewhere: s.native.keys_elsewhere, nav_focus: s.native.nav_focus, printing: s.native.printing.is_some() };
+    let key = Key { mail: s.mail.revisions(), composer_open: s.composer.draft.is_some(), accounts: s.accounts.revision, shown: s.native.shown(), full_screen: full_screen(s), typing: s.native.typing, keys_elsewhere: s.native.keys_elsewhere, nav_focus: s.native.nav_focus, printing: s.native.printing.is_some(), update: super::update_state(s) };
     if s.native.menu.built.as_ref() == Some(&key) {
         return;
     }
     let Some(handle) = s.native.handle.clone() else { return };
     let (items, places) = items(s);
-    super::keys::owned(items.iter().filter_map(|i| i.key.and_then(super::keys::parse)).collect());
+    super::keys::owned(items.iter().filter_map(|i| i.key.as_deref().and_then(super::keys::parse)).collect());
     let shown: Vec<Shown> = items.iter().map(Item::shown).collect();
+    dump(&items, &shown, &s.native.menu.shown);
     s.native.menu.places = places;
     if shown == s.native.menu.shown {
         s.native.menu.built = Some(key);
@@ -386,24 +455,43 @@ fn items(s: &App) -> (Vec<Item>, Vec<MailScope>) {
     let looks = !sheet || (matches!(s.mail.overlay(), crate::mail::Overlay::AddAccount { .. }) && s.mail.directory().none());
     let keyed = |i: usize| {
         let k = &KEYED[i];
-        let event = s.mail.event_for_key(k.key).filter(|e| shown && (k.want)(e));
-        let command = event.as_ref().and_then(|e| commands.iter().find(|c| c.event == *e && c.keys.contains(&k.key)));
+        let found = keyed_command(s, &commands, i).filter(|_| shown);
+        let command = found.map(|(c, _)| c);
         // Label…, Move to… and Remind Me… ask for something before they act.
         let asks = matches!(k.id, "label" | "move" | "remind");
         let title = command.map_or_else(|| w::title(k.title, asks), |c| w::title(&c.label, asks));
+        // The drawer's item says which way it goes, as View's Show and Hide items do.
+        let title = if i == SWITCH { if matches!(s.mail.overlay(), crate::mail::Overlay::Switcher { .. }) { "Hide Folders".to_owned() } else { "Show Folders".to_owned() } } else { title };
         let item = Item::new(Menu(k.menu), k.id, title, RUN_KEYED[i]).on(!sheet && command.is_some());
+        // The key the command has now (the item's own unless the keymap moved it).
+        let (key, shortcut) = match found {
+            Some((_, key)) if key != k.key => (key, shortcut_of(key)),
+            _ => (k.key, Some(k.shortcut.to_owned())),
+        };
         // A key without ⌘ only while the item can act and no field has the keys: a field's
         // letters and Backspace never reach the menu (entry 2W5), and a disabled item never
         // holds a key another surface needs (the switcher's J and K).
-        if k.key.primary || (command.is_some() && !s.native.keys_elsewhere) { item.key(k.shortcut) } else { item }
+        match shortcut {
+            Some(sc) if key.primary || (command.is_some() && !s.native.keys_elsewhere) => item.key(sc),
+            _ => item,
+        }
     };
     let settings = s.mail.settings();
     let view = s.mail.view();
     let new_message = !sheet && commands.iter().any(|c| c.event == Event::Compose(Mode::New));
     let mut out = vec![
-        // Inbox (the app menu). Rune puts these right after About, which winit made and
+        // Crypt (the app menu). Rune puts these right after About, which winit made and
         // `inbox_mac::tidy_menus` hides in favour of this one.
         Item::new(AppMenu, "about", "About Crypt", about),
+    ];
+    // A build that updates itself: Check for Updates…, or Restart to Update once one is ready.
+    match super::update_state(s) {
+        super::Update::Off => {}
+        super::Update::Ready => out.push(Item::new(AppMenu, "update", w::title(w::RESTART_TO_UPDATE, false), update)),
+        super::Update::Checking => out.push(Item::new(AppMenu, "update", w::title(w::CHECKING_FOR_UPDATES, false), update).on(false)),
+        super::Update::Idle | super::Update::Current => out.push(Item::new(AppMenu, "update", w::title(w::CHECK_FOR_UPDATES, true), update)),
+    }
+    out.extend([
         Item::separator(AppMenu),
         Item::new(AppMenu, "settings", "Settings…", open_settings).key("mod+comma"),
         // ⌘Q through the window like any key, so what was typed just before is in its field when
@@ -432,9 +520,11 @@ fn items(s: &App) -> (Vec<Item>, Vec<MailScope>) {
         Item::new(Menu("Edit"), "redo", redo_title(s), redo).key("mod+shift+z").after("redo:").on(shown && (s.native.typing || (!sheet && s.mail.can_redo()))),
         Item::separator(Menu("Edit")).after("selectAll:"),
         Item::new(Menu("Edit"), "find", "Find…", find_mail).key("mod+f").after("selectAll:").on(free && (find(&Event::FindHere).is_some() || s.mail.plain())),
-    ];
+    ]);
 
-    // View: the one layout's own choices, full screen, text size and appearance.
+    // View: the command menu, the one layout's own choices, full screen, text size and appearance.
+    out.push(Item::new(Menu("View"), "command-menu", w::title(COMMAND_MENU_WORDS, true), command_menu).key("mod+k").on(free));
+    out.push(Item::separator(Menu("View")));
     out.push(keyed(SIDEBAR));
     out.push(Item::new(Menu("View"), "bundles", "Bundles", toggle_bundles).checked(s.mail.bundles()).on(!sheet && s.mail.plain()));
     out.push(Item::separator(Menu("View")));
@@ -524,8 +614,12 @@ fn items(s: &App) -> (Vec<Item>, Vec<MailScope>) {
     out.push(Item::separator(Menu("Window")));
     out.push(Item::new(Menu("Window"), "bring-all-to-front", "Bring All to Front", bring_all_to_front));
 
-    // Help: the keyboard shortcuts sheet.
+    // Help: the keyboard shortcuts sheet, then a message to the team (the beta's way to say
+    // what's wrong or missing). AppKit adds its search field to a menu named Help.
     out.push(keyed(SHORTCUTS));
+    out.push(Item::separator(Menu("Help")));
+    let feedback = if super::beta() { w::SEND_BETA_FEEDBACK } else { w::SEND_FEEDBACK };
+    out.push(Item::new(Menu("Help"), "send-feedback", w::title(feedback, true), send_feedback));
 
     // The Dock icon's menu.
     out.push(Item::new(Dock, "dock-new-message", "New Message", new_message_item).on(new_message));
@@ -543,9 +637,9 @@ fn about(s: &mut App, _: &mut Tx) {
     if s.native.headless {
         return;
     }
-    // "Version 0.1.0 (1234) · abc1234": the whole line as the application version, and an empty
-    // build version so AppKit adds no parentheses of its own.
-    inbox_mac::about("Crypt", &super::version(), "");
+    // "Version 0.1.0 Beta (1234)": the whole line as the application version (`about_version`),
+    // and an empty build version so AppKit adds no parentheses of its own.
+    inbox_mac::about("Crypt", &super::about_version(), "");
 }
 
 /// "Undo Archive": what Z takes back next, by its notice's words; "Undo" in a text field.
@@ -812,4 +906,54 @@ fn bring_all_to_front(s: &mut App, _: &mut Tx) {
 
 fn forward_attachment(s: &mut App, tx: &mut Tx) {
     mail(s, tx, Event::ForwardAttachment);
+}
+
+/// The app menu's Check for Updates… or Restart to Update.
+fn update(s: &mut App, tx: &mut Tx) {
+    super::update_now(s, tx);
+}
+
+/// View › Command Menu…: ⌘K's menu, as the key opens it.
+fn command_menu(s: &mut App, tx: &mut Tx) {
+    s.native.show();
+    if !matches!(s.mail.overlay(), crate::mail::Overlay::Commands { .. }) {
+        mail(s, tx, Event::ToggleCommands);
+    }
+}
+
+/// Help › Send Beta Feedback….
+fn send_feedback(s: &mut App, tx: &mut Tx) {
+    super::feedback(s, tx);
+}
+
+/// The command menu's item name (title case in the menu).
+const COMMAND_MENU_WORDS: &str = "Command menu";
+
+/// A debug build's look at the menu bar a headless run can't draw: INBOX_TEST_MENU=path writes
+/// every item (menu, title, key, on/off, check) there whenever what the menus show changes.
+fn dump(items: &[Item], shown: &[Shown], last: &[Shown]) {
+    if !cfg!(debug_assertions) || shown == last {
+        return;
+    }
+    static DUMPED: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+    let Some(path) = inbox_api::lab_var!("INBOX_TEST_MENU").ok().filter(|p| !p.is_empty()) else { return };
+    let mut out = String::new();
+    for (item, seen) in items.iter().zip(shown) {
+        let menu = match item.place {
+            Place::App => "Crypt",
+            Place::Menu(name) => name,
+            Place::Dock => "Dock",
+        };
+        if item.act.is_none() {
+            out.push_str(&format!("{menu}\t---\n"));
+            continue;
+        }
+        out.push_str(&format!("{menu}\t{}\t{}\t{}\t{}\t{}\n", seen.id, seen.title, seen.key.as_deref().unwrap_or(""), if seen.enabled { "on" } else { "off" }, if seen.checked { "checked" } else { "" }));
+    }
+    if let Ok(mut was) = DUMPED.lock()
+        && *was != out
+    {
+        let _written = std::fs::write(path, &out);
+        *was = out;
+    }
 }

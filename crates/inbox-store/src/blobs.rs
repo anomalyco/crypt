@@ -109,22 +109,6 @@ impl Store {
   CREATE TABLE IF NOT EXISTS send_blocked(a TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,since_ms INTEGER NOT NULL,reason TEXT NOT NULL);")?;
         Ok(())
     }
-    /// Round 13: the account's server won't take mail to send for a reason only an administrator
-    /// can lift (Exchange's SMTP AUTH turned off: "submissionDisabled"): since when. Kept until a
-    /// send goes through; the account's trouble says it while reading works.
-    pub fn send_blocked(&self, a: &str) -> Result<Option<(i64, String)>> {
-        if !self.db.prepare("SELECT 1 FROM sqlite_master WHERE name='send_blocked'")?.exists([])? {
-            return Ok(None);
-        }
-        Ok(self.db.query_row("SELECT since_ms,reason FROM send_blocked WHERE a=?1", [a], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
-    }
-    pub fn set_send_blocked(&self, a: &str, now: i64, reason: &str) -> Result<()> {
-        self.db.execute("INSERT INTO send_blocked VALUES(?1,?2,?3) ON CONFLICT(a) DO UPDATE SET reason=excluded.reason", params![a, now, reason])?;
-        Ok(())
-    }
-    pub fn clear_send_blocked(&self, a: &str) -> Result<bool> {
-        Ok(self.db.execute("DELETE FROM send_blocked WHERE a=?1", [a])? > 0)
-    }
     /// A Gmail account whose mail with files hasn't been asked for yet (mail synced before the
     /// headers that show a multipart/mixed were read has no other sign of its files).
     pub fn attachment_scan_due(&self, a: &str) -> Result<bool> {

@@ -157,6 +157,14 @@ async fn post_token(c: &Client, form: &[(&str, &str)]) -> Result<Grant> {
     let (_, token) = endpoints(c)?;
     let r = client()?.post(token).form(form).send().await.map_err(|_| Error::Offline)?;
     let status = r.status().as_u16();
+    if matches!(status, 429 | 503) {
+        let retry_after = r.headers().get("Retry-After").and_then(|h| h.to_str().ok()).and_then(|h|
+            h.parse().ok().or_else(|| httpdate::parse_http_date(h).ok().map(|t|
+                t.duration_since(std::time::SystemTime::now()).unwrap_or_default().as_secs_f64().ceil() as u64)));
+        return Err(Error::Provider(ProviderFailure {
+            retry_after, ..ProviderFailure::local(FailureKind::RateLimited, "rateLimited")
+        }));
+    }
     let body = r.bytes().await.map_err(|_| Error::Offline)?;
     if body.len() > 256 * 1024 {
         return Err(Error::Limit);
@@ -202,9 +210,9 @@ pub struct Flow {
     pub url: Url,
     pub listener: Option<TcpListener>,
 }
-const PAGE_DONE: &str = "Microsoft has let Crypt in. Return to Crypt, which is finishing signing in.\n\nYou can close this page.";
-const PAGE_OTHER: &str = "Crypt isn't waiting for this page. Return to Crypt to sign in.\n\nYou can close this page.";
-const PAGE_REFUSED: &str = "Microsoft didn't let Crypt in, so nothing was added. Return to Crypt to see why.\n\nYou can close this page.";
+const PAGE_DONE: &str = "Microsoft let Crypt in. You can close this page.";
+const PAGE_OTHER: &str = "Crypt isn't waiting for this page. You can close it.";
+const PAGE_REFUSED: &str = "Microsoft didn't let Crypt in, so nothing was added. You can close this page.";
 impl Flow {
     /// `hint`: the address the person means (login_hint), so Microsoft opens on that account.
     pub async fn begin(c: &Client, paste: bool, hint: Option<&str>) -> Result<Self> {

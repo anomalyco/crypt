@@ -6,6 +6,10 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd -P)
 cd "$root"
+# Packaging on a minimal Linux builder can serve the release wasm and identity-encoded assets
+# directly when the optional size optimizers are not installed.
+package=false
+[ "${1:-}" = "--package" ] && package=true
 dev=false
 [ "${1:-}" = "--dev" ] && dev=true
 version=$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/"/, "", $3); print $3 }' Cargo.lock)
@@ -29,7 +33,7 @@ mkdir -p "$next/fonts"
 names=--remove-name-section
 $dev && names=--keep-debug
 wasm-bindgen --target web --no-typescript $names --out-dir "$next" --out-name app "$dir/wasm32-unknown-unknown/release/inbox_web.wasm"
-if ! $dev; then
+if ! $dev && { ! $package || command -v wasm-opt >/dev/null; }; then
     wasm-opt -Oz --enable-simd --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-reference-types --enable-mutable-globals --enable-multivalue "$next/app_bg.wasm" -o "$next/app_bg.opt.wasm"
     mv "$next/app_bg.opt.wasm" "$next/app_bg.wasm"
 fi
@@ -54,7 +58,7 @@ face NotoSansDevanagari.ttf 14ec4af41f27482216d1c2229f417ff9b1425e1babb014e57d1d
 face DroidSansFallbackFull.ttf 97320619b0f1ce4a7cda74cf064a0ce44ef3091287bc42755597e177cccf94c2 https://github.com/aosp-mirror/platform_frameworks_base/raw/android-4.4.4_r2/data/fonts/DroidSansFallbackFull.ttf
 face NanumGothic.ttf 76f45ef4a6bcff344c837c95a7dcc26e017e38b5846d5ae0cdcb5b86be2e2d31 "$noto/nanumgothic/NanumGothic-Regular.ttf"
 cp "$fonts/InterVariable.ttf" "$fonts/IBMPlexMono-Regular.ttf" "$next/fonts/"
-if ! $dev; then
+if ! $dev && { ! $package || command -v brotli >/dev/null; }; then
     find "$next" -type f \( -name '*.wasm' -o -name '*.js' -o -name '*.css' -o -name '*.html' -o -name '*.ttf' -o -name '*.webmanifest' \) -exec brotli -q 11 -f {} \;
 fi
 # The whole folder at once, so a page never gets files of two builds.

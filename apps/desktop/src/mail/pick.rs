@@ -149,17 +149,21 @@ impl Mail {
             self.picked.push(key.clone());
         }
         self.pick_anchor = Some(key);
+        // A range from here adds to these (Superhuman's and Finder's rule), never replaces them.
+        self.pick_base = self.picked.clone();
         if self.picked.is_empty() {
             self.pick_all = false;
         }
         self.picks_changed();
     }
 
-    /// Shift-J/K: the cursor moves and the picks run from where picking began to it.
+    /// Shift-J/K: the cursor moves and the picks run from where picking began to it, added to
+    /// those picked one by one before (X, Cmd-click).
     pub(super) fn extend_pick(&mut self, delta: i32, fx: &mut Effects) {
         let Some(Item::Thread(from)) = self.cursor() else { return };
         if self.pick_anchor.is_none() || self.picked.is_empty() {
             self.pick_anchor = Some(from.clone());
+            self.pick_base.clear();
         }
         self.move_cursor(delta, fx);
         if let Some(Item::Thread(to)) = self.cursor() {
@@ -175,6 +179,7 @@ impl Mail {
                 Some(Item::Thread(k)) => Some(k),
                 _ => Some(key.clone()),
             };
+            self.pick_base.clear();
         }
         self.set_selection(Selection::Cursor(Item::Thread(key.clone())));
         fx.push(Effect::Reveal(item_key(&Item::Thread(key.clone()))));
@@ -186,7 +191,11 @@ impl Mail {
         let Some(anchor) = self.pick_anchor.clone() else { return };
         let (Some(a), Some(b)) = (keys.iter().position(|k| *k == anchor), keys.iter().position(|k| *k == to)) else { return };
         let (lo, hi) = (a.min(b), a.max(b));
-        self.picked = keys[lo..=hi].to_vec();
+        let range = &keys[lo..=hi];
+        let inside: std::collections::HashSet<&Key> = range.iter().collect();
+        let mut picked: Vec<Key> = self.pick_base.iter().filter(|k| !inside.contains(k)).cloned().collect();
+        picked.extend(range.iter().cloned());
+        self.picked = picked;
         self.picks_changed();
     }
 
@@ -194,6 +203,7 @@ impl Mail {
     pub(super) fn pick_all_loaded(&mut self) {
         self.picked = self.thread_keys();
         self.pick_anchor = self.picked.first().cloned();
+        self.pick_base = self.picked.clone();
         self.picks_changed();
     }
 
@@ -281,6 +291,7 @@ impl Mail {
         self.picked.clear();
         self.pick_except.clear();
         self.pick_anchor = None;
+        self.pick_base.clear();
         self.pick_all = false;
         self.bulk_when_held = None;
         self.hold_all = false;
@@ -447,6 +458,7 @@ impl Mail {
             self.picked.clear();
             self.pick_all = false;
             self.pick_anchor = None;
+            self.pick_base.clear();
             self.picks_changed();
         }
         if leaving {
@@ -664,7 +676,7 @@ impl Mail {
                             f.touched.insert(k.clone());
                         }
                         self.edit_found(&target, e);
-                        let le = LocalEdit { act: id, target, edit: e, revision: self.list.revision, answered: false, stays };
+                        let le = LocalEdit { act: id, target, edit: e, revision: self.list.revision, answered: false, answered_at: 0.0, op: None, stays };
                         self.list.apply(&le);
                         self.local.push(le);
                     }
@@ -736,6 +748,7 @@ impl Mail {
         if leaving {
             self.picked.clear();
             self.pick_anchor = None;
+            self.pick_base.clear();
             if let Some(n) = next {
                 fx.push(Effect::Reveal(item_key(&n)));
                 self.set_selection(Selection::Cursor(n));
@@ -762,13 +775,14 @@ impl Mail {
             Bulk::Star(false) => (NoticeKind::Starred, many("Unstarred".into(), " ")),
             Bulk::Read(true) => (NoticeKind::Marked, many("Marked read".into(), ": ")),
             Bulk::Read(false) => (NoticeKind::Marked, many("Marked unread".into(), ": ")),
-            Bulk::Label { collection, apply: true } => (NoticeKind::Archived, many(format!("Labeled {}", name(self, collection)), ": ")),
-            Bulk::Label { collection, apply: false } => (NoticeKind::Archived, many(format!("Removed {}", name(self, collection)), ": ")),
-            Bulk::Move(c) if stays => (NoticeKind::Archived, many(format!("Labeled {}", name(self, c)), ": ") + &format!(" · it stays in {}", if self.finder.as_ref().is_some_and(|f| f.everywhere) { "All mail".to_owned() } else { self.title() })),
-            Bulk::Move(c) => (NoticeKind::Archived, many(format!("Moved to {}", name(self, c)), ": ")),
+            Bulk::Label { collection, apply: true } => (NoticeKind::Labeled, many(format!("Labeled {}", name(self, collection)), ": ")),
+            Bulk::Label { collection, apply: false } => (NoticeKind::Labeled, many(format!("Removed {}", name(self, collection)), ": ")),
+            Bulk::Move(c) if stays => (NoticeKind::Labeled, many(format!("Labeled {}", name(self, c)), ": ") + &format!(" · it stays in {}", if self.finder.as_ref().is_some_and(|f| f.everywhere) { "All mail".to_owned() } else { self.title() })),
+            Bulk::Move(c) => (NoticeKind::Moved, many(format!("Moved to {}", name(self, c)), ": ")),
             Bulk::Spam(true) => (NoticeKind::Archived, many(crate::words::MARKED_SPAM.into(), ": ")),
             Bulk::Spam(false) => (NoticeKind::Archived, many("Moved to Inbox".into(), ": ")),
-            Bulk::Remind(until) => (NoticeKind::Archived, many(crate::words::fill("Back {when}", &[("when", &self.clock.when(*until))]), ": ")),
+            // "3 reminders set for 8:00 AM tomorrow", not a count after the time.
+            Bulk::Remind(until) => (NoticeKind::Reminded, if n == 1 { crate::words::reminder_set(&self.clock.when(*until)) } else { crate::words::fill("{n} reminders set for {when}", &[("n", &n.to_string()), ("when", &self.clock.when(*until))]) }),
         };
         // One by one: each answer's tally (one engine action answers whole).
         if keys.len() > 1 && !subset {

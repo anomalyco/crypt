@@ -70,7 +70,7 @@ pub(super) fn client_secret_text(dir: &Path, handle: &str, host: &str, fixture: 
     secrets::open(dir, handle, host, fixture, fixture).and_then(|v| v.get()).map_err(|_| Fault::Credentials)
 }
 pub(super) fn put_client_secret(dir: &Path, handle: &str, host: &str, fixture: bool, text: &str) -> Result<()> {
-    secrets::open(dir, handle, host, fixture, fixture).and_then(|v| v.put(text)).map_err(|_| Fault::Credentials)
+    secrets::open(dir, handle, host, fixture, fixture).and_then(|v| v.put(text)).map_err(secrets::account_fault)
 }
 pub(super) fn remove_client_secret(dir: &Path, handle: &str, host: &str, fixture: bool) {
     let _gone = secrets::open(dir, handle, host, fixture, fixture).and_then(|v| v.remove());
@@ -169,6 +169,7 @@ impl source_gmail::Vault for PreRead {
         }
     }
 }
+#[derive(Clone)]
 pub(super) enum Remote {
     Imap(ImapAccount, bool),
     Google(GoogleAccount, Arc<Api>),
@@ -181,6 +182,7 @@ impl Remote {
     ) -> Result<(Box<dyn Source>, String, bool)> {
         match self {
             Self::Imap(c, fixture) => {
+                let _observed = source_imap::HISTORY.try_with(|p| p.stage("load committed messages", None));
                 let known = if replica {
                     let d = dir.to_owned();
                     let a = c.name.clone();
@@ -190,6 +192,7 @@ impl Remote {
                 } else {
                     vec![]
                 };
+                let _observed = source_imap::HISTORY.try_with(|p| p.stage("IMAP connect", None));
                 let src = connect(c, dir.to_owned(), fixture, known, false).await?;
                 let caps = src.capabilities().join(" ");
                 Ok((Box::new(src), caps, false))
@@ -595,7 +598,7 @@ impl Worker {
         };
         let host = credential_host(c.base.as_deref(), self.fixture)?;
         let vault = secrets::open(&self.dir, &c.credential, &host, self.fixture, self.fixture)
-            .map_err(|_| Fault::Credentials)?;
+            .map_err(secrets::account_fault)?;
         self.store
             .reserve_handle(&c.credential, &host, self.fixture)?;
         let result = vault

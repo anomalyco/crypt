@@ -92,6 +92,9 @@ pub fn thread_label(mail: &crate::mail::Mail, s: &Summary, marks: bool) -> Strin
     if s.facts.attachment {
         parts.push("with attachments".into());
     }
+    if let Some(at) = mail.back_at(&s.key) {
+        parts.push(crate::words::comes_back(&clock.when(at)));
+    }
     if let Some(to) = arrived_at(mail, s) {
         parts.push(crate::words::arrived_to(&to));
     }

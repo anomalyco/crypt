@@ -60,6 +60,9 @@ pub struct Split {
     /// The person's own text as one string of letters and digits, up to where the quoted history
     /// starts (a signature included): how [`trim_html`] checks that a cut loses nothing else.
     pub own: String,
+    /// How many of `folded`'s blocks come before the quoted history: the person's signature or
+    /// notice over it, which fold with it but are theirs, not the earlier messages'.
+    pub history_at: usize,
 }
 
 impl Split {
@@ -631,7 +634,8 @@ pub fn split(text: &str) -> Split {
     };
     let cut = [history, signature, notice].into_iter().flatten().min().unwrap_or(n);
     let own = letters(&ls[..end].iter().map(Line::t).collect::<Vec<_>>().join(" "));
-    Split { shown: blocks(&ls, 0..cut), fold, folded: blocks(&ls, cut..n), refs, own }
+    let history_at = history.map_or(0, |h| blocks(&ls, cut..h).len());
+    Split { shown: blocks(&ls, 0..cut), fold, folded: blocks(&ls, cut..n), refs, own, history_at }
 }
 
 /// A run of text with the ranges that are links, and where each goes.
@@ -729,6 +733,10 @@ pub fn linkify(s: &str, refs: &[(String, String)]) -> Linked {
 /// the person's text; without it, nothing but a line of signature may follow a quote that has an
 /// end (an answer under the quote keeps the message whole).
 pub fn trim_html(html: &[u8], split: Option<&Split>) -> Option<Vec<u8>> {
+    // When the plain text already says there's no quoted history, skip the full HTML lowercase scan.
+    if split.is_some_and(|sp| !sp.history() || sp.own.chars().count() < 2) {
+        return None;
+    }
     let s = std::str::from_utf8(html).ok()?;
     let lower = s.to_ascii_lowercase();
     let (mut cut, to_end) = quote_mark(&lower)?;
@@ -1198,7 +1206,38 @@ fn visible_text(html: &str) -> String {
 /// it, and a reader would believe the sender struck them. Such an opener is shown as written and
 /// its closer dropped. Every other strike stays markup, however long or wherever its source
 /// lines break (Word's HTML breaks lines inside tags).
+fn has_strike_tag(html: &[u8]) -> bool {
+    let mut i = 0;
+    let n = html.len();
+    while i + 2 < n {
+        if html[i] == b'<' {
+            let mut j = i + 1;
+            if html[j] == b'/' {
+                j += 1;
+            }
+            if j < n {
+                let c = html[j].to_ascii_lowercase();
+                if c == b's' {
+                    if j + 1 < n && matches!(html[j + 1], b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/') {
+                        return true;
+                    }
+                    if j + 6 < n && html[j..j + 6].eq_ignore_ascii_case(b"strike") && matches!(html[j + 6], b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/') {
+                        return true;
+                    }
+                } else if c == b'd' && j + 3 < n && html[j..j + 3].eq_ignore_ascii_case(b"del") && matches!(html[j + 3], b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/') {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 pub fn literal_strikes<'a>(html: &'a [u8], text: Option<&str>) -> std::borrow::Cow<'a, [u8]> {
+    if !has_strike_tag(html) {
+        return std::borrow::Cow::Borrowed(html);
+    }
     let lower = html.to_ascii_lowercase();
     let written = |name: &str| text.is_some_and(|t| t.to_ascii_lowercase().contains(&format!("<{name}>")));
     // (offset of '<', end of the tag, name, is opener) for each strike tag, in order.

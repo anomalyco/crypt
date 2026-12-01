@@ -1,0 +1,402 @@
+//! The person's desktop choices, as named controls: how Crypt looks, which new mail notifies,
+//! how the inbox opens and what's saved to write with. Each has a `get_` and a `set_`; the
+//! values live in the profile's desktop choices (`desktop_preferences`), which the app and this
+//! service share, and a set replaces only its own key.
+
+use inbox_core::settings::Badge;
+use serde_json::{Value, json};
+
+use super::catalog::{Action, Spec, object};
+use super::Tier;
+
+/// The most signatures, saved replies and splits one profile takes, and the longest words in
+/// them: bounds on what the desktop choices may hold. The app cuts a new split's name at 24
+/// characters and the engine reads a split's search up to 1,024, so these leave room for a name
+/// or search typed or renamed past those.
+const SIGNATURES: usize = 256;
+const SNIPPETS: usize = 1_000;
+const SPLITS: usize = 256;
+const SNIPPET_NAME: usize = 256;
+const SPLIT_NAME: usize = 256;
+const SPLIT_QUERY: usize = 8_192;
+/// The longest a signature's or a saved reply's text may be.
+const TEXT: usize = 200_000;
+
+pub(super) fn commands() -> Vec<Spec> {
+    vec![
+        Spec {
+            group: "General",
+            name: "get_notify",
+            description: "Which new inbox mail posts a notification.",
+            tier: Tier::Read,
+            confirm: false,
+            schema: object(json!({}), &[]),
+            action: Action::Preference { key: "notify", default: json!("People"), write: false },
+        },
+        Spec {
+            group: "General",
+            name: "set_notify",
+            description: "Sets which new inbox mail posts a notification.",
+            tier: Tier::Manage,
+            confirm: false,
+            schema: object(
+                json!({
+                    "value": {
+                        "type": "string",
+                        "enum": ["All", "People", "Off"],
+                        "description": "\"All\" is everything that lands in an inbox except mail bundled as promotions or notifications; \"People\" is mail from people; \"Off\" posts none."
+                    }
+                }),
+                &["value"],
+            ),
+            action: Action::Preference { key: "notify", default: json!("People"), write: true },
+        },
+        Spec {
+            group: "General",
+            name: "get_badge",
+            description: "What the Dock badge counts: Important, All unread, or Off.",
+            tier: Tier::Read,
+            confirm: false,
+            schema: object(json!({}), &[]),
+            action: Action::Preference { key: "badge", default: json!(Badge::default()), write: false },
+        },
+        Spec {
+            group: "General",
+            name: "set_badge",
+            description: "Sets the Dock badge to Important, All unread, or Off.",
+            tier: Tier::Manage,
+            confirm: false,
+            schema: object(json!({"value": {"type": "string", "enum": Badge::ALL}}), &["value"]),
+            action: Action::Preference { key: "badge", default: json!(Badge::default()), write: true },
+        },
+        Spec {
+            group: "General",
+            name: "get_keep_running",
+            description: "Whether the service (the engine and syncing) goes on after the app quits.",
+            tier: Tier::Read,
+            confirm: false,
+            schema: object(json!({}), &[]),
+            action: Action::Preference { key: "keep_running", default: json!(true), write: false },
+        },
+        Spec {
+            group: "General",
+            name: "set_keep_running",
+            description: "Sets whether the service (the engine and syncing) goes on after the app quits.",
+            tier: Tier::Manage,
+            confirm: false,
+            schema: object(json!({"value": {"type": "boolean"}}), &["value"]),
+            action: Action::Preference { key: "keep_running", default: json!(true), write: true },
+        },
+        Spec {
+            group: "General",
+            name: "get_spellcheck",
+            description: "Whether the composer marks misspelled words with the system's checker.",
+            tier: Tier::Read,
+            confirm: false,
+            schema: object(json!({}), &[]),
+            action: Action::Preference { key: "spellcheck", default: json!(true), write: false },
+        },
+        Spec {
+            group: "General",
+            name: "set_spellcheck",
+            description: "Sets whether the composer marks misspelled words.",
+            tier: Tier::Manage,
+            confirm: false,
+            schema: object(json!({"value": {"type": "boolean"}}), &["value"]),
+            action: Action::Preference { key: "spellcheck", default: json!(true), write: true },
+        },
+        Spec {
+            group: "Appearance",
+            name: "get_appearance",
+            description: "Light, dark, or the system's setting.",
+            tier: Tier::Read,
+            confirm: false,
+            schema: object(json!({}), &[]),
+            action: Action::Preference { key: "appearance", default: json!("system"), write: false },
+        },
+        Spec {
+            group: "Appearance",
+            name: "set_appearance",
+            description: "Sets the appearance.",
+            tier: Tier::Manage,
+            confirm: false,
+            schema: object(
+                json!({
+                    "value": {
+                        "type": "string",
+                        "enum": ["system", "light", "dark"],
+                        "description": "\"system\" follows the system's light or dark setting; \"light\" or \"dark\" keeps one."
+                    }
+                }),
+                &["value"],
+            ),
+            action: Action::Preference { key: "appearance", default: json!("system"), write: true },
+        },
+        Spec {
+            group: "Appearance",
+            name: "get_accent",
+            description: "The colour that marks unread mail, keyboard focus and selected text.",
+            tier: Tier::Read,
+            confirm: false,
+            schema: object(json!({}), &[]),
+            action: Action::Preference { key: "accent", default: json!("indigo"), write: false },
+        },
+        Spec {
+            group: "Appearance",
+            name: "set_accent",
+            description: "Sets the colour that marks unread mail, keyboard focus and selected text.",
+            tier: Tier::Manage,
+            confirm: false,
+            schema: object(
+                json!({
+                    "value": {
+                        "type": "string",
+                        "enum": ["indigo", "blue", "teal", "green", "amber", "vermilion", "rose", "violet", "ink"]
+                    }
+                }),
+                &["value"],
+            ),
+            action: Action::Preference { key: "accent", default: json!("indigo"), write: true },
+        },
+        Spec {
+            group: "Appearance",
+            name: "get_text_size",
+            description: "How large everything is drawn: type, rows and controls together.",
+            tier: Tier::Read,
+            confirm: false,
+            schema: object(json!({}), &[]),
+            action: Action::Preference { key: "text_size", default: json!("default"), write: false },
+        },
+        Spec {
+            group: "Appearance",
+            name: "set_text_size",
+            description: "Sets how large everything is drawn.",
+            tier: Tier::Manage,
+            confirm: false,
+            schema: object(
+                json!({
+                    "value": {
+                        "type": "string",
+                        "enum": ["smaller", "default", "larger", "largest"],
+                        "description": "\"smaller\" is 90%, \"default\" 100%, \"larger\" 110%, \"largest\" 125%."
+                    }
+                }),
+                &["value"],
+            ),
+            action: Action::Preference { key: "text_size", default: json!("default"), write: true },
+        },
+        Spec {
+            group: "Inbox",
+            name: "get_done_after_copy",
+            description: "Whether sign-in code mail is marked done once its code is copied.",
+            tier: Tier::Read,
+            confirm: false,
+            schema: object(json!({}), &[]),
+            action: Action::Preference { key: "done_after_copy", default: json!(false), write: false },
+        },
+        Spec {
+            group: "Inbox",
+            name: "set_done_after_copy",
+            description: "Sets whether sign-in code mail is marked done once its code is copied.",
+            tier: Tier::Manage,
+            confirm: false,
+            schema: object(json!({"value": {"type": "boolean"}}), &["value"]),
+            action: Action::Preference { key: "done_after_copy", default: json!(false), write: true },
+        },
+        Spec {
+            group: "Views",
+            name: "get_density",
+            description: "How tightly the list's rows sit.",
+            tier: Tier::Read,
+            confirm: false,
+            schema: object(json!({}), &[]),
+            action: Action::Preference { key: "density", default: json!("default"), write: false },
+        },
+        Spec {
+            group: "Views",
+            name: "set_density",
+            description: "Sets how tightly the list's rows sit.",
+            tier: Tier::Manage,
+            confirm: false,
+            schema: object(json!({"value": {"type": "string", "enum": ["compact", "default", "roomy"]}}), &["value"]),
+            action: Action::Preference { key: "density", default: json!("default"), write: true },
+        },
+        Spec {
+            group: "Views",
+            name: "get_bundles",
+            description: "Whether bundled mail collects into rows in the inbox.",
+            tier: Tier::Read,
+            confirm: false,
+            schema: object(json!({}), &[]),
+            action: Action::Preference { key: "bundles", default: json!(false), write: false },
+        },
+        Spec {
+            group: "Views",
+            name: "set_bundles",
+            description: "Sets whether bundled mail collects into rows in the inbox.",
+            tier: Tier::Manage,
+            confirm: false,
+            schema: object(json!({"value": {"type": "boolean"}}), &["value"]),
+            action: Action::Preference { key: "bundles", default: json!(false), write: true },
+        },
+        Spec {
+            group: "Views",
+            name: "get_splits",
+            description: "The person's own splits: saved searches, each a tab with its name and search, in the order made.",
+            tier: Tier::Read,
+            confirm: false,
+            schema: object(json!({}), &[]),
+            action: Action::Preference { key: "splits", default: json!([]), write: false },
+        },
+        Spec {
+            group: "Views",
+            name: "set_splits",
+            description: "Replaces the person's own splits, in the order their tabs show.",
+            tier: Tier::Manage,
+            confirm: true,
+            schema: object(json!({"value": splits_schema()}), &["value"]),
+            action: Action::Preference { key: "splits", default: json!([]), write: true },
+        },
+        Spec {
+            group: "Views",
+            name: "get_tab",
+            description: "The built-in inbox tab on screen, or none: \"important\", \"feed\" or \"other\".",
+            tier: Tier::Read,
+            confirm: false,
+            schema: object(json!({}), &[]),
+            action: Action::Preference { key: "tab", default: json!(null), write: false },
+        },
+        Spec {
+            group: "Views",
+            name: "set_tab",
+            description: "Sets the built-in inbox tab on screen.",
+            tier: Tier::Manage,
+            confirm: false,
+            schema: object(
+                json!({
+                    "value": {
+                        "type": ["string", "null"],
+                        "enum": ["important", "feed", "other", null],
+                        "description": "Null when no built-in tab is on screen."
+                    }
+                }),
+                &["value"],
+            ),
+            action: Action::Preference { key: "tab", default: json!(null), write: true },
+        },
+        Spec {
+            group: "Views",
+            name: "get_nav_hidden",
+            description: "Whether the conversation details beside the list are hidden.",
+            tier: Tier::Read,
+            confirm: false,
+            schema: object(json!({}), &[]),
+            action: Action::Preference { key: "nav_hidden", default: json!(false), write: false },
+        },
+        Spec {
+            group: "Views",
+            name: "set_nav_hidden",
+            description: "Sets whether the conversation details beside the list are hidden.",
+            tier: Tier::Manage,
+            confirm: false,
+            schema: object(json!({"value": {"type": "boolean"}}), &["value"]),
+            action: Action::Preference { key: "nav_hidden", default: json!(false), write: true },
+        },
+        Spec {
+            group: "Addresses you send from",
+            name: "get_signatures",
+            description: "The signature under each send-as address's words, keyed by the address lowercased.",
+            tier: Tier::Read,
+            confirm: false,
+            schema: object(json!({}), &[]),
+            action: Action::Preference { key: "signatures", default: json!({}), write: false },
+        },
+        Spec {
+            group: "Addresses you send from",
+            name: "set_signatures",
+            description: "Replaces every address's signature; an address left out has none.",
+            tier: Tier::Manage,
+            confirm: true,
+            schema: object(json!({"value": signatures_schema()}), &["value"]),
+            action: Action::Preference { key: "signatures", default: json!({}), write: true },
+        },
+        Spec {
+            group: "Snippets",
+            name: "get_snippets",
+            description: "The person's saved replies, in their order; \";\" and a name put one in a message.",
+            tier: Tier::Read,
+            confirm: false,
+            schema: object(json!({}), &[]),
+            action: Action::Preference { key: "snippets", default: json!([]), write: false },
+        },
+        Spec {
+            group: "Snippets",
+            name: "set_snippets",
+            description: "Replaces the person's saved replies.",
+            tier: Tier::Manage,
+            confirm: true,
+            schema: object(json!({"value": snippets_schema()}), &["value"]),
+            action: Action::Preference { key: "snippets", default: json!([]), write: true },
+        },
+    ]
+}
+
+/// The signatures one profile keeps, keyed by the address lowercased.
+fn signatures_schema() -> Value {
+    json!({
+        "type": "object",
+        "maxProperties": SIGNATURES,
+        "description": "A signature per send-as address, keyed by the address lowercased.",
+        "additionalProperties": signature_schema()
+    })
+}
+
+/// One address's signature: its text, and whether Gmail's own was offered as its start.
+fn signature_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "text": { "type": "string", "maxLength": TEXT, "description": "The words under the conventional \"-- \" line." },
+            "gmail_offered": { "type": "boolean", "default": false, "description": "Gmail's own signature for the address was offered as its starting text." }
+        },
+        "required": ["text"],
+        "additionalProperties": false
+    })
+}
+
+/// The saved replies one profile keeps.
+fn snippets_schema() -> Value {
+    json!({
+        "type": "array",
+        "maxItems": SNIPPETS,
+        "description": "The saved replies, in their order.",
+        "items": {
+            "type": "object",
+            "properties": {
+                "name": { "type": "string", "maxLength": SNIPPET_NAME, "description": "The name typed after \";\"." },
+                "text": { "type": "string", "maxLength": TEXT, "description": "What the snippet says; {first name} and {name} are the person written to." }
+            },
+            "required": ["name", "text"],
+            "additionalProperties": false
+        }
+    })
+}
+
+/// The person's own splits, each a saved search with the tab's name.
+fn splits_schema() -> Value {
+    json!({
+        "type": "array",
+        "maxItems": SPLITS,
+        "description": "The person's own splits, in the order their tabs show.",
+        "items": {
+            "type": "object",
+            "properties": {
+                "id": { "type": "string", "maxLength": 21, "pattern": "^s[1-9][0-9]{0,17}$", "description": "Its tab's id, such as \"s1\"." },
+                "name": { "type": "string", "maxLength": SPLIT_NAME, "description": "The name on its tab." },
+                "query": { "type": "string", "minLength": 1, "maxLength": SPLIT_QUERY, "description": "The search it saves." }
+            },
+            "required": ["id", "name", "query"],
+            "additionalProperties": false
+        }
+    })
+}

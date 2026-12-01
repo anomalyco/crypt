@@ -43,6 +43,7 @@ macro_rules! mac {
 
 pub mod accounts;
 pub mod clients;
+pub mod coach;
 pub mod compose;
 mod app;
 mod backend;
@@ -52,6 +53,7 @@ pub mod guard;
 pub mod html;
 pub mod host;
 pub mod icons;
+pub mod logos;
 pub mod keys;
 pub mod layout;
 pub mod mailer;

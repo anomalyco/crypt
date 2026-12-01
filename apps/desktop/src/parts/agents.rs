@@ -1,12 +1,10 @@
-//! Settings › Agents: the person's own agents on this Mac, one row each in the Accounts pattern
-//! (a name, one quiet button that copies the command). OpenCode and Claude Code are always
-//! there; one that has connected, and any other agent that has, says when it was last used and
-//! what it may do (`crate::agents` makes the calls).
+//! Settings › Advanced › Agents: the person's own agents on this Mac. The setups Crypt has
+//! (OpenCode, Claude Code) are copied from one row; each agent that has connected is one row, when
+//! it was last used and what it may do (`crate::agents` makes the calls).
 
 use rune::{Anim, Color, El, Tx, col, el, row, text};
-use rune_kit::Kit;
+use rune_kit::{Checkbox, Kit};
 
-use super::remote::on_off;
 use super::settings::{heading, setting};
 use crate::agents::{Act, Agents, CLAUDE_CODE_ID, Client, Hook, May, OPENCODE_ID, RunState, Tool};
 use crate::host::Host;
@@ -16,9 +14,11 @@ use crate::theme::{self, ty};
 use crate::words as w;
 
 /// A quiet text button, as the sheet's own.
-fn button<S: Host>(k: &Kit, key: &str, label: &str, act: Act) -> El {
+/// `lead`: the agent's logo, before its name.
+fn button<S: Host>(k: &Kit, key: &str, label: &str, lead: Option<El>, act: Act) -> El {
     let i = theme::ink(k.dark);
     let b = row()
+        .fill(i.chip)
         .key(key.to_owned())
         .role("button")
         .label(label.to_owned())
@@ -30,44 +30,64 @@ fn button<S: Host>(k: &Kit, key: &str, label: &str, act: Act) -> El {
         .focus_ring(2.0, 1.0, i.accent)
         .hover_motion(Anim::INSTANT, Anim::INSTANT)
         .cursor(rune::Cursor::Pointer)
-        .child(text(label.to_owned()).font(ty::UI).color(i.text).a11y_hidden())
+        .gap(8.0)
+        .children(lead)
+        .child(text(label.to_owned()).font(ty::UI_MEDIUM).color(i.text).a11y_hidden())
         .on_press_tx(move |s: &mut S, tx: &mut Tx| s.agents_act(act.clone(), tx));
     k.interactive(b)
 }
 
-/// One agent: its name, "Last used …" under it once it has connected, Copy setup at the right
-/// for the two Inbox has a setup for, then (connected) its two choices.
-fn agent<S: Host>(k: &Kit, mail: &Mail, agents: &Agents, key: &str, name: &str, tool: Option<Tool>, client: Option<&Client>) -> El {
+/// One agent that has connected: its name and when it was last used, then what it may do, each a
+/// box on the same row ("Can send mail", "Can change setup": what the choice allows, said whole).
+fn agent<S: Host>(k: &Kit, mail: &Mail, agents: &Agents, client: &Client) -> El {
     let i = theme::ink(k.dark);
-    let used = client.and_then(|c| c.seen_ms).map(|ms| w::last_used(&mail.clock().list_date(ms)));
-    let who = col().grow(1.0).min_w(0.0).gap(1.0).child(text(name.to_owned()).font(ty::CONTROL).color(i.text).truncate()).children(used.map(|u| text(u).font(ty::META).color(i.muted).truncate()));
-    let copy = tool.map(|tool| {
-        let label = if agents.copied(tool) { w::COPIED } else { w::COPY_SETUP };
-        button::<S>(k, &format!("{key}-copy"), label, Act::Copy(tool)).label(format!("{label}, {name}"))
-    });
-    let mut c = col().key(key.to_owned()).w_full().child(row().key(format!("{key}-row")).w_full().min_h(48.0).px(24.0).gap(16.0).center_y().justify_between().child(who).children(copy));
-    let Some(client) = client else { return c };
+    let key = format!("agent-{}", client.id);
+    let name = client.name.clone();
+    let used = client.seen_ms.map(|ms| w::last_used(&mail.clock().list_date(ms)));
+    let words = col().grow(1.0).min_w(0.0).gap(1.0).child(text(name.clone()).font(ty::CONTROL).color(i.text).truncate()).children(used.map(|u| text(u).font(ty::META).color(i.muted).truncate()));
+    // Its logo, on the first line as an account's is.
+    let mark = super::mark::on_first_line(super::mark::agent_mark(k, &client.id, &name, 28.0), 28.0, ty::CONTROL.line_height).a11y_hidden();
+    let who = row().grow(1.0).min_w(160.0).gap(12.0).center_y().child(mark).child(words);
+    let mut r = row().key(key.clone()).role("group").label(name.clone()).w_full().min_h(48.0).px(24.0).py(4.0).gap(16.0).center_y().flex_wrap().child(who);
     for (may, label, part) in [(May::Send, w::CAN_SEND, "send"), (May::Manage, w::CAN_MANAGE, "manage")] {
-        let id = client.id.clone();
-        let choice = on_off::<S>(k, &format!("{label}, {name}"), agents.may(client, may), move |s, on, tx| s.agents_act(Act::Set(id.clone(), may, on), tx));
-        c = c.child(setting(k, &format!("{key}-{part}"), label, choice));
+        let (id, on) = (client.id.clone(), agents.may(client, may));
+        let b = Checkbox::new(on)
+            .on_toggle_tx(move |s: &mut S, tx: &mut Tx| s.agents_act(Act::Set(id.clone(), may, !on), tx))
+            .build(k)
+            .key(format!("{key}-{part}"))
+            .label(format!("{label}, {name}"))
+            .cursor(rune::Cursor::Pointer)
+            .child(text(label).font(ty::UI).color(i.text).a11y_hidden());
+        r = r.child(b);
     }
-    c
+    r
 }
 
+/// Settings › Advanced › Agents: what agents on this Mac may do, the two setups Crypt has on one
+/// row, then each agent that has connected with its two choices, and the hooks.
 pub fn section<S: Host>(k: &Kit, mail: &Mail, agents: &Agents) -> El {
     let i = theme::ink(k.dark);
     let mut c = col().key("agents-section").w_full();
     c = c.child(heading(k, "agents-heading", w::AGENTS));
     c = c.child(row().key("agents-note").w_full().min_h(22.0).px(24.0).pb(4.0).child(text(w::AGENTS_NOTE).font(ty::UI).color(i.muted).wrap().shrink()));
-    let clients = agents.clients.as_deref().unwrap_or_default();
-    // The two with a setup, always, in this order; then any other that has connected.
+    // The two with a setup, side by side: the command each needs, copied.
+    let mut setups = row().key("agents-setups").gap(4.0).center_y();
     for (id, name, tool) in [(OPENCODE_ID, w::OPENCODE, Tool::OpenCode), (CLAUDE_CODE_ID, w::CLAUDE_CODE, Tool::ClaudeCode)] {
-        let client = clients.iter().find(|c| c.id == id);
-        c = c.child(agent::<S>(k, mail, agents, &format!("agent-{id}"), name, Some(tool), client));
+        let copied = agents.copied(tool);
+        setups = setups.child(button::<S>(k, &format!("agent-{id}-copy"), if copied { w::COPIED } else { name }, Some(super::mark::agent_logo(k, id, 16.0)), Act::Copy(tool)).label(format!("{}, {name}", if copied { w::COPIED } else { w::COPY_SETUP })));
     }
-    for client in clients.iter().filter(|c| c.id != OPENCODE_ID && c.id != CLAUDE_CODE_ID) {
-        c = c.child(agent::<S>(k, mail, agents, &format!("agent-{}", client.id), &client.name, None, Some(client)));
+    c = c.child(setting(k, "agents-setup", w::COPY_SETUP, setups));
+    let clients = agents.clients.as_deref().unwrap_or_default();
+    // OpenCode and Claude Code first, then any other, as they connected.
+    let order = |c: &&Client| match c.id.as_str() {
+        OPENCODE_ID => 0,
+        CLAUDE_CODE_ID => 1,
+        _ => 2,
+    };
+    let mut sorted: Vec<&Client> = clients.iter().collect();
+    sorted.sort_by_key(order);
+    for client in sorted {
+        c = c.child(agent::<S>(k, mail, agents, client));
     }
     c = c.children(hooks(k, mail, agents));
     if let Some(p) = &agents.problem {

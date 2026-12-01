@@ -89,6 +89,16 @@ pub(crate) fn normalize(doc: &mut HtmlDocument, reading_px: f32, rule: [u8; 4]) 
                     let to = if (12.0..17.0).contains(&own) && !heading { Some(reading_px) } else { factor.map(|f| own * f) };
                     if let Some(to) = to.filter(|t| (t - own).abs() > 0.01) {
                         add.push_str(&format!("font-size:{to:.2}px !important;"));
+                        // Preserve explicit pixel line-height proportionally when scaling font-size up.
+                        if to > own
+                            && el.attr(local_name!("style")).is_some_and(|s| s.to_ascii_lowercase().contains("line-height"))
+                            && let Some(lh) = px(base, id, "line-height")
+                            && lh > 0.0
+                            && lh < to * 1.25
+                        {
+                            let scaled_lh = lh * (to / own);
+                            add.push_str(&format!("line-height:{scaled_lh:.2}px !important;"));
+                        }
                         given.insert(id, to);
                     }
                 } else if let Some(&to) = parent.and_then(|p| given.get(&p))

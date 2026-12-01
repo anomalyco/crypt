@@ -32,6 +32,10 @@ security-framework = "=3.7.0"
 windows-native-keyring-store = { version = "=1.1.0", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# Same safe owner and no-follow checks as the desktop app.
+rustix = { version = "=1.1.6", features = ["fs", "process"] }
+secret-service = { version = "=5.2.0", default-features = false }
+zbus = { version = "=5.19.0", default-features = false }
 zbus-secret-service-keyring-store = { version = "=1.0.1", features = ["rt-async-io-crypto-rust"] }
 
 [features]

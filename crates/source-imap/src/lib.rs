@@ -8,6 +8,11 @@ pub use mime::calendar_parts;
 pub mod secrets;
 pub mod smtp;
 mod wire;
+tokio::task_local! { pub static INVENTORY_READ: Option<std::sync::Arc<dyn s::download::Download>>; }
+tokio::task_local! { pub static HISTORY: std::sync::Arc<s::download::Progress>; }
+fn stage(name: &'static str, position: Option<(usize, usize)>) {
+    let _observed = HISTORY.try_with(|p| p.stage(name, position));
+}
 mod write;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use imap_next::imap_types::{
@@ -56,6 +61,9 @@ struct Folder {
     /// The name people read: modified UTF-7 decoded, the hierarchy delimiter shown as "/".
     display: String,
     role: s::Role,
+    /// Gmail's All Mail: every message is in it and stays in it. It's where Done puts mail, and
+    /// only what was put there from here is listed.
+    all_mail: bool,
 }
 /// RFC 3501 modified UTF-7 ("&AOk-" for "é"), with the server's hierarchy delimiter turned
 /// into "/" so nested folders read like nested labels. Undecodable runs stay as they were.
@@ -112,7 +120,25 @@ fn folder_display(name: &str, delimiter: Option<char>) -> String {
         _ => out,
     }
 }
+fn reply_problem(stage: &'static str, kind: &'static str) -> s::ProviderFailure {
+    let place = s::ProviderFailure::shape(&format!("{stage}: {kind}")).domain;
+    s::ProviderFailure { domain: place, ..s::ProviderFailure::local(s::FailureKind::InvalidResponse, "invalidResponse") }
+}
+fn at_stage(e: Error, stage: &'static str, kind: &'static str) -> Error {
+    match e {
+        Error::Protocol => Error::Provider(reply_problem(stage, kind)),
+        other => other,
+    }
+}
+fn uid_set(uids: &[u32]) -> String {
+    uids.iter().map(u32::to_string).collect::<Vec<_>>().join(",")
+}
+fn has_header(items: &[Item<'_>]) -> bool {
+    items.iter().any(|i| matches!(i, Item::BodyExt { section: Some(Section::Header(None)), origin: None | Some(0), data } if data.0.is_some()))
+}
+const METADATA: &str = "UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER]<0.262145>";
 struct Plan {
+    incomplete: Option<s::ProviderFailure>,
     stream: String,
     generation: u32,
     high: u32,
@@ -121,9 +147,41 @@ struct Plan {
     missing: VecDeque<u32>,
     corrections: VecDeque<s::Change>,
 }
+// Legacy generation:high:next remains valid. The optional suffix records the
+// flags snapshot watermark and last verified UID (MAX = finished).
+#[derive(Clone, Copy)]
+struct Cursor { generation: u32, high: u32, next: u32, watermark: u64, after: u32 }
+impl Cursor {
+    fn parse(token: &str) -> Result<Self> {
+        let mut parts = token.split(':');
+        let mut number = || parts.next().and_then(|v| v.parse::<u32>().ok()).ok_or(Error::InvalidCheckpoint);
+        let (generation, high, next) = (number()?, number()?, number()?);
+        if next > high { return Err(Error::InvalidCheckpoint) }
+        let (watermark, after) = match parts.next() {
+            None => (0, 0),
+            Some("f") => {
+                let watermark = parts.next().and_then(|v| v.parse().ok()).ok_or(Error::InvalidCheckpoint)?;
+                let after = parts.next().and_then(|v| v.parse().ok()).ok_or(Error::InvalidCheckpoint)?;
+                if parts.next().is_some() { return Err(Error::InvalidCheckpoint) }
+                (watermark, after)
+            }
+            _ => return Err(Error::InvalidCheckpoint),
+        };
+        Ok(Self { generation, high, next, watermark, after })
+    }
+    fn token(self) -> String {
+        format!("{}:{}:{}:f:{}:{}", self.generation, self.high, self.next, self.watermark, self.after)
+    }
+}
 struct State {
     wire: wire::Wire,
     plan: Option<Plan>,
+    recent: Option<(String, u32, Vec<u32>)>,
+    flag_scope: Option<(String, u32)>,
+    flag_uids: Vec<u32>,
+    observed_totals: BTreeMap<String, usize>,
+    /// Number of headers in this plan, including ones not yet committed.
+    planned_headers: usize,
 }
 pub struct Imap {
     writes: bool,
@@ -155,7 +213,11 @@ impl Imap {
     pub async fn preview_session(c: &Config, pw: &str) -> Result<Self> {
         Self::session(c, pw, vec![], true).await
     }
-    async fn list_folders(wire: &mut wire::Wire, account: &str) -> Result<BTreeMap<String, Folder>> {
+    /// The account's folders. Gmail's Starred and Important (its servers say X-GM-EXT-1) show
+    /// messages that are in other folders too, so they're left out: read, every message would be
+    /// here twice. Its All Mail is where archived mail is, so it's the account's Archive.
+    async fn list_folders(wire: &mut wire::Wire, account: &str, caps: &[String]) -> Result<BTreeMap<String, Folder>> {
+        let gmail = caps.iter().any(|c| c.eq_ignore_ascii_case("X-GM-EXT-1"));
         let mut folders = BTreeMap::new();
         for d in wire.query("LIST \"\" \"*\"").await?.data {
             if let Data::List { mailbox, items, delimiter } = d {
@@ -193,10 +255,15 @@ impl Imap {
                 } else {
                     s::Role::Custom
                 };
+                if gmail && matches!(role, s::Role::Flagged | s::Role::Important) {
+                    continue;
+                }
+                let all_mail = gmail && role == s::Role::All;
+                let role = if all_mail { s::Role::Archive } else { role };
                 let display = folder_display(&name, delimiter.map(|d| d.inner()));
                 folders.insert(
                     format!("{account}:box:{}", b64(&name)),
-                    Folder { name, display, role },
+                    Folder { name, display, role, all_mail },
                 );
             }
         }
@@ -204,7 +271,8 @@ impl Imap {
     }
     async fn session(c: &Config, pw: &str, known: Known, preview: bool) -> Result<Self> {
         let (mut wire, caps) = wire::Wire::connect(c, pw, preview).await?;
-        let folders = Self::list_folders(&mut wire, &c.name).await?;
+        stage("IMAP LIST", None);
+        let folders = Self::list_folders(&mut wire, &c.name, &caps).await.map_err(|e| at_stage(e, "IMAP LIST", "mailbox"))?;
         // CONDSTORE (round 9): enabled so EXAMINE says HIGHESTMODSEQ; a folder whose modseq and
         // count haven't moved is then not read again at all.
         let mut qresync = false;
@@ -226,7 +294,7 @@ impl Imap {
             caps,
             qresync,
             known: by_folder,
-            state: Mutex::new(State { wire, plan: None }),
+            state: Mutex::new(State { wire, plan: None, recent: None, flag_scope: None, flag_uids: vec![], observed_totals: BTreeMap::new(), planned_headers: 0 }),
             cfg: c.clone(),
             pw: zeroize::Zeroizing::new(pw.to_owned()),
             preview,
@@ -235,13 +303,17 @@ impl Imap {
     /// Round 12: a new connection in place of one an answer left unusable, the folder examined
     /// again (its UIDVALIDITY must not have moved).
     async fn reconnect(&self, state: &mut State, folder: &str, generation: u32) -> Result<()> {
+        self.replace_wire(state).await?;
+        if state.wire.examine_state(folder).await.map_err(|e| at_stage(e, "IMAP EXAMINE", "mailbox state"))?.0 != generation {
+            return Err(Error::InvalidCheckpoint);
+        }
+        Ok(())
+    }
+    async fn replace_wire(&self, state: &mut State) -> Result<()> {
         let (wire, caps) = wire::Wire::connect(&self.cfg, &self.pw, self.preview).await?;
         state.wire = wire;
         if self.qresync || (caps.iter().any(|v| v == "CONDSTORE" || v == "QRESYNC") && caps.iter().any(|v| v == "ENABLE")) {
             state.wire.enable_condstore(caps.iter().any(|v| v == "QRESYNC")).await?;
-        }
-        if state.wire.examine_state(folder).await?.0 != generation {
-            return Err(Error::InvalidCheckpoint);
         }
         Ok(())
     }
@@ -302,6 +374,41 @@ impl Imap {
         self.state.lock().await.wire.command(cmd).await?;
         Ok(())
     }
+    /// Search the newest sequence positions, not a window of possibly sparse UIDs.
+    /// An incomplete or partial miss is never permission to append another copy.
+    async fn recent_message_ids(wire: &mut wire::Wire, exists: u32, mid: &str, cause: Error) -> Result<Vec<u32>> {
+        if exists == 0 { return Ok(vec![]); }
+        let start = exists.saturating_sub(49).max(1);
+        let cmd = format!("FETCH {start}:{exists} (UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])");
+        let reply = match wire.query(&cmd).await {
+            Ok(r) if r.skipped == 0 => r,
+            Ok(_) | Err(Error::Refused | Error::Protocol) => return Err(cause),
+            Err(e) => return Err(e),
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        let mut hits = std::collections::BTreeSet::new();
+        for d in reply.data {
+            let Data::Fetch { seq, items } = d else {
+                if matches!(d, Data::Expunge(_) | Data::Exists(_)) { return Err(cause); }
+                continue;
+            };
+            if !(start..=exists).contains(&seq.get()) { continue; }
+            let uid = items.as_ref().iter().find_map(|i| if let Item::Uid(n) = i { Some(n.get()) } else { None });
+            let header = items.as_ref().iter().find_map(|i| match i {
+                Item::BodyExt { section: Some(Section::HeaderFields(None, names)), data, .. }
+                    if names.as_ref().len() == 1 && names.as_ref()[0].as_ref().eq_ignore_ascii_case(b"Message-ID") => data.0.as_ref(),
+                _ => None,
+            });
+            if let (Some(uid), Some(bytes)) = (uid, header) {
+                seen.insert(seq.get());
+                if s::header_fields(bytes.as_ref()).iter().any(|(name, value)| name.eq_ignore_ascii_case("Message-ID") && inbox_mail::bare_id(value.trim()) == Some(mid)) {
+                    hits.insert(uid);
+                }
+            }
+        }
+        if seen.len() != (exists-start+1) as usize || hits.is_empty() && start > 1 { return Err(cause); }
+        Ok(hits.into_iter().collect())
+    }
     /// Wait in IDLE on the inbox (a connection of its own) until the server reports a change or
     /// `max` passes (servers drop IDLE after 30 minutes; ask for less). True on a change.
     /// Unsupported without the IDLE capability.
@@ -320,6 +427,89 @@ impl Imap {
     pub async fn snippet(&self, entry: &str, part: &str) -> Result<String> {
         let wire = self.section(entry, part, 4096, true).await?;
         mime::prefix(part, &wire)
+    }
+    /// Previews of several messages (entry, part) in as few round trips as can be: one UID FETCH
+    /// for each folder's messages whose text is the same part (most are "1"), each answer read as
+    /// `snippet` reads its own. Any it can't have that way (the fetch refused, a part missing
+    /// from the answer) is read alone, as `snippet` does. Once the connection is gone, the rest
+    /// fail with it at once (each read would wait its own timeout).
+    pub async fn snippets(&self, items: &[(String, String)]) -> Vec<Result<String>> {
+        // The connection went (or its TLS): an error of the same kind for each left.
+        fn lost(e: &Error) -> Option<fn() -> Error> {
+            match e {
+                Error::Offline => Some(|| Error::Offline),
+                Error::Tls => Some(|| Error::Tls),
+                Error::Provider(p) if matches!(p.kind, s::FailureKind::Unavailable) => Some(|| Error::Offline),
+                _ => None,
+            }
+        }
+        let mut out: Vec<Option<Result<String>>> = items.iter().map(|_| None).collect();
+        let mut groups: BTreeMap<(String, u32, String), Vec<(usize, u32)>> = BTreeMap::new();
+        for (i, (entry, part)) in items.iter().enumerate() {
+            let (Ok((folder, generation, uid)), Some(section)) = (self.locate(entry), part.split(':').next()) else { continue };
+            groups.entry((folder.name.clone(), generation, section.to_owned())).or_default().push((i, uid));
+        }
+        for ((folder, generation, section), members) in groups {
+            let Ok(nums) = section.split('.').map(str::parse::<std::num::NonZeroU32>).collect::<std::result::Result<Vec<_>, _>>() else { continue };
+            if members.len() < 2 || nums.is_empty() || nums.len() > 32 {
+                continue;
+            }
+            let read: Result<BTreeMap<u32, Vec<u8>>> = async {
+                let mut st = self.state.lock().await;
+                if st.wire.examine(&folder).await?.0 != generation {
+                    return Err(Error::InvalidCheckpoint);
+                }
+                let set = members.iter().map(|(_, u)| u.to_string()).collect::<Vec<_>>().join(",");
+                let reply = st.wire.query(&format!("UID FETCH {set} (UID BODY.PEEK[{section}]<0.4096>)")).await?;
+                let mut by = BTreeMap::new();
+                for d in reply.data {
+                    let Data::Fetch { items, .. } = d else { continue };
+                    let uid = items.as_ref().iter().find_map(|i| if let Item::Uid(n) = i { Some(n.get()) } else { None });
+                    for i in items.into_inner() {
+                        if let Item::BodyExt { section: Some(Section::Part(n)), data, origin } = i
+                            && n.0.as_ref() == nums
+                            && origin == Some(0)
+                            && let (Some(u), Some(raw)) = (uid, data.into_option())
+                            && raw.len() <= 4096
+                        {
+                            by.insert(u, raw.as_ref().to_vec());
+                        }
+                    }
+                }
+                Ok(by)
+            }
+            .await;
+            match read {
+                Ok(by) => {
+                    for (i, uid) in members {
+                        if let Some(wire) = by.get(&uid) {
+                            out[i] = Some(mime::prefix(&items[i].1, wire));
+                        }
+                    }
+                }
+                Err(e) => {
+                    if let Some(again) = lost(&e) {
+                        return out.into_iter().map(|got| got.unwrap_or_else(|| Err(again()))).collect();
+                    }
+                }
+            }
+        }
+        let mut done = Vec::with_capacity(items.len());
+        let mut gone: Option<fn() -> Error> = None;
+        for ((entry, part), got) in items.iter().zip(out) {
+            done.push(match (got, gone) {
+                (Some(r), _) => r,
+                (None, Some(again)) => Err(again()),
+                (None, None) => {
+                    let r = self.snippet(entry, part).await;
+                    if let Err(e) = &r {
+                        gone = lost(e);
+                    }
+                    r
+                }
+            });
+        }
+        done
     }
     async fn section(
         &self,
@@ -508,10 +698,6 @@ impl Imap {
         }
         Ok(vec![])
     }
-    /// The highest UID of this folder's generation already here (0: none).
-    fn known_high(&self, stream: &str, generation: u32) -> u32 {
-        self.known.get(stream).map_or(0, |old| old.keys().filter_map(|k| self.locate(k).ok()).filter(|(_, g, _)| *g == generation).map(|(_, _, u)| u).max().unwrap_or(0))
-    }
     fn locate(&self, key: &str) -> Result<(&Folder, u32, u32)> {
         let (prefix, uid) = key.rsplit_once(':').ok_or(Error::Gone)?;
         let (folder, generation) = prefix.rsplit_once(':').ok_or(Error::Gone)?;
@@ -534,9 +720,14 @@ impl Imap {
             return Ok(None);
         }
         let here: BTreeMap<u32, (String, (bool, bool))> = self.known.get(stream).map(|m| m.iter().filter_map(|(k, v)| self.locate(k).ok().filter(|(_, gg, _)| *gg == generation).map(|(_, _, u)| (u, (k.clone(), *v)))).collect()).unwrap_or_default();
-        let empty = |high| Plan { stream: stream.into(), generation, high, modseq: Some(modseq), missing: VecDeque::new(), corrections: VecDeque::new() };
+        let empty = |high| Plan { incomplete: None, stream: stream.into(), generation, high, modseq: Some(modseq), missing: VecDeque::new(), corrections: VecDeque::new() };
         if modseq == then && exists as usize == here.len() {
             return Ok(Some(empty(high)));
+        }
+        // CHANGEDSINCE (and VANISHED) can otherwise return the entire folder in one
+        // reply. Keep the unchanged fast path; reconcile a large changed folder in windows.
+        if exists > 100_000 || here.len() > 100_000 {
+            return Ok(None);
         }
         // New UIDs: above high (UIDs only grow in a generation). With QRESYNC an expunge may hide
         // new mail in the count, so they are always asked for when anything changed.
@@ -575,6 +766,68 @@ impl Imap {
         p.corrections = corrections;
         Ok(Some(p))
     }
+    /// Gmail's All Mail: what of the mail put there from here is still there, and its flags. None
+    /// of the rest is listed (it's in the account's other folders, or archived elsewhere), so this
+    /// reads the messages known and nothing else. Its checkpoints say 0 for the highest UID listed;
+    /// one that says more is an older build's, which listed the whole folder: those copies go.
+    async fn all_mail_plan(&self, wire: &mut wire::Wire, stream: &str, generation: u32, modseq: Option<u64>, progress: &s::Progress) -> Result<Plan> {
+        let field = |v: Option<&str>, n: usize| v.and_then(|v| v.split(':').nth(n)).map(str::to_owned);
+        let listed = |v: Option<&str>| field(v, 1).is_some_and(|high| high != "0");
+        let checkpoint = progress.checkpoint.as_deref();
+        let whole = listed(checkpoint) || listed(progress.continuation.as_deref());
+        let mut corrections = VecDeque::new();
+        let mut here: BTreeMap<u32, (&String, (bool, bool))> = BTreeMap::new();
+        for (key, flags) in self.known.get(stream).into_iter().flatten() {
+            match self.locate(key)? {
+                (_, g, u) if g == generation && !whole => {
+                    here.insert(u, (key, *flags));
+                }
+                _ => corrections.push_back(s::Change::RemoveEntry(key.clone())),
+            }
+        }
+        let unmoved = modseq.is_some() && field(checkpoint, 0) == Some(generation.to_string()) && field(checkpoint, 2).and_then(|v| v.parse().ok()) == modseq;
+        if !unmoved {
+            let uids: Vec<u32> = here.keys().copied().collect();
+            for set in uids.chunks(500) {
+                let q = set.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+                let there = wire.search_uids(&format!("UID SEARCH UID {q}")).await?;
+                let unread = wire.search_uids(&format!("UID SEARCH UID {q} UNSEEN")).await?;
+                let starred = wire.search_uids(&format!("UID SEARCH UID {q} FLAGGED")).await?;
+                for u in set {
+                    let (key, before) = here[u];
+                    let now = (unread.contains(u), starred.contains(u));
+                    if !there.contains(u) {
+                        corrections.push_back(s::Change::RemoveEntry(key.clone()));
+                    } else if now != before {
+                        corrections.push_back(s::Change::Flags { entry: key.clone(), unread: now.0, starred: now.1 });
+                    }
+                }
+            }
+        }
+        Ok(Plan { incomplete: None, stream: stream.into(), generation, high: 0, modseq, missing: VecDeque::new(), corrections })
+    }
+    /// Mail just come into a Gmail inbox that was put in All Mail from here before: brought back
+    /// somewhere else. The inbox's copy is the one listed now, so All Mail's goes.
+    async fn back_in_inbox(&self, wire: &mut wire::Wire, mids: &[String]) -> Result<Vec<s::Change>> {
+        let Some((all, f)) = self.folders.iter().find(|(_, f)| f.all_mail) else { return Ok(vec![]) };
+        let Some(known) = self.known.get(all).filter(|k| !k.is_empty()) else { return Ok(vec![]) };
+        let keys: Vec<String> = mids.iter().filter(|m| !m.is_empty() && m.is_ascii() && !m.contains(['"', '\\', '\r', '\n'])).map(|m| format!("HEADER Message-ID \"<{m}>\"")).collect();
+        if keys.is_empty() {
+            return Ok(vec![]);
+        }
+        let (generation, _) = wire.examine(&f.name).await?;
+        let mut out = vec![];
+        for set in keys.chunks(8) {
+            let q = set[1..].iter().fold(set[0].clone(), |q, k| format!("OR {k} {q}"));
+            for uid in wire.search_uids(&format!("UID SEARCH {q}")).await? {
+                let key = format!("{all}:{generation}:{uid}");
+                if known.contains_key(&key) {
+                    out.push(s::Change::RemoveEntry(key));
+                }
+            }
+        }
+        Ok(out)
+    }
     fn append_limit(&self) -> Option<u64> {
         // RFC 7889: APPENDLIMIT=N for every folder (a bare APPENDLIMIT means per folder: not read).
         self.caps.iter().find_map(|c| c.strip_prefix("APPENDLIMIT=")).and_then(|v| v.parse().ok())
@@ -586,84 +839,268 @@ impl Imap {
             _ => Ok(()),
         }
     }
+    // Numeric message-sequence windows constrain the number of matches even in folders
+    // whose UIDs have gaps of many millions. No extension or dense UID space is required.
+    async fn inventory_search(&self, state: &mut State, stream: &str, generation: u32, exists: u32) -> Result<(Vec<u32>, Option<s::ProviderFailure>)> {
+        const WINDOW: u32 = 512;
+        let folder = &self.folders[stream].name;
+        let mut found = Vec::new();
+        let mut incomplete = None;
+        for first in (1..=exists).step_by(WINDOW as usize) {
+            let end = first.saturating_add(WINDOW - 1).min(exists);
+            let mut width = WINDOW;
+            let mut lo = first;
+            let mut attempts = 0;
+            loop {
+                let mut hi = lo.saturating_add(width - 1).min(end);
+                stage("IMAP SEARCH inventory", Some(((lo - 1) as usize, exists as usize)));
+                // Twenty probes per normal block, including successful narrowed reads.
+                // Resolve whatever remains by one numeric FETCH, never 512 reconnects.
+                if attempts < 20 {
+                    attempts += 1;
+                    let query = if lo == 1 && hi == exists { "UID SEARCH ALL".to_owned() }
+                        else { format!("UID SEARCH {lo}:{hi} ALL") };
+                    match state.wire.inventory(&query).await.and_then(wire::Reply::uids) {
+                        Ok(ids) if ids.len() == (hi-lo+1) as usize => {
+                            found.extend(ids);
+                            if hi == end { break }
+                            lo = hi + 1;
+                            width = (width * 2).min(WINDOW);
+                            continue;
+                        }
+                        Ok(_) => (),
+                        Err(e) if s::unreadable(&e).is_some() => self.reconnect(state, folder, generation).await?,
+                        Err(e) => return Err(e),
+                    }
+                    if lo < hi {
+                        width = (hi - lo).div_ceil(2);
+                        continue;
+                    }
+                } else {
+                    hi = end;
+                }
+                attempts += 1;
+                stage("IMAP FETCH position", Some(((lo - 1) as usize, exists as usize)));
+                let mut positions = BTreeMap::new();
+                match state.wire.inventory(&format!("FETCH {lo}:{hi} (UID FLAGS)")).await {
+                    Ok(reply) => {
+                        for d in reply.data {
+                            if let Data::Fetch { seq, items } = d && (lo..=hi).contains(&seq.get())
+                                && let Some((uid, _, _)) = mime::flags(items.as_ref()) {
+                                positions.insert(seq.get(), uid);
+                            }
+                        }
+                    }
+                    Err(e) if s::unreadable(&e).is_some() => self.reconnect(state, folder, generation).await?,
+                    Err(e) => return Err(e),
+                }
+                if positions.len() != (hi-lo+1) as usize {
+                    incomplete.get_or_insert_with(|| reply_problem("IMAP SEARCH inventory", "UID"));
+                }
+                found.extend(positions.into_values());
+                if hi == end { break }
+                lo = hi + 1;
+                width = (width * 2).min(WINDOW);
+            }
+        }
+        Ok((found, incomplete))
+    }
+    // Only locally present UIDs need a flag comparison. New headers carry FLAGS themselves.
+    // A UID fence survives expunges (unlike a mailbox sequence number). Commit the actual
+    // corrections and the next fence in the same page; never checkpoint an in-memory plan.
+    async fn flag_page(&self, state: &mut State, r: &s::PullRequest, generation: u32, cursor: Cursor) -> Result<Option<s::ChangePage>> {
+        if cursor.after == u32::MAX { return Ok(None) }
+        if state.flag_scope.as_ref().is_none_or(|(folder, g)| folder != &r.stream || *g != generation) {
+            state.flag_scope = Some((r.stream.clone(), generation));
+            state.flag_uids = self.known.get(&r.stream).into_iter().flatten().filter_map(|(key, _)| {
+                let (_, g, uid) = self.locate(key).ok()?;
+                (g == generation).then_some(uid)
+            }).collect();
+            state.flag_uids.sort_unstable();
+        }
+        let at = state.flag_uids.partition_point(|u| *u <= cursor.after);
+        let end = (at + 512).min(state.flag_uids.len());
+        if at == end { state.flag_scope = None; state.flag_uids.clear(); return Ok(None) }
+        stage("IMAP FETCH stored flags", Some((at, state.flag_uids.len())));
+        let batch = state.flag_uids[at..end].to_vec();
+        let query = format!("UID FETCH {} (UID FLAGS)", uid_set(&batch));
+        let mut flags = BTreeMap::new();
+        match state.wire.inventory(&query).await {
+            Ok(reply) => {
+                for d in reply.data {
+                    if let Data::Fetch { items, .. } = d && let Some((u, unread, starred)) = mime::flags(items.as_ref())
+                        && batch.binary_search(&u).is_ok() {
+                        flags.insert(u, (unread, starred));
+                    }
+                }
+            }
+            Err(e) if s::unreadable(&e).is_some() => self.reconnect(state, &self.folders[&r.stream].name, generation).await?,
+            Err(e) => return Err(e),
+        }
+        let omitted: Vec<_> = batch.iter().copied().filter(|uid| !flags.contains_key(uid)).collect();
+        if !omitted.is_empty() {
+            // Missing FETCH may mean expunged, or an unreadable FLAGS. Verify membership
+            // before applying any correction. At most three extra searches per batch.
+            let scope = format!("UID SEARCH UID {}", uid_set(&omitted));
+            let members = state.wire.inventory(&scope).await?.uids()?;
+            if !members.is_empty() {
+                let unread: std::collections::BTreeSet<_> = state.wire.inventory(&format!("{scope} UNSEEN")).await?.uids()?.into_iter().collect();
+                let starred: std::collections::BTreeSet<_> = state.wire.inventory(&format!("{scope} FLAGGED")).await?.uids()?.into_iter().collect();
+                for u in members.into_iter().filter(|u| omitted.binary_search(u).is_ok()) {
+                    flags.insert(u, (unread.contains(&u), starred.contains(&u)));
+                }
+            }
+        }
+        let mut changes = vec![];
+        for (uid, (unread, starred)) in flags {
+            let entry = format!("{}:{generation}:{uid}", r.stream);
+            if self.known[&r.stream].get(&entry) != Some(&(unread, starred)) {
+                changes.push(s::Change::Flags { entry, unread, starred });
+            }
+        }
+        stage("IMAP FETCH stored flags", Some((end, state.flag_uids.len())));
+        let after = if end == state.flag_uids.len() { state.flag_scope = None; state.flag_uids.clear(); u32::MAX } else { batch[batch.len()-1] };
+        Ok(Some(s::ChangePage { changes, end: s::PageEnd::Window(Cursor { after, ..cursor }.token()) }))
+    }
+    // A missing payload can be an unsolicited FLAGS update (even for a requested UID).
+    // Only a header response identifies the requested data. Keep successful siblings.
+    async fn fetch_headers(&self, state: &mut State, stream: &str, generation: u32, uids: &[u32]) -> Result<BTreeMap<u32, Vec<s::Change>>> {
+        let folder = &self.folders[stream].name;
+        let mut fetched = BTreeMap::new();
+        for window in uids.chunks(8) {
+            let mut pending = vec![window.to_vec()];
+            while let Some(batch) = pending.pop() {
+                let query = format!("UID FETCH {} ({METADATA})", uid_set(&batch));
+                let mut too_large = false;
+                let mut issue;
+                match state.wire.inventory(&query).await {
+                    Ok(reply) => {
+                        issue = reply.first_issue;
+                        for d in reply.data {
+                            let Data::Fetch { items, .. } = d else { continue };
+                            let items = items.as_ref();
+                            let Some((uid, _, _)) = mime::flags(items) else { continue };
+                            if batch.contains(&uid) && items.iter().any(|i| matches!(i, Item::BodyStructure(_)))
+                                && has_header(items) {
+                                let mut changes = mime::header(self.authserv.as_deref(), &self.account, stream, generation, items)?;
+                                for change in &mut changes {
+                                    if let s::Change::Problem { reason, .. } = change {
+                                        let place = match reason.as_str() {
+                                            "headerTooLarge" => "IMAP FETCH HEADER: prefix limit",
+                                            "unreadableHeader" => "IMAP FETCH HEADER: header fields",
+                                            "unreadableStructure" => "IMAP FETCH BODYSTRUCTURE: media type",
+                                            _ => continue,
+                                        };
+                                        reason.push_str(" at ");
+                                        reason.push_str(place);
+                                    }
+                                }
+                                fetched.insert(uid, changes);
+                            }
+                        }
+                    }
+                    Err(e) if s::unreadable(&e).is_some() || matches!(e, Error::Offline | Error::Refused) => {
+                        too_large = matches!(e, Error::Limit);
+                        issue = match e {
+                            Error::Provider(p) => Some(p.reason),
+                            Error::Offline => Some("incomplete response"),
+                            Error::Refused => Some("command refused"),
+                            Error::Protocol => Some("unexpected response"),
+                            _ => None,
+                        };
+                        self.reconnect(state, folder, generation).await?;
+                    }
+                    Err(e) => return Err(e),
+                }
+                let missing: Vec<_> = batch.iter().copied().filter(|u| !fetched.contains_key(u)).collect();
+                if missing.is_empty() { continue }
+                if batch.len() > 1 {
+                    let mid = missing.len().div_ceil(2);
+                    if mid < missing.len() { pending.push(missing[mid..].to_vec()); }
+                    pending.push(missing[..mid].to_vec());
+                    continue;
+                }
+                stage("IMAP FETCH single-message retry", None);
+                let uid = batch[0];
+                let mut partial = None;
+                for fields in ["UID FLAGS INTERNALDATE BODY.PEEK[HEADER]<0.262145>", "UID FLAGS"] {
+                    let reply = match state.wire.inventory(&format!("UID FETCH {uid} ({fields})")).await {
+                        Ok(reply) => reply,
+                        Err(e) if s::unreadable(&e).is_some() || matches!(e, Error::Offline | Error::Refused) => {
+                            self.reconnect(state, folder, generation).await?;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    issue = issue.or(reply.first_issue);
+                    for d in reply.data {
+                        if let Data::Fetch { items, .. } = d && mime::flags(items.as_ref()).is_some_and(|v| v.0 == uid)
+                            && (has_header(items.as_ref()) || fields == "UID FLAGS") {
+                            partial = Some(mime::header(self.authserv.as_deref(), &self.account, stream, generation, items.as_ref())?);
+                            break;
+                        }
+                    }
+                    if partial.is_some() { break }
+                }
+                if partial.is_none() {
+                    // No UID in a FETCH is not evidence of expunge. Only positive SEARCH
+                    // completion with no result establishes absence.
+                    match state.wire.inventory(&format!("UID SEARCH UID {uid}")).await.and_then(wire::Reply::uids) {
+                        Ok(found) if found.is_empty() => continue,
+                        Ok(_) => (),
+                        Err(e) if s::unreadable(&e).is_some() || matches!(e, Error::Refused) => {
+                            self.reconnect(state, folder, generation).await?;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                let id = format!("{stream}:{generation}:{uid}");
+                let kind = issue.unwrap_or(if too_large { "response limit" } else if partial.is_some() { "metadata" } else { "UID or payload missing" });
+                let reason = if too_large { "messageTooLarge" } else { "unreadableMessage" };
+                let reason = format!("{reason} at IMAP FETCH metadata: {kind}");
+                let changes = match partial {
+                    Some(mut changes) => {
+                        changes.retain(|c| !matches!(c, s::Change::Problem { .. }));
+                        changes.push(s::Change::Problem { entry: id, reason });
+                        changes
+                    }
+                    None => {
+                        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+                        s::unreadable_entry(&id, &format!("{id}:t"), now, vec![stream.into()], &reason)
+                    }
+                };
+                fetched.insert(uid, changes);
+            }
+        }
+        Ok(fetched)
+    }
     async fn plan(
         &self,
-        wire: &mut wire::Wire,
+        state: &mut State,
         stream: &str,
         generation: u32,
         exists: u32,
     ) -> Result<Plan> {
-        if exists > 100_000 {
-            return Err(Error::Limit);
-        }
-        let mut ids = BTreeMap::new();
-        if exists != 0 {
-            let all = wire.search_uids("UID SEARCH ALL").await?;
-            for uid in all {
-                ids.insert(uid, (false, false));
-            }
-            if self.known.get(stream).is_some_and(|x| !x.is_empty()) {
-                for (q, which) in [("UID SEARCH UNSEEN", true), ("UID SEARCH FLAGGED", false)] {
-                    for uid in wire.search_uids(q).await? {
-                        let flags = ids.get_mut(&uid).ok_or(Error::InvalidCheckpoint)?;
-                        if which {
-                            flags.0 = true
-                        } else {
-                            flags.1 = true
-                        }
-                    }
-                }
-            }
-        }
-        // A racing arrival/expunge or incomplete inventory cannot prove that a local UID vanished.
+        let (all, mut incomplete) = self.inventory_search(state, stream, generation, exists).await?;
+        let mut ids: std::collections::BTreeSet<_> = all.into_iter().collect();
         if ids.len() != exists as usize {
-            return Err(Error::InvalidCheckpoint);
+            incomplete.get_or_insert_with(|| reply_problem("IMAP SEARCH inventory", "UID count"));
         }
-        let high = ids.last_key_value().map_or(0, |(n, _)| *n);
+        let high = ids.last().copied().unwrap_or(0);
         let mut corrections = vec![];
-        if let Some(old) = self.known.get(stream) {
-            for (key, prior) in old {
-                let (_, g, u) = self.locate(key)?;
-                match if g == generation {
-                    ids.remove(&u)
-                } else {
-                    None
-                } {
-                    Some(now) if now != *prior => corrections.push(s::Change::Flags {
-                        entry: key.clone(),
-                        unread: now.0,
-                        starred: now.1,
-                    }),
-                    Some(_) => (),
-                    None => corrections.push(s::Change::RemoveEntry(key.clone())),
-                }
+        for (key, _) in self.known.get(stream).into_iter().flatten() {
+            let (_, g, uid) = self.locate(key)?;
+            if (g != generation || !ids.remove(&uid)) && incomplete.is_none() {
+                corrections.push(s::Change::RemoveEntry(key.clone()));
             }
         }
-        let mut missing: Vec<u32> = ids.into_keys().rev().collect();
-        if missing.len() > 64 {
-            // UIDs follow the order mail entered the folder, not its age (mail copied in from
-            // elsewhere comes last): newest first by the server's arrival date (INTERNALDATE,
-            // what SORT ARRIVAL uses), one small fetch for the folder.
-            let mut dates = BTreeMap::new();
-            for d in wire.query("UID FETCH 1:* (UID INTERNALDATE)").await?.data {
-                if let Data::Fetch { items, .. } = d {
-                    let mut uid = None;
-                    let mut at = None;
-                    for i in items.as_ref() {
-                        match i {
-                            Item::Uid(n) => uid = Some(n.get()),
-                            Item::InternalDate(t) => at = Some(t.as_ref().timestamp()),
-                            _ => {}
-                        }
-                    }
-                    if let (Some(u), Some(t)) = (uid, at) {
-                        dates.insert(u, t);
-                    }
-                }
-            }
-            missing.sort_by_key(|u| (std::cmp::Reverse(dates.get(u).copied().unwrap_or(i64::MIN)), std::cmp::Reverse(*u)));
+        let mut missing: Vec<u32> = ids.into_iter().rev().collect();
+        if let Some((folder, g, seen)) = state.recent.take() && folder == stream && g == generation {
+            missing.retain(|u| seen.binary_search(u).is_err());
         }
+        if missing.len() > 64 { self.arrival_order(state, stream, generation, &mut missing).await?; }
         Ok(Plan {
+            incomplete,
             stream: stream.into(),
             generation,
             high,
@@ -671,6 +1108,221 @@ impl Imap {
             missing: missing.into(),
             corrections: corrections.into(),
         })
+    }
+    async fn arrival_order(&self, state: &mut State, stream: &str, generation: u32, missing: &mut [u32]) -> Result<()> {
+
+        // UIDs follow the order mail entered the folder, not its age (mail copied in from
+        // elsewhere comes last): newest first by the server's arrival date (INTERNALDATE,
+        // what SORT ARRIVAL uses). Fetch only missing dates, in bounded sets.
+        let mut dates = BTreeMap::new();
+        let mut processed = 0;
+        for window in missing.chunks(512) {
+            let mut pending = vec![window];
+            while let Some(batch) = pending.pop() {
+                stage("IMAP FETCH dates", Some((processed, missing.len())));
+                let reply = match state.wire.inventory(&format!("UID FETCH {} (UID INTERNALDATE)", uid_set(batch))).await {
+                    Ok(reply) => reply,
+                    Err(e) if s::unreadable(&e).is_some() || matches!(e, Error::Refused | Error::Offline) => {
+                        self.reconnect(state, &self.folders[stream].name, generation).await?;
+                        if batch.len() > 1 {
+                            let (left, right) = batch.split_at(batch.len()/2);
+                            pending.extend([right, left]);
+                        } else {
+                            processed += 1;
+                        }
+                        continue; // unknown arrival date sorts last; still fetch its headers
+                    }
+                    Err(e) => return Err(e),
+                };
+                processed += batch.len();
+                for d in reply.data {
+                    if let Data::Fetch { items, .. } = d {
+                        let mut uid = None;
+                        let mut at = None;
+                        for i in items.as_ref() {
+                            match i {
+                                Item::Uid(n) => uid = Some(n.get()),
+                                Item::InternalDate(t) => at = Some(t.as_ref().timestamp()),
+                                _ => {}
+                            }
+                        }
+                        if let (Some(u), Some(t)) = (uid, at) {
+                            dates.insert(u, t);
+                        }
+                    }
+                }
+            }
+        }
+        missing.sort_by_key(|u| (std::cmp::Reverse(dates.get(u).copied().unwrap_or(i64::MIN)), std::cmp::Reverse(*u)));
+
+        Ok(())
+    }
+    // Ask the server for the last three weeks before enumerating a large, cold folder.
+    // Preserve global arrival order within the recent set; leave all older dates to the
+    // paced pass. A restart recovers the same set from transactionally committed entries.
+    async fn recent_plan(&self, state: &mut State, stream: &str, generation: u32, exists: u32) -> Result<Option<Plan>> {
+        if exists <= 512 || state.recent.is_some() || self.known.get(stream).is_some_and(|v| !v.is_empty()) { return Ok(None) }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
+        let query = format!("UID SEARCH SINCE {}", imap_day(now - s::download::RECENT_MS));
+        stage("IMAP SEARCH recent", None);
+        let mut recent = match state.wire.inventory(&query).await.and_then(wire::Reply::uids) {
+            Ok(uids) => uids,
+            Err(e) if s::unreadable(&e).is_some() || matches!(e, Error::Refused) => {
+                self.reconnect(state, &self.folders[stream].name, generation).await?;
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
+        recent.sort_unstable();
+        recent.dedup();
+        if recent.is_empty() || recent.len() >= exists as usize { return Ok(None) }
+        let high = recent.last().copied().unwrap_or(0);
+        state.recent = Some((stream.into(), generation, recent.clone()));
+        self.arrival_order(state, stream, generation, &mut recent).await?;
+        Ok(Some(Plan { incomplete: None, stream: stream.into(), generation, high, modseq: None,
+            missing: recent.into(), corrections: VecDeque::new() }))
+    }
+    async fn pull_window(&self, state: &mut State, r: &s::PullRequest, folder: &Folder) -> Result<s::ChangePage> {
+        stage("IMAP EXAMINE", None);
+        let (generation, exists, modseq) = state.wire.examine_state(&folder.name).await.map_err(|e| at_stage(e, "IMAP EXAMINE", "mailbox state"))?;
+        // All Mail on Gmail mirrors other folders. This client inventories only its known copies.
+        // A head-only check has no HISTORY scope, so it cannot replace the main job's estimate.
+        if !folder.all_mail {
+            let _observed = HISTORY.try_with(|progress| {
+                if state.observed_totals.get(&r.stream) != Some(&(exists as usize)) {
+                    state.observed_totals.insert(r.stream.clone(), exists as usize);
+                    let total = self.folders.keys().map(|stream| {
+                        state.observed_totals.get(stream).copied()
+                            .unwrap_or_else(|| self.known.get(stream).map_or(0, BTreeMap::len))
+                    }).sum();
+                    progress.estimate(total);
+                }
+            });
+        }
+        if r.new_only {
+            // Read arrivals without a date scan of the historical mailbox. A foreground look
+            // is not a full reconciliation: leave the durable suffix pending for unmetered IO.
+            state.plan = None;
+            state.flag_scope = None;
+            state.flag_uids.clear();
+            state.recent = None;
+            let here = self.known.get(&r.stream).map_or(0, |v| v.len());
+            if exists == 0 && here == 0 {
+                return Ok(s::ChangePage { changes: vec![], end: s::PageEnd::Complete(format!("{generation}:0")) });
+            }
+            if r.progress.continuation.is_none() && here == exists as usize
+                && let (Some(m), Some(ck)) = (modseq, r.progress.checkpoint.as_ref())
+                && ck.split(':').next().and_then(|g| g.parse::<u32>().ok()) == Some(generation)
+                && ck.split(':').nth(2).and_then(|s| s.parse::<u64>().ok()) == Some(m) {
+                return Ok(s::ChangePage { changes: vec![], end: s::PageEnd::Complete(ck.clone()) });
+            }
+            let anchor = r.progress.continuation.as_deref().or(r.progress.checkpoint.as_deref())
+                .and_then(|p| p.split_once(':')).and_then(|(g, tail)| {
+                    (g.parse::<u32>().ok()? == generation).then(|| tail.split(':').next()?.parse::<u32>().ok()).flatten()
+                }).unwrap_or(0);
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
+            // While the first pass is incomplete a newer UID may be an old copy, and
+            // a recent arrival may have a lower UID than the last page. Only a completed
+            // snapshot has a high-water mark suitable for the freshness filter.
+            let floor = if r.progress.continuation.is_none() { anchor } else { 0 };
+            let since = imap_day(now - s::download::RECENT_MS);
+            let query = if floor == 0 { format!("UID SEARCH SINCE {since}") }
+                else { format!("UID SEARCH UID {}:* SINCE {since}", floor.saturating_add(1)) };
+            let mut ids = if folder.all_mail { vec![] } else { state.wire.inventory(&query).await?.uids()? };
+            ids.retain(|u| *u > floor && !self.known.get(&r.stream).is_some_and(|m| m.contains_key(&format!("{}:{generation}:{u}", r.stream))));
+            ids.sort_unstable_by(|a,b| b.cmp(a));
+            ids.truncate(r.page_size.min(32));
+            let mut fetched = self.fetch_headers(state, &r.stream, generation, &ids).await?;
+            let changes = ids.iter().filter_map(|u| fetched.remove(u)).flatten().collect();
+            // A policy-only page must not discard a committed flag scan.
+            let cursor = r.progress.continuation.as_deref().filter(|s| s.contains(":f:"))
+                .and_then(|s| Cursor::parse(s).ok()).filter(|c| c.generation == generation)
+                .map_or_else(|| format!("{generation}:{anchor}:0"), Cursor::token);
+            return Ok(s::ChangePage { changes, end: s::PageEnd::Window(cursor) });
+        }
+        // Round 12: the folder's own counts (EXISTS, UNSEEN) when a new plan has mail to fetch.
+        let saved = r.progress.continuation.as_deref().filter(|s| *s != "retry").map(Cursor::parse).transpose()?;
+        let mut cursor = saved.filter(|c| c.generation == generation)
+            .unwrap_or(Cursor { generation, high: 0, next: 0, watermark: 0, after: 0 });
+        if cursor.after == 0 { cursor.watermark = modseq.unwrap_or(0); }
+        let mut provider = None;
+        let mut p = match state.plan.take() {
+            Some(p) if p.stream == r.stream && p.generation == generation => p,
+            Some(_) => return Err(Error::InvalidCheckpoint),
+            None => {
+                let quick = match (modseq, r.progress.checkpoint.as_deref()) {
+                    _ if folder.all_mail => Some(self.all_mail_plan(&mut state.wire, &r.stream, generation, modseq, &r.progress).await?),
+                    (Some(m), Some(ck)) if r.progress.continuation.is_none() => self.quick_plan(&mut state.wire, &r.stream, generation, exists, m, ck).await?,
+                    _ if r.progress.checkpoint.is_none() && r.progress.continuation.is_none() => self.recent_plan(state, &r.stream, generation, exists).await?,
+                    _ => None,
+                };
+                let mut fresh = match quick {
+                    Some(p) => p,
+                    None => {
+                        if modseq.is_some() && r.progress.checkpoint.is_some() && std::env::var_os("INBOX_LOG").is_some() {
+                            eprintln!("source-imap: folder read whole (CONDSTORE/QRESYNC couldn't say what changed)");
+                        }
+                        if let Some(page) = self.flag_page(state, r, generation, cursor).await? {
+                            return Ok(page);
+                        }
+                        self.plan(state, &r.stream, generation, exists).await?
+                    }
+                };
+                state.planned_headers = fresh.missing.len();
+                fresh.modseq = if cursor.after != 0 { (cursor.watermark != 0).then_some(cursor.watermark) } else { modseq };
+                if state.recent.is_none() && !fresh.missing.is_empty()
+                    && let Some(unread) = state.wire.unseen_count(&folder.name).await?
+                {
+                    provider = Some(s::Change::ProviderCount { collection: r.stream.clone(), total: u64::from(exists), unread: u64::from(unread), conversations: false });
+                }
+                fresh
+            }
+        };
+        // On a new connection, reconstruct remaining work from the entries committed with the cursor.
+        // A continuation in an older UIDVALIDITY cannot skip a UID in the new generation.
+        let limit = r.page_size.min(64);
+        let mut changes = p
+            .corrections
+            .drain(..limit.min(p.corrections.len()))
+            .collect::<Vec<_>>();
+        let counted = provider.is_some();
+        changes.extend(provider);
+        stage("IMAP FETCH metadata", Some((state.planned_headers.saturating_sub(p.missing.len()), state.planned_headers)));
+        let uids: Vec<_> = p
+            .missing
+            .drain(..p.missing.len().min(limit - (changes.len() - usize::from(counted))))
+            .collect();
+        if !uids.is_empty() {
+            let mut fetched = self.fetch_headers(state, &r.stream, generation, &uids).await?;
+            let mids: Vec<String> = match folder.role {
+                s::Role::Inbox => fetched.values().flatten().filter_map(|c| if let s::Change::MailHeaders { headers, .. } = c { Some(headers.mid.clone()) } else { None }).collect(),
+                _ => vec![],
+            };
+            for uid in uids {
+                if let Some(group) = fetched.remove(&uid) {
+                    changes.extend(group);
+                }
+            }
+            changes.extend(self.back_in_inbox(&mut state.wire, &mids).await?);
+        }
+        let end = if !p.missing.is_empty() || !p.corrections.is_empty() {
+            let next = p.missing.front().copied().unwrap_or(0);
+            let token = if cursor.after != 0 {
+                Cursor { high: p.high, next, ..cursor }.token()
+            } else { format!("{}:{}:{next}", p.generation, p.high) };
+            state.plan = Some(p);
+            s::PageEnd::Window(token)
+        } else if state.recent.is_some() {
+            s::PageEnd::Window(format!("{}:{}:0", p.generation, p.high))
+        } else if let Some(issue) = p.incomplete {
+            s::PageEnd::Deferred(issue)
+        } else {
+            s::PageEnd::Complete(match p.modseq {
+                Some(m) => format!("{}:{}:{m}", p.generation, p.high),
+                None => format!("{}:{}", p.generation, p.high),
+            })
+        };
+        Ok(s::ChangePage { changes, end })
     }
 }
 impl s::Source for Imap {
@@ -716,189 +1368,25 @@ impl s::Source for Imap {
             }
             let mut state = self.state.lock().await;
             let folder = self.folders.get(&r.stream).ok_or(Error::Gone)?;
-            let (generation, exists, modseq) = state.wire.examine_state(&folder.name).await?;
-            // Round 12: the folder's own counts (EXISTS, UNSEEN) when a new plan has mail to fetch.
-            let mut provider = None;
-            let mut p = match state.plan.take() {
-                Some(p) if p.stream == r.stream && p.generation == generation && !r.new_only => p,
-                Some(p) if p.stream == r.stream && p.generation == generation && r.new_only => {
-                    let mut p = p;
-                    let high = self.known_high(&r.stream, generation);
-                    p.missing.retain(|u| *u > high);
-                    p
-                }
-                Some(_) => return Err(Error::InvalidCheckpoint),
-                None => {
-                    let quick = match (modseq, r.progress.checkpoint.as_deref()) {
-                        (Some(m), Some(ck)) => self.quick_plan(&mut state.wire, &r.stream, generation, exists, m, ck).await?,
-                        _ => None,
-                    };
-                    let mut fresh = match quick {
-                        Some(p) => p,
-                        None => {
-                            if modseq.is_some() && r.progress.checkpoint.is_some() && std::env::var_os("INBOX_LOG").is_some() {
-                                eprintln!("source-imap: folder read whole (CONDSTORE/QRESYNC couldn't say what changed)");
-                            }
-                            self.plan(&mut state.wire, &r.stream, generation, exists).await?
-                        }
-                    };
-                    fresh.modseq = modseq;
-                    // New mail only: above the newest UID here (UIDs only grow in a generation).
-                    if r.new_only {
-                        let high = self.known_high(&r.stream, generation);
-                        fresh.missing.retain(|u| *u > high);
-                    }
-                    if !fresh.missing.is_empty()
-                        && let Ok(unseen) = state.wire.search_uids("UID SEARCH UNSEEN").await
-                    {
-                        provider = Some(s::Change::ProviderCount { collection: r.stream.clone(), total: u64::from(exists), unread: unseen.len() as u64, conversations: false });
-                    }
-                    if let Some(saved) = r.progress.continuation.as_deref() {
-                        let fields = saved
-                            .split(':')
-                            .map(str::parse::<u32>)
-                            .collect::<std::result::Result<Vec<_>, _>>()
-                            .map_err(|_| Error::InvalidCheckpoint)?;
-                        let [old, high, next] = fields.as_slice() else {
-                            return Err(Error::InvalidCheckpoint);
-                        };
-                        if next > high {
-                            return Err(Error::InvalidCheckpoint);
-                        }
-                        // The plan is newest first by arrival date whatever the saved position:
-                        // mail that came meanwhile goes first, the rest resumes where it was.
-                        let _ = (old, next);
-                    }
-                    fresh
-                }
-            };
-            // On a new connection, reconstruct remaining work from the entries committed with the cursor.
-            // A continuation in an older UIDVALIDITY cannot skip a UID in the new generation.
-            let limit = r.page_size.min(64);
-            let mut changes = p
-                .corrections
-                .drain(..limit.min(p.corrections.len()))
-                .collect::<Vec<_>>();
-            let counted = provider.is_some();
-            changes.extend(provider);
-            let uids: Vec<_> = p
-                .missing
-                .drain(..p.missing.len().min(limit - (changes.len() - usize::from(counted))))
-                .collect();
-            if !uids.is_empty() {
-                let seq = uids
-                    .iter()
-                    .map(u32::to_string)
-                    .collect::<Vec<_>>()
-                    .join(",");
-                let mut fetched = BTreeMap::new();
-                // Round 12: a batch whose answer can't be read (a literal that lies about its
-                // size, a reply cut or never ended) costs a new connection, then each message
-                // is asked for alone below; only the account's or the network's own failure
-                // stops the page.
-                let batch = match state
-                    .wire
-                    .query(&format!(
-                        "UID FETCH {seq} (UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER])"
-                    ))
-                    .await
-                {
-                    Ok(r) => r.data,
-                    Err(e) if s::unreadable(&e).is_some() || matches!(e, Error::Offline) => {
-                        if std::env::var_os("INBOX_LOG").is_some() {
-                            eprintln!("source-imap: a batch of {} couldn't be read ({e}): each alone", uids.len());
-                        }
-                        self.reconnect(&mut state, &folder.name, generation).await?;
-                        vec![]
-                    }
-                    Err(e) => return Err(e),
-                };
-                for d in batch {
-                    if let Data::Fetch { items, .. } = d
-                        && let Some((uid, _, _)) = mime::flags(items.as_ref())
-                        && uids.contains(&uid)
-                        && items
-                            .as_ref()
-                            .iter()
-                            .any(|i| matches!(i, Item::BodyStructure(_)))
-                        && let Ok(v) = mime::header(self.authserv.as_deref(), &self.account, &r.stream, generation, items.as_ref()) {
-                            fetched.insert(uid, v);
-                        }
-                }
-                // A message whose response could not be read is asked for alone, first without
-                // its structure, then with flags only; it is listed with a typed reason rather
-                // than failing its neighbours. One the server no longer has is left to the next
-                // inventory.
-                for uid in uids.iter().copied().filter(|u| !fetched.contains_key(u)).collect::<Vec<_>>() {
-                    // Round 12: an answer that couldn't be read at all, for every way of asking:
-                    // the message is listed as one that couldn't be read (not left out).
-                    // Round 12 (wire fuzz): a date the parser can't read fails its whole line, so
-                    // the message is asked for once more without INTERNALDATE (its date then comes
-                    // from its Date header).
-                    const WAYS: [&str; 4] = ["UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER]", "UID FLAGS RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER]", "UID FLAGS RFC822.SIZE BODY.PEEK[HEADER]", "UID FLAGS RFC822.SIZE"];
-                    let mut way = 0;
-                    while way < WAYS.len() {
-                        let items = WAYS[way];
-                        way += 1;
-                        let reply = match state.wire.query(&format!("UID FETCH {uid} ({items})")).await {
-                            Ok(r) => r,
-                            Err(e) if s::unreadable(&e).is_some() || matches!(e, Error::Offline) => {
-                                // Round 12 (wire fuzz: a literal longer than what follows, or one
-                                // that never ends, cost 30 s for every way of asking with the
-                                // header): after a wait that ran out, only flags and size (no
-                                // literal to wait for).
-                                if matches!(e, Error::Offline) {
-                                    way = way.max(WAYS.len() - 1);
-                                }
-                                self.reconnect(&mut state, &folder.name, generation).await?;
-                                continue;
-                            }
-                            Err(e) => return Err(e),
-                        };
-                        let got = reply.data.into_iter().find_map(|d| match d {
-                            Data::Fetch { items, .. } if mime::flags(items.as_ref()).is_some_and(|(n, _, _)| n == uid) => {
-                                mime::header(self.authserv.as_deref(), &self.account, &r.stream, generation, items.as_ref()).ok()
-                            }
-                            _ => None,
-                        });
-                        if let Some(mut v) = got {
-                            if !items.contains("HEADER") {
-                                v.retain(|c| !matches!(c, s::Change::Problem { .. }));
-                                v.push(s::Change::Problem { entry: format!("{}:{generation}:{uid}", r.stream), reason: "unreadableMessage".into() });
-                            }
-                            fetched.insert(uid, v);
-                            break;
-                        }
-                        // Nothing of it could be read (a line no parser reads, a FETCH without
-                        // its UID or with another, or no answer): try less.
-                    }
-                    // Round 12 (wire fuzz: answers without the UID, with another UID, or a date no
-                    // parser reads were left out with the sync complete, and missed again on every
-                    // sync). The UID is in the folder's own list: one that still can't be read is
-                    // listed as such and read again on a schedule; one the server no longer has
-                    // goes at that reading or the next inventory.
-                    if let std::collections::btree_map::Entry::Vacant(v) = fetched.entry(uid) {
-                        let key = format!("{}:{generation}:{uid}", r.stream);
-                        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
-                        v.insert(s::unreadable_entry(&key, &format!("{key}:t"), now, vec![r.stream.clone()], "unreadableMessage"));
-                    }
-                }
-                for group in fetched.into_values().rev() {
-                    changes.extend(group);
-                }
+            let estimate = || HISTORY.try_with(|p| p.snapshot().estimate).ok().flatten();
+            let before = estimate();
+            let mut result = self.pull_window(&mut state, &r, folder).await;
+            if let Ok(page) = &mut result && let Some(total) = estimate().filter(|n| Some(*n) != before) {
+                page.changes.push(s::Change::Estimate { messages: total as u64 });
             }
-            let end = if !p.missing.is_empty() || !p.corrections.is_empty() {
-                let next = p.missing.front().copied().unwrap_or(0);
-                let token = format!("{}:{}:{next}", p.generation, p.high);
-                state.plan = Some(p);
-                s::PageEnd::More(token)
-            } else {
-                s::PageEnd::Complete(match p.modseq {
-                    Some(m) => format!("{}:{}:{m}", p.generation, p.high),
-                    None => format!("{}:{}", p.generation, p.high),
-                })
+            let problem = match result {
+                Err(Error::Provider(p)) if p.at().is_some_and(|at| at.starts_with("IMAP ")) => p,
+                Err(Error::Protocol) => reply_problem("IMAP inventory", "unexpected response"),
+                Err(Error::Refused) => s::ProviderFailure { kind: s::FailureKind::Refused, reason: "serverRefused", ..reply_problem("IMAP inventory", "command refused") },
+                Err(Error::Limit) => s::ProviderFailure { kind: s::FailureKind::Limit, reason: "responseLimit", ..reply_problem("IMAP inventory", "response limit") },
+                other => return other,
             };
-            Ok(s::ChangePage { changes, end })
+            state.plan = None;
+            state.flag_scope = None;
+            state.flag_uids.clear();
+            state.recent = None;
+            self.replace_wire(&mut state).await?;
+            Ok(s::ChangePage { changes: vec![], end: s::PageEnd::Deferred(problem) })
         })
     }
     fn hydrate<'a>(
@@ -1075,28 +1563,49 @@ impl s::Source for Imap {
     }
     fn find_mail<'a>(&'a self, mid: &'a str, box_id: &'a str) -> s::Call<'a, Option<s::FoundMail>> {
         Box::pin(async move {
+            // Preserve the command that failed in Directory, without retaining any server
+            // text, mailbox name or Message-ID. The user-facing fault stays InvalidResponse.
+            let at = |domain| move |e| match e {
+                Error::Protocol => Error::Provider(s::ProviderFailure {
+                    domain, ..s::ProviderFailure::local(s::FailureKind::InvalidResponse, "invalidResponse")
+                }),
+                other => other,
+            };
             let f = self.folders.get(box_id).ok_or(Error::Gone)?;
             let mid = inbox_mail::bare_id(mid).ok_or(Error::Protocol)?;
             let mut st = self.state.lock().await;
-            let (g, _) = st.wire.examine(&f.name).await?;
-            let ids = st
-                .wire
-                .search_uids(&format!("UID SEARCH HEADER Message-ID \"<{mid}>\""))
-                .await?;
+            let (g, exists) = st.wire.examine(&f.name).await.map_err(at("client at IMAP EXAMINE"))?;
+            // HEADER search is a substring match. The bare form also finds an ID
+            // stored without brackets; verify the decoded value before trusting it.
+            let ids = match st.wire.message_id_uids(mid).await {
+                Ok(ids) => ids,
+                Err(e @ Error::Provider(_)) => Self::recent_message_ids(&mut st.wire, exists, mid, e).await?,
+                Err(e) => return Err(at("client at IMAP SEARCH Message-ID")(e)),
+            };
             if ids.len() > 2 {
                 return Err(Error::Uncertain);
             }
             let mut found = None;
             for uid in ids {
-                for d in st.wire.query(&format!("UID FETCH {uid} (UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER])")).await?.data{
-            if let Data::Fetch{items,..}=d && mime::flags(items.as_ref()).is_some_and(|v|v.0==uid){
-                let changes=mime::header(self.authserv.as_deref(), &self.account,box_id,g,items.as_ref())?;
-                if changes.iter().any(|c|matches!(c,s::Change::MailHeaders{headers,..} if inbox_mail::bare_id(&headers.mid)==Some(mid))) {
-                    if found.is_some(){return Err(Error::Uncertain)}let (entry,thread)=changes.iter().find_map(|c|if let s::Change::Entry(e)=c{Some((e.key.clone(),e.conversation.clone()))}else{None}).ok_or(Error::Protocol)?;
-                    found=Some(s::FoundMail{entry,thread,changes})
+                let cmd = format!("UID FETCH {uid} (UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER]<0.262145>)");
+                let reply = st.wire.query(&cmd).await.map_err(at("client at IMAP FETCH Message-ID"))?;
+                let mut verified = false;
+                for data in reply.data {
+                    let Data::Fetch { items, .. } = data else { continue };
+                    if !mime::flags(items.as_ref()).is_some_and(|v| v.0 == uid)
+                        || !items.as_ref().iter().any(|i| matches!(i, Item::BodyExt { section: Some(Section::Header(None)), data, .. } if data.0.is_some())) { continue; }
+                    let changes = mime::header(self.authserv.as_deref(), &self.account, box_id, g, items.as_ref()).map_err(at("client at IMAP FETCH Message-ID"))?;
+                    verified = true;
+                    if changes.iter().any(|c| matches!(c, s::Change::MailHeaders { headers, .. } if inbox_mail::bare_id(&headers.mid) == Some(mid))) {
+                        if found.is_some() { return Err(Error::Uncertain); }
+                        let (entry, thread) = changes.iter().find_map(|c| match c {
+                            s::Change::Entry(e) => Some((e.key.clone(), e.conversation.clone())),
+                            _ => None,
+                        }).ok_or(Error::Protocol)?;
+                        found = Some(s::FoundMail { entry, thread, changes });
+                    }
                 }
-            }
-        }
+                if !verified { return Err(at("client at IMAP FETCH Message-ID")(Error::Protocol)); }
             }
             Ok(found)
         })
@@ -1158,6 +1667,10 @@ impl s::Source for Imap {
         Box::pin(async move {
             let key = q.collection.clone().ok_or(Error::Unsupported)?;
             let f = self.folders.get(&key).ok_or(Error::Gone)?;
+            // What it finds there is in the account's other folders, or isn't listed at all.
+            if f.all_mail {
+                return Err(Error::Unsupported);
+            }
             let quote = |v: &str| -> Result<String> {
                 if v.is_empty() || !v.is_ascii() || v.chars().any(char::is_control) {
                     return Err(Error::Unsupported);
@@ -1241,15 +1754,25 @@ impl s::Source for Imap {
                 return Err(Error::Gone);
             }
             let stream = entry.rsplitn(3, ':').nth(2).ok_or(Error::Protocol)?;
-            let reply = st.wire.query(&format!("UID FETCH {uid} (UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER])")).await?;
-            for d in reply.data {
-                if let Data::Fetch { items, .. } = d
-                    && mime::flags(items.as_ref()).is_some_and(|v| v.0 == uid)
-                {
-                    let mut c = vec![s::Change::RemoveEntry(entry.to_owned())];
-                    c.extend(mime::header(self.authserv.as_deref(), &self.account, stream, g, items.as_ref())?);
-                    return Ok(c);
+            let mut result = self.fetch_headers(&mut st, stream, g, &[uid]).await?;
+            if let Some(mut changes) = result.remove(&uid) {
+                for c in &changes {
+                    if let s::Change::Problem { reason, .. } = c
+                        && let Some((code, place)) = reason.split_once(" at ")
+                        && code != "headerTooLarge"
+                    {
+                        let domain = s::ProviderFailure::shape(place).domain;
+                        let (kind, code) = match code {
+                            "messageTooLarge" => (s::FailureKind::Limit, "messageTooLarge"),
+                            "unreadableHeader" => (s::FailureKind::InvalidResponse, "unreadableHeader"),
+                            "unreadableStructure" => (s::FailureKind::InvalidResponse, "unreadableStructure"),
+                            _ => (s::FailureKind::InvalidResponse, "unreadableMessage"),
+                        };
+                        return Err(Error::Provider(s::ProviderFailure { domain, ..s::ProviderFailure::local(kind, code) }));
+                    }
                 }
+                changes.insert(0, s::Change::RemoveEntry(entry.to_owned()));
+                return Ok(changes);
             }
             Err(Error::Gone)
         })

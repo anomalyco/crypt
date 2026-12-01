@@ -12,6 +12,9 @@ pub use api::*;
 /// The test-only environment readers (inbox-source), for the app.
 pub use inbox_source::{lab_var, lab_var_os};
 pub use inbox_store::private_folder;
+pub use source_gmail::oauth::client_callback;
+#[cfg(target_os = "linux")]
+pub use source_imap::secrets::{enable_file_credentials, has_secret_service};
 /// Whether this build has the test mode (the `lab` feature): test profiles, loopback servers,
 /// file credentials and the INBOX_TEST_* switches. The release is built without it.
 pub const LAB: bool = cfg!(feature = "lab");

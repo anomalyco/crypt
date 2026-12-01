@@ -32,6 +32,9 @@ const EVERY: Duration = Duration::from_secs(2);
 const DRAFT_WAIT: Duration = Duration::from_secs(8);
 /// The draft as last typed, beside the profile, written only by the panic hook.
 const UNSAVED: &str = "unsaved-draft.json";
+/// A place kept longer ago than this (a night, a day away) comes back as the inbox's top: the
+/// mailbox, conversation and scroll of yesterday are history by now. A draft still comes back.
+const STALE_MS: i64 = 8 * 60 * 60 * 1000;
 
 /// Where the restore is.
 #[derive(Default, Debug)]
@@ -87,7 +90,7 @@ pub(super) fn keep(s: &mut App, tx: &mut Tx) {
     match s.native.kept_at.map(|t| t + EVERY) {
         Some(due) if at < due => tx.wake_after(due - at),
         _ => {
-            s.save_session(&now);
+            s.save_session(&super::Session { place: now.clone(), at_ms: Some(crate::compose::now_ms()) });
             s.native.kept = now;
             s.native.kept_at = Some(at);
         }
@@ -123,14 +126,21 @@ pub(super) fn write_unsaved() -> bool {
     false
 }
 
-/// At launch, before the first list: the mailbox the person left, and a draft a crash kept.
-pub(crate) fn begin(s: &mut App, saved: Option<Place>) {
+/// At launch, before the first list: the mailbox the person left, and a draft a crash kept. A
+/// place kept a night ago or more opens the inbox at its top instead (only its draft comes back),
+/// as Superhuman opens on Important.
+pub(crate) fn begin(s: &mut App, saved: Option<super::Session>) {
     let unsaved = s.profile_path().join(UNSAVED);
     if let Ok(bytes) = std::fs::read(&unsaved) {
         let _removed = std::fs::remove_file(&unsaved);
         s.native.unsaved = serde_json::from_slice::<Draft>(&bytes).ok();
     }
-    let Some(saved) = saved else { return };
+    let Some(super::Session { place: saved, at_ms }) = saved else { return };
+    let stale = at_ms.is_some_and(|at| crate::compose::now_ms().saturating_sub(at) > STALE_MS);
+    if std::env::var_os("INBOX_METRICS").is_some() && at_ms.is_some() {
+        eprintln!("inbox: the place was kept {} min ago{}", at_ms.map_or(0, |at| crate::compose::now_ms().saturating_sub(at) / 60_000), if stale { ": the inbox at its top" } else { "" });
+    }
+    let saved = if stale { Place { draft: saved.draft, ..Place::default() } } else { saved };
     if let Some(scope) = s.mail.scope_of_place(&saved.mailbox).filter(|sc| *sc != inbox_core::MailScope::Inboxes) {
         s.step(Event::SetScope(scope));
     }

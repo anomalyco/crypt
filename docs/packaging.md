@@ -14,6 +14,34 @@ the run’s commit; no ref input selects another one. All three modes use the sa
 workflow run number as their build number (including CFBundleVersion); dev and
 check use `0.0.0-dev-<run number>`. Dispatch a fresh run rather than rerunning a job.
 
+### Headless Linux server
+
+On Linux with systemd, replace the hostname with your HTTPS proxy’s name:
+
+```sh
+curl -fsSL https://anoma.ly/crypt/install | sh -s -- --server --host mail.example.com
+```
+
+Open the printed one-use link within five minutes and press **Connect**. Continue to mail, or set a password for **inbox**. Bookmark the password setup page to return to it from the same browser. The installer never prints the password. It installs only `inboxctl` (also the service process), the browser assets and a restarting user unit. It asks logind to enable lingering without a prompt; if system policy refuses, the one-line error gives the administrator command. Crypt never needs to run as root.
+
+Without `--host`, Enter accepts this machine’s tailnet DNS name, or loopback if none is detected. A named host needs an existing HTTPS reverse proxy (including a Tailscale Serve proxy for a tailnet name), forwarding WebSockets and preserving Host and overwriting X-Forwarded-Proto. The backend stays on loopback; its actual port is in `inboxctl service status`. For loopback, use an SSH local forward on that port. The installer does not issue certificates, publish DNS, open public ports or replace existing proxy routes.
+
+In a terminal questions use `/dev/tty`; on a headless machine without a keyring, Enter accepts owner-only files. With `--yes`, accept the same defaults without a terminal. Without a terminal or `--yes`, choose `--file-credentials` or `--keyring-only` when there is no keyring. Rerun to upgrade: previous answers, allowed hosts, mail, password and browser sessions are kept. If no browser has connected, the installer prints a fresh link. Run with `--uninstall` to remove the service and executable but keep mail and settings. Lingering belongs to the user and is left alone.
+
+**Credential storage:** only the server installer offers files. A locked keyring or a denied write does not select files. Crypt stores each account
+credential under a generated handle in `profile/credential-files` (0700), in an atomic 0600
+file. These are plaintext: processes running as this user, root and anyone reading an unencrypted
+backup can read them. Use a dedicated Unix account and encrypted storage/backups, or use an
+unlocked Secret Service. Systemd credentials are provisioned before a service starts; they do
+not provide writable per-account slots for a browser add or token rotation. A session kernel
+keyring does not retain the credentials across a reboot. Protect or exclude this directory in backups; do not share the profile.
+If a Secret Service becomes available later, it takes precedence: sign the account in again to
+put its credential there; removal clears the local item. Files and tokens are never mesh data.
+
+The local MCP client can run `~/.local/bin/inboxctl mcp` on this Linux server (or use
+`--profile PATH mcp` for a chosen profile); use stdio over SSH from another computer.
+There is no public MCP endpoint. See [client authentication and sign-in](api.md#account-credentials-from-a-client).
+
 ### Cutting a production release
 
 1. Raise `[package].version` in `apps/desktop/Cargo.toml` to a new X.Y.Z (update
@@ -34,19 +62,19 @@ check use `0.0.0-dev-<run number>`. Dispatch a fresh run rather than rerunning a
    frontmatter or Icon/Media/Links directives. Signed downloads are
    served by the release service. If dev moved, test the new candidate first.
 
-**Homepage links** (302 redirects, available after the first stable publish):
+**Homepage links** (302 redirects; Mac beta downloads become available after the first stable publish):
 
-| Platform | Latest stable |
+| Platform | Download |
 | --- | --- |
 | macOS, Apple silicon | https://anoma.ly/release/crypt/desktop/stable/macos-arm64-dmg |
 | macOS, Intel | https://anoma.ly/release/crypt/desktop/stable/macos-x64-dmg |
-| Windows x64 | https://anoma.ly/release/crypt/desktop/stable/windows-x64-setup |
-| Linux x64 | https://anoma.ly/release/crypt/desktop/stable/linux-x64-appimage |
-| Linux arm64 | https://anoma.ly/release/crypt/desktop/stable/linux-arm64-appimage |
+| Windows x64 (dev) | https://anoma.ly/release/crypt/desktop/dev/windows-x64-setup |
+| Linux x64 (dev) | https://anoma.ly/release/crypt/desktop/dev/linux-x64-appimage |
+| Linux arm64 (dev) | https://anoma.ly/release/crypt/desktop/dev/linux-arm64-appimage |
 
 On Linux the corresponding `linux-{x64,arm64}-deb` targets install with the system
 package manager. For a user-owned, self-updating installation, download
-https://anoma.ly/release/crypt/desktop/stable/linux-install and run it with Bash.
+https://anoma.ly/release/crypt/desktop/dev/linux-install and run `CRYPT_CHANNEL=dev bash install-crypt.sh`.
 It needs curl, jq, xxd, flock, OpenSSL with Ed25519 support and squashfs-tools. It writes
 `~/.local/bin/inbox` and an install receipt. Windows also has a portable ZIP at
 `windows-x64`. Append `/info` to a download link for its size, version and SHA-256.
@@ -87,8 +115,8 @@ every included platform, signs and verifies the digest map, uploads the targets,
 each immutable file back and checks its hash, then changes the feed in one operation.
 On check the same job stops after local signature verification. Missing signing values
 omit the affected platforms from dev/check and are listed in the run summary; a
-configured signer or verification that fails blocks the run. Stable requires all
-platforms. Every platform needs Crypt’s feed signature: without the shared feed key
+configured signer or verification that fails blocks the run. Stable still requires all
+platforms to pass; during the Mac beta it publishes only the two Mac DMGs, their update ZIPs and signed metadata. Every platform needs Crypt’s feed signature: without the shared feed key
 or its role there are no eligible downloads. The final tag job alone has
 `contents: write`, no environment and no OIDC. Its built-in token does not trigger
 tag-push workflows; do not substitute a PAT.
@@ -160,7 +188,7 @@ What each system asks a person, by path:
   protected your PC" › More info › Run anyway. No UAC, no firewall prompt while the service
   listens on loopback only.
 - **Linux:** nothing to answer. The app needs Vulkan (the installer names the packages when
-  `libvulkan.so.1` is missing) and a Secret Service such as gnome-keyring for passwords. The
+  `libvulkan.so.1` is missing) and normally uses a Secret Service such as gnome-keyring for passwords. For a machine without a desktop, see [Headless Linux server](#headless-linux-server). The
   `.deb` and `.rpm` install system-wide without the service; the AppImage needs squashfs-tools.
 
 None of these builds updates itself: the updater requires the signed release. Running the
@@ -262,7 +290,7 @@ What the app does as a Mac app (`apps/desktop/src/native/`, and `crates/inbox-ma
 | A1 | Install the build and open Crypt from the Dock or Finder. | No keychain question. His mail in the list. The sidebar's foot says it's syncing, then nothing (up to date) within a minute or two. | A keychain question: note its exact words, choose **Always Allow** with the Mac's password, and write it down here (it means an item's access list doesn't name the signed app). An empty Inbox, or "Signing in didn't finish": stop and send the line. | ☐ pass ☐ fail |
 | A2 | Crypt › About Crypt. | "Version 0.1.0 (<build>)" with the build installed, then "·" and the commit. | An older build: quit and reinstall. | ☐ pass ☐ fail |
 | A3 | Settings (⌘,): his account, then **Google clients**. | His account by its address. One client, "Google project <number>", used by his account: the old configuration file, adopted into the keychain. | No client, or the account says it needs a client: stop; the adoption didn't happen (send the log, `INBOX_METRICS=1` from Terminal). | ☐ pass ☐ fail |
-| A4 | **Google clients › Add a client…**: paste the Client ID and the Client secret of his Desktop app client, then Add client. | The client in the list under its name, no keychain question. | A sentence under a field: it says which (malformed ID, wrong secret, the Gmail API off). Fix it in Google Cloud and paste again. | ☐ pass ☐ fail |
+| A4 | **Add account**, his Gmail address, **Other ways to connect › Use your own Google client**: drop or paste his Desktop app client, then Continue, and Esc without signing in. | The client in the list under its name, no keychain question. | A sentence under a field: it says which (malformed ID, wrong secret, the Gmail API off). Fix it in Google Cloud and paste again. | ☐ pass ☐ fail |
 | A5 | **Add account** › Google, choose the pasted client, sign in in the browser with the second address. | "Continue in your browser", then back in Crypt the second account in the sidebar and its mail downloading. | "Access blocked" in the browser: the client's consent screen is in testing; add the address as a test user, then try again. | ☐ pass ☐ fail |
 | A6 | Quit Crypt (⌘Q). In Terminal: `CTL=/Applications/Crypt.app/Contents/Helpers/inboxctl; P="$HOME/Library/Application Support/ly.anoma.inbox/profile"`, then `"$CTL" --profile "$P" directory | grep kind=google` (each line starts with the account's name: use those for A and B), then `"$CTL" --profile "$P" mail send-check A B` and `"$CTL" --profile "$P" mail send-check B A`. (One account alone: `mail send-check A A`, to its own address.) | Each prints `action_id=N state=checking`, `state=confirmed`, then `action_id=N state=checked sent_match=true inbox_match=true conversation_match=true`, exit 0; `directory` then shows `can_send=true` for both. | "Crypt (or another inboxctl) has this profile open. Quit Crypt (⌘Q), then run this again.": quit and run it again. `fail …`, a `false`, or `can_send=false`: stop and send the output (engine-notes-r9.md, "Ryan's two accounts"). | ☐ pass ☐ fail |
 | A7 | Open Crypt. ⌘N from A to B, a subject and a line, ⌘↩. | "Sending" with Undo for ten seconds, then it's in A's Sent and in B's Inbox within a minute. | Still "Waiting to send" after two minutes: note the line's reason. | ☐ pass ☐ fail |
@@ -528,7 +556,7 @@ On macOS, the app also has to be a release build without `lab`, running inside a
 
 **Options:** `inbox --version` prints the version, commit, profile schema and whether this binary may open the real profile. `inbox --help` lists the options. Any option the app doesn't take exits 64 before anything starts. Rune's tooling options and `--html-batch` are taken as before.
 
-`inboxctl` never had a default profile: every command needs `--profile PATH`.
+Released `inboxctl` defaults to the same user data folder as the app. Development/lab helpers still require `--profile PATH`; on macOS the release helper must also satisfy its own Developer ID requirement. An implicit profile refuses test overrides, test databases and redirected profile directories. An explicit `--profile PATH` still uses the existing copy, fixture and credential guards.
 
 ## The release has no test mode (the `lab` feature)
 

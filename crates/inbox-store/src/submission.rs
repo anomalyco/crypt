@@ -10,7 +10,15 @@ pub struct Payload {
     pub from: String,
     pub name: String,
 }
-#[derive(Clone, Debug)]
+/// Stored in the existing integer append_copy column: old false means unobserved,
+/// old true means this client files a copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SentFiling {
+    Observe = 0,
+    Append = 1,
+    Provider = 2,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SmtpSettings {
     pub host: String,
     pub port: u16,
@@ -18,7 +26,7 @@ pub struct SmtpSettings {
     pub user: String,
     pub credential: Option<String>,
     pub sent: String,
-    pub append: bool,
+    pub filing: SentFiling,
 }
 pub(crate) fn json<T: serde::Serialize>(v: &T) -> Result<String> {
     serde_json::to_string(v).map_err(|_| Error::Invalid("invalid compose data"))
@@ -304,7 +312,7 @@ impl Store {
         headers(&self.db, a, e, h)
     }
     /// `hold_ms`: how long it can still be taken back (10 s for the person's own; 0 for the
-    /// send check Inbox runs by itself, which nobody takes back).
+    /// explicit developer send check).
     #[allow(clippy::too_many_arguments, reason = "the frozen message's own parts")]
     pub fn hold(
         &mut self,
@@ -400,39 +408,14 @@ impl Store {
             name,
         })
     }
-    /// Round 12: file a Sent copy of what this account sends (the send check found the server
-    /// keeps none) or not.
-    pub fn set_smtp_append(&self, a: &str, append: bool) -> Result<()> {
-        self.db.execute("UPDATE smtp_settings SET append_copy=?2 WHERE a=?1", params![a, append])?;
+    /// Keep the result of a real send, scoped to the current SMTP configuration.
+    /// save_smtp cannot replace that configuration while a send or filing is pending.
+    pub fn learned_filing(&self, op: i64, filing: SentFiling) -> Result<()> {
+        self.db.execute("UPDATE smtp_settings SET append_copy=?2 WHERE a=(SELECT a FROM submission WHERE id=?1 AND check_to IS NULL AND json_extract(draft,'$.action') IS NOT 'DeliveryDiagnostic') AND append_copy=0", params![op, filing as i64])?;
         Ok(())
     }
     pub fn smtp(&self, a: &str) -> Result<Option<SmtpSettings>> {
-        Ok(self.db.query_row("SELECT host,port,starttls,username,credential,sent,append_copy FROM smtp_settings WHERE a=?1",[a],|r|Ok(SmtpSettings{host:r.get(0)?,port:r.get(1)?,starttls:r.get(2)?,user:r.get(3)?,credential:r.get(4)?,sent:r.get(5)?,append:r.get(6)?})).optional()?)
-    }
-    /// Round 13 (provider facts): the account's send check has passed (and not been reset since).
-    pub fn send_verified(&self, a: &str) -> Result<bool> {
-        Ok(self.db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='send_verified')", [], |r| r.get::<_, bool>(0))?
-            && self.db.query_row("SELECT EXISTS(SELECT 1 FROM send_verified WHERE a=?1)", [a], |r| r.get(0))?)
-    }
-    pub fn send_enabled(&self, a: &str) -> Result<bool> {
-        if !self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='send_verified')",
-            [],
-            |r| r.get::<_, bool>(0),
-        )? {
-            return Ok(false);
-        }
-
-        // A marked fixture sends without the check, unless a test asks for the real gate
-        // (INBOX_TEST_SEND_GATE=1: rehearsing what a person's profile does).
-        let fixture = self.fixture()? && inbox_source::lab_var_os!("INBOX_TEST_SEND_GATE").is_none();
-        Ok(self.transport_ready(a)?
-            && (fixture
-                || self.db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM send_verified WHERE a=?1)",
-                    [a],
-                    |r| r.get(0),
-                )?))
+        Ok(self.db.query_row("SELECT host,port,starttls,username,credential,sent,append_copy FROM smtp_settings WHERE a=?1",[a],|r|Ok(SmtpSettings{host:r.get(0)?,port:r.get(1)?,starttls:r.get(2)?,user:r.get(3)?,credential:r.get(4)?,sent:r.get(5)?,filing:match r.get::<_, i64>(6)? { 1 => SentFiling::Append, 2 => SentFiling::Provider, _ => SentFiling::Observe }})).optional()?)
     }
     pub fn transport_ready(&self, a: &str) -> Result<bool> {
         Ok(self.own_address(a)?.is_some()
@@ -476,25 +459,27 @@ impl Store {
             .optional()?
             .ok_or(Error::Invalid("unique mailbox role required"))
     }
+    /// A server need not advertise a Sent folder. The authenticated SMTP
+    /// transport is still usable; resolve a later folder assignment at filing time.
+    pub fn imap_sent_box(&self, a: &str) -> Result<String> {
+        Ok(self.db.query_row("SELECT CASE WHEN count(*)=1 THEN min(id) ELSE '' END FROM collections WHERE a=?1 AND role='sent'", [a], |row| row.get(0))?)
+    }
     pub fn sent_box(&self, a: &str) -> Result<String> {
         if let Some(c) = self.smtp(a)? {
-            Ok(c.sent)
+            if c.sent.is_empty() { self.imap_sent_box(a) } else { Ok(c.sent) }
         } else {
             self.collection_role(a, "sent")
         }
     }
     /// A hold never lasts more than 10 s; one due further ahead means the clock was set back,
     /// so it is due now rather than after the jump.
-    /// `person` false: the person's own held messages wait (the account's send check hasn't
-    /// passed yet); a check's own message, and what is already on its way, still go.
-    pub fn next_submission(&self, a: &str, now: i64, person: bool) -> Result<Option<i64>> {
-        Ok(self.db.query_row("SELECT id FROM submission WHERE a=?1 AND ((state='held' AND (due<=?2 OR due>?2+10000) AND (?3 OR check_to IS NOT NULL)) OR state='uncertain' OR filing IN ('pending','uncertain')) ORDER BY id LIMIT 1",params![a,now,person],|r|r.get(0)).optional()?)
+    pub fn next_submission(&self, a: &str, now: i64) -> Result<Option<i64>> {
+        Ok(self.db.query_row("SELECT id FROM submission WHERE a=?1 AND ((state='held' AND (due<=?2 OR due>?2+10000)) OR state='uncertain' OR filing IN ('deciding','pending','uncertain')) ORDER BY state!='held',id LIMIT 1",params![a,now],|r|r.get(0)).optional()?)
     }
-    /// As next_submission: `person` false leaves the person's own held messages out.
-    pub fn next_hold(&self, a: &str, person: bool) -> Result<Option<i64>> {
+    pub fn next_hold(&self, a: &str) -> Result<Option<i64>> {
         Ok(self.db.query_row(
-            "SELECT min(due) FROM submission WHERE a=?1 AND state='held' AND (?2 OR check_to IS NOT NULL)",
-            params![a, person],
+            "SELECT min(due) FROM submission WHERE a=?1 AND state='held'",
+            [a],
             |r| r.get(0),
         )?)
     }
@@ -569,7 +554,7 @@ impl Store {
                 starred: false,
                 to: f.to.iter().filter_map(addr).collect(),
                 cc: f.cc.iter().filter_map(addr).collect(),
-                collections: vec![sent.into()],
+                collections: if sent.is_empty() { vec![] } else { vec![sent.into()] },
                 // Round 13: its files too, so the row says "with attachments" from the moment
                 // the provider takes it, not only once the synced copy replaces this one (they
                 // can't be fetched from here: the synced copy's can).
@@ -692,7 +677,7 @@ impl Store {
                 c.user,
                 c.credential,
                 c.sent,
-                c.append
+                c.filing as i64
             ],
         )?;
         if let Some(h) = &c.credential {
@@ -706,7 +691,6 @@ impl Store {
                 params![h, o.host, fixture],
             )?;
         }
-        invalidate_check(&tx, a)?;
         Self::publish(&tx, true)?;
         tx.commit()?;
         Ok(())
@@ -731,7 +715,7 @@ impl Store {
 
 impl Store {
     pub fn sends_pending(&self, a: &str) -> Result<bool> {
-        Ok(self.db.query_row("SELECT EXISTS(SELECT 1 FROM submission WHERE a=?1 AND (state IN ('held','submitting','uncertain') OR filing IN ('pending','filing','uncertain')))",[a],|r|r.get(0))?)
+        Ok(self.db.query_row("SELECT EXISTS(SELECT 1 FROM submission WHERE a=?1 AND (state IN ('held','submitting','uncertain') OR filing IN ('deciding','pending','filing','uncertain')))",[a],|r|r.get(0))?)
     }
     pub fn checked_root(&self, a: &str, b: &str) -> Result<Payload> {
         let id=self.db.query_row("SELECT id FROM submission WHERE a=?1 AND check_to=?2 AND confirmed AND NOT reply AND state='accepted' ORDER BY id DESC LIMIT 1",params![a,b],|r|r.get(0)).optional()?.ok_or(Error::Invalid("no confirmed check for these accounts"))?;
@@ -739,11 +723,7 @@ impl Store {
     }
     pub fn confirm_check(&mut self, id: i64) -> Result<()> {
         let tx = self.db.transaction()?;
-        if tx.execute("UPDATE submission SET confirmed=1 WHERE id=?1 AND state='accepted' AND check_to IS NOT NULL AND id>coalesce((SELECT last_id FROM send_check_floor f WHERE f.a=submission.a),0)",[id])?!=1{return Err(Error::Invalid("invalid send check"))}
-        tx.execute(
-            "INSERT OR IGNORE INTO send_verified SELECT a FROM submission WHERE id=?1",
-            [id],
-        )?;
+        if tx.execute("UPDATE submission SET confirmed=1 WHERE id=?1 AND state='accepted' AND check_to IS NOT NULL",[id])?!=1{return Err(Error::Invalid("invalid send check"))}
         Self::publish(&tx, true)?;
         tx.commit()?;
         Ok(())
@@ -761,7 +741,6 @@ impl Store {
             )?;
         }
         tx.execute("UPDATE submission SET state=CASE state WHEN 'held' THEN 'canceled' ELSE 'uncertain' END WHERE a=?1 AND state IN ('held','submitting')",[a])?;
-        invalidate_check(tx, a)?;
         Ok(())
     }
 }
@@ -886,12 +865,6 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
-}
-
-fn invalidate_check(tx: &rusqlite::Transaction<'_>, a: &str) -> Result<()> {
-    tx.execute("DELETE FROM send_verified WHERE a=?1", [a])?;
-    tx.execute("INSERT OR REPLACE INTO send_check_floor SELECT ?1,coalesce(max(id),0) FROM submission WHERE a=?1",[a])?;
-    Ok(())
 }
 
 const OUT_COLUMNS: &str =
@@ -1109,7 +1082,7 @@ impl Store {
     /// Round 12: a check's message still held or scheduled (the app quit inside its hold)
     /// canceled: a check never sends later on its own. How many.
     pub fn cancel_held_checks(&self) -> Result<usize> {
-        Ok(self.db.execute("UPDATE submission SET state='canceled' WHERE state IN ('held','scheduled') AND check_to IS NOT NULL", [])?)
+        Ok(self.db.execute("UPDATE submission SET state='canceled' WHERE state IN ('held','scheduled') AND (check_to IS NOT NULL OR json_extract(draft,'$.action')='DeliveryDiagnostic')", [])?)
     }
     /// Round 12: every check's test messages stored here and not in Trash, by account: the
     /// sender's copy by the ID the provider answered; received copies by the Message-ID sent

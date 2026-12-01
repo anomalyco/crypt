@@ -248,6 +248,13 @@ impl Guard {
         }
     }
 
+    pub(crate) fn credential_transport(&self, host: &Host, headers: &HeaderMap) -> bool {
+        match host {
+            Host::Loopback(_) => !forwarded(headers) && !headers.contains_key("x-forwarded-proto"),
+            _ => self.secure(host, headers),
+        }
+    }
+
     /// Whether the request's Origin is its own: exactly one, naming the scheme and authority it
     /// arrived at. Missing is not ok. A browser sends it with anything that changes state, so an
     /// Origin naming another site is that site's page using this visitor's cookies.

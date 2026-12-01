@@ -1,0 +1,398 @@
+//! Shared definitions for named desktop controls. Dispatch owns input validation,
+//! authorization, explicit confirmations and response redaction before returning mail data.
+use super::Tier;
+use serde_json::Value;
+
+pub(super) struct Spec {
+    pub group: &'static str,
+    pub name: &'static str,
+    pub description: &'static str,
+    pub tier: Tier,
+    pub confirm: bool,
+    pub schema: Value,
+    pub action: Action,
+}
+
+pub(super) enum Action {
+    /// Converts validated named arguments to the existing engine Command wire form.
+    Engine(fn(&Value) -> Value),
+    /// A bounded, fixed method/path selected by this definition; no caller-supplied URLs.
+    Route(fn(&Value) -> (&'static str, String, Value)),
+    /// Read or set one validated local choice, using the desktop value as its default.
+    Preference {
+        key: &'static str,
+        default: Value,
+        write: bool,
+    },
+    /// Read one account from Directory, including its history inventory.
+    Account,
+    AgentList,
+    Views,
+    AttachmentBytes,
+    MoveGoogleAccount,
+    /// A fixed native UI action on the open desktop (OS dialogs keep their own consent).
+    Desktop,
+}
+
+/// A JSON Schema object; required keys and property types are validated before dispatch.
+pub(super) fn object(properties: Value, required: &[&str]) -> Value {
+    serde_json::json!({"type":"object", "properties":properties, "required":required, "additionalProperties":false})
+}
+
+use super::tools::{CallError, Caller, fault_words, ok, refusal};
+use super::{Agents, ask};
+use super::{account_controls, mail_controls, preference_controls, setup_controls};
+use crate::http::Served;
+use inbox_api::{Answer, Command};
+use serde_json::json;
+use std::sync::OnceLock;
+
+pub(super) fn commands() -> &'static [Spec] {
+    static COMMANDS: OnceLock<Vec<Spec>> = OnceLock::new();
+    COMMANDS.get_or_init(|| {
+        let mut all = preference_controls::commands();
+        all.extend(setup_controls::commands());
+        all.extend(account_controls::commands());
+        all.extend(mail_controls::commands());
+        all.extend(super::native_controls::commands());
+        all.extend(additional());
+        all
+    })
+}
+
+/// Small adapters for settings already implemented by the engine or the native navigator.
+fn additional() -> Vec<Spec> {
+    let spec = |group, name, description, tier, confirm, schema, action| Spec { group, name, description, tier, confirm, schema, action };
+    let empty = || object(json!({}), &[]);
+    let id = || json!({"type":"string","minLength":1,"maxLength":512});
+    let pins = json!({"type":"array","maxItems":256,"uniqueItems":true,"items":id()});
+    vec![
+        spec(
+            "Accounts",
+            "list_sign_in_clients",
+            "List configured Google clients and Microsoft registrations with their public IDs.",
+            Tier::Read,
+            false,
+            empty(),
+            Action::Engine(|_| json!("SignInClients")),
+        ),
+        spec(
+            "Mail",
+            "list_outgoing",
+            "List this account's outgoing operations, including held and scheduled messages.",
+            Tier::Read,
+            false,
+            object(json!({"account":id()}), &["account"]),
+            Action::Engine(|a| json!({"ListOutgoing":a["account"]})),
+        ),
+        spec(
+            "Mail",
+            "cancel_scheduled_send",
+            "Cancel an outstanding scheduled send and keep its draft.",
+            Tier::Organize,
+            false,
+            object(json!({"operation":{"type":"integer","minimum":1}}), &["operation"]),
+            Action::Engine(|a| json!({"CancelSend":a["operation"]})),
+        ),
+        spec(
+            "Mail",
+            "browse_files",
+            "Browse message attachments across a mailbox. Omit scope to search all mail.",
+            Tier::Read,
+            false,
+            object(
+                json!({"scope":id(),"text":{"type":"string","maxLength":1024},"cursor":id(),"limit":{"type":"integer","minimum":1,"maximum":200}}),
+                &[],
+            ),
+            Action::Engine(
+                |a| json!({"Files":{"scope":a["scope"].as_str().unwrap_or(""),"text":a["text"].as_str().unwrap_or(""),"conversation":null,"after":a["cursor"],"limit":a["limit"].as_u64().unwrap_or(100)}}),
+            ),
+        ),
+        spec(
+            "Views",
+            "list_views",
+            "List the active desktop layout, built-in tabs, saved search tabs and pinned mailboxes.",
+            Tier::Read,
+            false,
+            empty(),
+            Action::Views,
+        ),
+        spec(
+            "Views",
+            "get_pinned_labels",
+            "Read the ordered mailbox IDs pinned to the tab strip.",
+            Tier::Read,
+            false,
+            empty(),
+            Action::Preference { key: "pinned_labels", default: json!([]), write: false },
+        ),
+        spec(
+            "Views",
+            "set_pinned_labels",
+            "Replace the ordered pinned mailboxes, using IDs from list_mailboxes.",
+            Tier::Manage,
+            true,
+            object(json!({"value":pins}), &["value"]),
+            Action::Preference { key: "pinned_labels", default: json!([]), write: true },
+        ),
+        spec(
+            "Views",
+            "open_split",
+            "Show a saved search in the open desktop. Its id comes from list_views.",
+            Tier::Manage,
+            false,
+            object(json!({"id":id()}), &["id"]),
+            Action::Desktop,
+        ),
+        spec(
+            "Mail",
+            "read_attachment",
+            "Read attachment bytes as base64, up to 96 KiB per call. Continue with next_offset until null. Supply the account, conversation, message and part from the file listing.",
+            Tier::Read,
+            false,
+            object(
+                json!({"account":id(),"conversation":id(),"message":id(),"part":id(),"offset":{"type":"integer","minimum":0}}),
+                &["account", "conversation", "message", "part"],
+            ),
+            Action::AttachmentBytes,
+        ),
+        spec(
+            "Rules",
+            "parse_rule",
+            "Interpret a rule sentence using the configured OpenCode connection; returns a proposal for review.",
+            Tier::Manage,
+            false,
+            object(json!({"sentence":{"type":"string","minLength":1,"maxLength":4096}}), &["sentence"]),
+            Action::Engine(|a| json!({"ReadRule":a["sentence"]})),
+        ),
+        spec(
+            "Accounts",
+            "move_google_account",
+            "Start changing a Google account to another configured OAuth client. Open the returned link, then use sign_in_status.",
+            Tier::Manage,
+            false,
+            object(json!({"account":id(),"client":id()}), &["account", "client"]),
+            Action::MoveGoogleAccount,
+        ),
+        spec(
+            "Accounts",
+            "set_imap_identity",
+            "Set the sending name and address for an IMAP account.",
+            Tier::Manage,
+            false,
+            object(json!({"account":id(),"address":id(),"name":id()}), &["account", "address", "name"]),
+            Action::Engine(|a| json!({"SetImapIdentity":{"account":a["account"],"identity":{"name":a["name"],"address":a["address"]}}})),
+        ),
+        spec(
+            "Servers",
+            "list_nearby_servers",
+            "List nearby server offers and pairing status without codes or invitations.",
+            Tier::Read,
+            false,
+            empty(),
+            Action::Route(|_| ("GET", "/api/mesh/offers".into(), Value::Null)),
+        ),
+        spec(
+            "Servers",
+            "set_preferred_server",
+            "Choose this account's preferred server, or restore automatic selection with null.",
+            Tier::Manage,
+            false,
+            object(
+                json!({"account":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,127}$"},"server":{"type":["string","null"],"pattern":"^s_[0-9a-f]{16}$"}}),
+                &["account", "server"],
+            ),
+            Action::Route(|a| {
+                ("PUT", format!("/api/mesh/accounts/{}/prefer", a["account"].as_str().unwrap_or_default()), json!({"server":a["server"]}))
+            }),
+        ),
+    ]
+}
+
+pub(super) fn definition(spec: &Spec) -> Value {
+    let mut schema = spec.schema.clone();
+    if spec.confirm {
+        schema["properties"]["confirm"] = json!({"type":"boolean","const":true,"description":"Explicitly confirm this destructive change."});
+        if let Some(fields) = schema["required"].as_array_mut()
+            && !fields.iter().any(|v| v == "confirm")
+        {
+            fields.push(json!("confirm"));
+        }
+    }
+    json!({
+        "name":spec.name, "title":spec.name.replace('_'," "), "description":spec.description,
+        "x-crypt-group":spec.group, "x-crypt-tier":spec.tier, "inputSchema":schema,
+        "annotations":{"readOnlyHint":spec.tier == Tier::Read, "destructiveHint":spec.confirm}
+    })
+}
+
+/// The anchored formats used in our published schemas. An unknown format fails closed.
+fn valid_pattern(text: &str, pattern: &str) -> bool {
+    let hex = |s: &str| s.len() == 16 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    match pattern {
+        "^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,127}$" | "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$" => {
+            let punctuation = if pattern.contains(':') { "_.:@-" } else { "_-" };
+            text.len() <= 128
+                && text.starts_with(|c: char| c.is_ascii_alphanumeric())
+                && text.chars().all(|c| c.is_ascii_alphanumeric() || punctuation.contains(c))
+        }
+        "^s_[0-9a-f]{16}$" => text.strip_prefix("s_").is_some_and(hex),
+        "^[0-9a-f]{16}$" => hex(text),
+        "^s[1-9][0-9]{0,17}$" => {
+            text.strip_prefix('s').is_some_and(|n| (1..=18).contains(&n.len()) && !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit()))
+        }
+        r"^[^\s@]+@[^\s@]+$" => {
+            text.split_once('@').is_some_and(|(a, b)| !a.is_empty() && !b.is_empty() && !b.contains('@') && !text.contains(char::is_whitespace))
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn matches_schema(value: &Value, schema: &Value) -> bool {
+    let kind = |name: &str| match name {
+        "null" => value.is_null(),
+        "string" => value.is_string(),
+        "array" => value.is_array(),
+        "integer" => value.is_i64() || value.is_u64(),
+        "boolean" => value.is_boolean(),
+        "number" => value.is_number(),
+        "object" => value.is_object(),
+        _ => false,
+    };
+    if schema.get("const").is_some_and(|v| v != value)
+        || schema["enum"].as_array().is_some_and(|vs| !vs.contains(value))
+        || schema["type"].as_str().is_some_and(|t| !kind(t))
+        || schema["type"].as_array().is_some_and(|ts| !ts.iter().any(|t| t.as_str().is_some_and(kind)))
+        || schema["oneOf"].as_array().is_some_and(|ss| ss.iter().filter(|s| matches_schema(value, s)).count() != 1)
+        || schema["anyOf"].as_array().is_some_and(|ss| !ss.iter().any(|s| matches_schema(value, s)))
+    {
+        return false;
+    }
+    let size = |n: usize, min: &str, max: &str| n as u64 >= schema[min].as_u64().unwrap_or(0) && n as u64 <= schema[max].as_u64().unwrap_or(u64::MAX);
+    if let Some(text) = value.as_str() {
+        return size(text.chars().count(), "minLength", "maxLength") && schema["pattern"].as_str().is_none_or(|p| valid_pattern(text, p));
+    }
+    if let Some(n) = value.as_f64() {
+        return n >= schema["minimum"].as_f64().unwrap_or(f64::NEG_INFINITY) && n <= schema["maximum"].as_f64().unwrap_or(f64::INFINITY);
+    }
+    if let Some(items) = value.as_array() {
+        return size(items.len(), "minItems", "maxItems")
+            && (schema["uniqueItems"] != true || !items.iter().enumerate().any(|(i, v)| items[..i].contains(v)))
+            && items.iter().all(|i| matches_schema(i, &schema["items"]));
+    }
+    if let Some(map) = value.as_object() {
+        return size(map.len(), "minProperties", "maxProperties")
+            && schema["required"].as_array().is_none_or(|keys| keys.iter().all(|k| k.as_str().is_some_and(|k| map.contains_key(k))))
+            && map.iter().all(|(key, value)| {
+                if let Some(rule) = schema["properties"].get(key) {
+                    matches_schema(value, rule)
+                } else {
+                    schema["additionalProperties"] != false && matches_schema(value, &schema["additionalProperties"])
+                }
+            });
+    }
+    true
+}
+
+pub(super) async fn call(served: &Served, agents: &Agents, caller: &Caller, spec: &Spec, arguments: &Value) -> Result<Value, CallError> {
+    if !agents.clients.allows(&caller.client, spec.tier) {
+        return Ok(super::setup::denied(caller, spec.tier));
+    }
+    if spec.confirm && arguments["confirm"] != true {
+        return Ok(refusal("Set confirm to true to make this change. Nothing was changed."));
+    }
+    if !matches_schema(arguments, &definition(spec)["inputSchema"]) {
+        return Err(CallError::Invalid(format!("Invalid arguments for {}; see its input schema.", spec.name)));
+    }
+    match &spec.action {
+        Action::Preference { key, default, write } => {
+            let result =
+                if *write { agents.preferences.update(&json!({*key: arguments["value"]}), false).await } else { agents.preferences.snapshot().await };
+            Ok(match result {
+                Ok(snapshot) => ok(json!({"value":snapshot["values"].get(*key).unwrap_or(default), "revision":snapshot["revision"]})),
+                Err(why) => refusal(why),
+            })
+        }
+        Action::Account => {
+            let answer = match ask(served, Command::Directory).await {
+                Ok(Answer::Directory(page)) => {
+                    page.accounts.into_iter().find(|a| a.info.id == arguments["account"].as_str().unwrap_or_default()).map(|account| {
+                        let boxes = page.boxes.into_iter().filter(|b| b.account == account.info.id).collect::<Vec<_>>();
+                        let mut value = json!(account);
+                        value["boxes"] = json!(boxes);
+                        value
+                    })
+                }
+                Err(e) => return Ok(refusal(fault_words(&e))),
+                _ => return Ok(refusal("Crypt couldn't read this account.")),
+            };
+            Ok(match answer {
+                Some(mut value) => {
+                    super::tiers::scrub(&mut value);
+                    ok(value)
+                }
+                None => refusal("No account with that id."),
+            })
+        }
+        Action::Desktop => match agents.desktop.request(spec.name, arguments).await {
+            Ok(value) => Ok(ok(value)),
+            Err(why) => Ok(refusal(why)),
+        },
+        Action::MoveGoogleAccount => {
+            let account = arguments["account"].as_str().unwrap_or_default().to_owned();
+            let client = arguments["client"].as_str().unwrap_or_default().to_owned();
+            super::signin::begin(served, Command::MoveGoogleAccount { account: account.clone(), client, paste: false }, "google", account).await
+        }
+        Action::AttachmentBytes => read_attachment(served, arguments).await,
+        Action::Views => Ok(match agents.preferences.snapshot().await {
+            Ok(snapshot) => ok(
+                json!({"layout":"column","tabs":["important","feed","other"],"selected_tab":snapshot["values"]["tab"],"splits":snapshot["values"].get("splits").cloned().unwrap_or_else(|| json!([])),"pinned_labels":snapshot["values"].get("pinned_labels").cloned().unwrap_or_else(|| json!([]))}),
+            ),
+            Err(why) => refusal(why),
+        }),
+        Action::AgentList => Ok(ok(json!({"clients":agents.clients.list()}))),
+        Action::Engine(build) => {
+            let shape = build(arguments);
+            super::setup::run_command(served, agents, caller, &json!({"command":shape,"confirm":arguments["confirm"]})).await
+        }
+        Action::Route(build) => {
+            let (method, path, body) = build(arguments);
+            super::setup::service(served, agents, caller, &json!({"method":method,"path":path,"body":body,"confirm":arguments["confirm"]})).await
+        }
+    }
+}
+
+async fn read_attachment(served: &Served, args: &Value) -> Result<Value, CallError> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let text = |key: &str| args[key].as_str().unwrap_or_default().to_owned();
+    let cmd = Command::Attachment {
+        key: inbox_api::Key { account: text("account"), id: text("conversation") },
+        message: text("message"),
+        part: text("part"),
+    };
+    let file = match ask(served, cmd).await {
+        Ok(Answer::Attachment(file)) => file,
+        Err(fault) => return Ok(refusal(fault_words(&fault))),
+        _ => return Ok(refusal("Crypt couldn't read this attachment.")),
+    };
+    let offset = args["offset"].as_u64().unwrap_or(0);
+    // The engine selected this cache file from a message part; the caller never names a path.
+    let read = tokio::task::spawn_blocking(move || -> std::io::Result<Value> {
+        let mut source = std::fs::File::open(file.path)?;
+        let size = source.metadata()?.len();
+        if offset > size {
+            return Err(std::io::Error::other("Offset exceeds the attachment length."));
+        }
+        source.seek(SeekFrom::Start(offset))?;
+        let mut chunk = Vec::new();
+        source.take(96 * 1024).read_to_end(&mut chunk)?;
+        let end = offset + chunk.len() as u64;
+        Ok(json!({"name":file.name,"mime":file.mime,"size":size,"bytes":STANDARD.encode(chunk),"next_offset":(end<size).then_some(end)}))
+    })
+    .await;
+    Ok(match read {
+        Ok(Ok(value)) => ok(value),
+        _ => refusal("Couldn't read this part at that offset."),
+    })
+}

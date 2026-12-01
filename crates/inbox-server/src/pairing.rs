@@ -44,7 +44,7 @@ impl Pairing {
     /// A new code, live for five minutes from `now`; at a hundred live codes the oldest goes.
     /// `basis` is taken before the asker is checked, so a code asked for as its device is signed
     /// out, or as the password changes, makes no session.
-    pub fn issue(&self, now: Instant, basis: Basis) -> Code {
+    pub fn issue(&self, now: Instant, mut basis: Basis, setup: bool) -> Code {
         let mut bytes = [0u8; 16];
         let code = match SystemRandom::new().fill(&mut bytes) {
             Ok(()) => base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes),
@@ -52,6 +52,7 @@ impl Pairing {
             // by `well_formed`, so nothing can redeem one.
             Err(_) => String::new(),
         };
+        if setup { basis.setup = Some(setup_digest(&code)); }
         let mut live = self.live.lock().unwrap_or_else(|p| p.into_inner());
         live.retain(|l| now.saturating_duration_since(l.issued) < LIVE);
         if !code.is_empty() {
@@ -93,6 +94,10 @@ impl Pairing {
     pub fn forget(&self, devices: &[DeviceId]) {
         self.live.lock().unwrap_or_else(|p| p.into_inner()).retain(|l| l.basis.by().is_none_or(|by| !devices.iter().any(|d| d == by)));
     }
+}
+
+pub(crate) fn setup_digest(code: &str) -> String {
+    crate::auth::hex(ring::digest::digest(&ring::digest::SHA256, code.as_bytes()).as_ref())
 }
 
 /// Whether `code` looks like one of ours: 22 characters of base64url without padding, which is

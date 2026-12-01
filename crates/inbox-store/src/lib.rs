@@ -775,6 +775,15 @@ impl Store {
                 tx.execute("INSERT INTO checkpoints(a,stream,continuation) VALUES(?1,?2,?3) ON CONFLICT(a,stream) DO UPDATE SET continuation=excluded.continuation WHERE continuation IS NOT excluded.continuation",[a,stream,&p])?;
                 false
             }
+            s::PageEnd::Window(cursor) => {
+                let receipt = format!("partial:{cursor}");
+                tx.execute("INSERT INTO checkpoints VALUES(?1,?2,?3,?4) ON CONFLICT(a,stream) DO UPDATE SET checkpoint=excluded.checkpoint,continuation=excluded.continuation", params![a,stream,receipt,cursor])?;
+                false
+            }
+            s::PageEnd::Deferred(problem) => {
+                tx.execute("INSERT INTO checkpoints VALUES(?1,?2,?3,'retry') ON CONFLICT(a,stream) DO UPDATE SET checkpoint=excluded.checkpoint,continuation=coalesce(continuation,'retry')", params![a,stream,problem.reason_at()])?;
+                false
+            }
             s::PageEnd::Complete(p) => {
                 // The same place again (a look that found nothing): not written, so not a change.
                 tx.execute("INSERT INTO checkpoints VALUES(?1,?2,?3,NULL) ON CONFLICT(a,stream) DO UPDATE SET checkpoint=excluded.checkpoint,continuation=NULL WHERE checkpoint IS NOT excluded.checkpoint OR continuation IS NOT NULL",[a,stream,&p])?;
@@ -892,7 +901,10 @@ impl Store {
                     tx.execute(problems::PROBLEM_TABLE, [])?;
                     tx.execute("INSERT INTO entry_problem(a,entry,reason) SELECT a,id,?3 FROM entries WHERE a=?1 AND id=?2 ON CONFLICT(a,entry) DO UPDATE SET reason=excluded.reason", params![a, entry, reason])?;
                     // Round 12: a message that couldn't be read is read again on a schedule.
-                    if s::UNREADABLE.contains(&reason.as_str()) {
+                    let retry = reason.split_once(" at IMAP ").map_or_else(|| s::UNREADABLE.contains(&reason.as_str()), |(code, _)| {
+                        s::UNREADABLE.contains(&code) || matches!(code, "unreadableStructure" | "unreadableHeader")
+                    });
+                    if retry {
                         tx.execute("UPDATE entry_problem SET next_ms=coalesce(next_ms,CAST((julianday('now')-2440587.5)*86400000 AS INTEGER)+60000) WHERE a=?1 AND entry=?2", params![a, entry])?;
                     }
                 }
@@ -980,8 +992,15 @@ fn insert_entry(tx: &Transaction<'_>, a: &str, m: &s::Entry) -> Result<()> {
 
 fn register_collections(tx: &Transaction<'_>, d: &s::Discovery) -> Result<usize> {
     let mut updated = 0;
+    let assigned = roles::assigned(tx, &d.account)?;
     for b in &d.collections {
-        let role = role_code(b.role);
+        // As the person's (or a suggestion's) assignments have it, so that a server which names a
+        // folder otherwise changes nothing each time it is listed.
+        let role = match assigned.iter().find(|(_, id)| *id == b.key) {
+            Some((role, _)) if b.role != s::Role::Inbox => role.as_str(),
+            _ if assigned.iter().any(|(role, _)| role == role_code(b.role)) => "custom",
+            _ => role_code(b.role),
+        };
         updated+=tx.execute("INSERT INTO collections VALUES(?1,?2,?3,?4) ON CONFLICT(a,id) DO UPDATE SET name=excluded.name,role=excluded.role WHERE collections.name!=excluded.name OR collections.role!=excluded.role",
                 params![d.account,b.key,b.name,role])?;
     }

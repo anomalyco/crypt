@@ -4,6 +4,7 @@
 pub mod aside;
 pub mod places;
 pub mod splits;
+pub mod turn;
 pub mod zen;
 
 use rune::{Cx, El, Titlebar, Tx, col};
@@ -57,20 +58,23 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let width = width - safe[1] - safe[3];
     theme::frame::set_touch(cx.hover_none());
     theme::frame::set_width(zen::arrange(s, width).main);
+    // Full screen leaves no traffic lights over the content (Rune's inset is 0 then); a debug
+    // build can draw it headless (INBOX_TEST_FULL_SCREEN).
+    theme::frame::set_lights(!cfg!(target_os = "macos") || (cx.titlebar_inset() > 0.0 && !test_full_screen()));
     // The traffic lights have a strip of their own over the band's row of controls; a short
     // window's band is one row with them in its middle.
     let (head, top) = zen::head(height);
     theme::frame::set_body(height - head);
     let strip = if top < 20.0 { head } else { theme::LIGHTS } * zoom;
     cx.set_titlebar(Titlebar::new(strip).traffic_lights(18.0, ((strip - 14.0) / 2.0).round()));
-    let chrome = Chrome { lights: cx.titlebar_inset(), trailing: cx.chrome_insets().trailing, width, height };
+    let chrome = Chrome { lights: if test_full_screen() { 0.0 } else { cx.titlebar_inset() }, trailing: cx.chrome_insets().trailing, width, height };
     s.window_width.set(width);
     // The reader's height, for the opened message's first tiles (App::sync_html).
     s.window_height.set((height - head).max(1.0));
     let body = zen::view(s, &k, chrome);
     let mut layer = Vec::new();
-    crate::parts::sidebar::mount::<App>(&k, mail, &s.accounts, zen::drawer_band(&k, mail, chrome), &mut layer);
-    commands::command_menu::<App>(&k, mail, &s.query, &mut layer);
+    let update = crate::native::update_state(s) == crate::native::Update::Ready;
+    crate::parts::sidebar::mount::<App>(&k, mail, &s.accounts, zen::drawer_band(&k, mail, chrome), update, &mut layer);
     // With no account the add steps are the page itself (places::welcome), not a sheet over it.
     if !(matches!(mail.overlay(), crate::mail::Overlay::AddAccount { .. }) && mail.directory().none()) {
         settings::settings_dialog::<App>(&k, mail, &s.accounts, &crate::host::Host::mac(s), &s.composer, &s.remote, &s.servers, chrome.width, chrome.height, &mut layer, &s.agents);
@@ -83,7 +87,12 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     // 62): a draft's or a sent message's over the conversation, the rest over the list.
     // Rows being dragged: their badge follows the pointer, over everything.
     layer.extend(crate::parts::list::drag_badge(&k, mail));
-    layer.extend(notice::notice::<App>(&k, mail, s.notice_timer.as_ref().map(|(_, t)| t), notice_region(s, chrome.width)));
+    layer.extend(notice::notice::<App>(&k, mail, s.notice_timer.as_ref().map(|(_, t)| t), notice_region(s, chrome.width), s.notice_entering()));
+    // The first minutes' coach, over the list as the notice is, and above it while one is up.
+    let lift = if matches!(mail.notice(), crate::mail::Notice::Shown { .. }) && !mail.notice_covered() && !s.notice_entering() { notice::HEIGHT + 8.0 } else { 0.0 };
+    layer.extend(crate::parts::coach::bar(&k, s.coach.as_ref().filter(|_| *mail.overlay() == crate::mail::Overlay::None), notice_region(s, chrome.width), lift));
+    // The command menu over the notice: one up as it opens goes under it, not across its rows.
+    commands::command_menu::<App>(&k, mail, &s.query, &mut layer);
     // The mail couldn't be opened at all: say why where the list would be.
     let body = match s.fault.filter(|_| !mail.ready()) {
         Some(f) => fault_view(dark, f, s.profile_path(), s.profile_is_test()),
@@ -189,4 +198,11 @@ fn fault_view(dark: bool, f: inbox_api::Fault, path: &std::path::Path, test_run:
                 .child(rune::text(todo).font(theme::ty::UI).color(i.muted).wrap().w_full())
                 .children((!cfg!(target_arch = "wasm32")).then(|| rune::text(path.display().to_string()).font(theme::ty::META).color(i.faint).wrap().selectable(true).w_full())),
         )
+}
+
+/// A debug build's full-screen frame, headless (INBOX_TEST_FULL_SCREEN=1): no traffic lights over
+/// the content.
+fn test_full_screen() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| cfg!(debug_assertions) && inbox_api::lab_var_os!("INBOX_TEST_FULL_SCREEN").is_some())
 }

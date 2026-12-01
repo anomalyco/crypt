@@ -9,7 +9,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
-use inbox_api::{CheckProgress, Command, DraftChange, Event, Fault, OutgoingChange, RepairProgress, SignInProgress, TransferProgress};
+use inbox_api::{Command, DraftChange, Event, Fault, OutgoingChange, RepairProgress, SignInProgress, TransferProgress};
 use tokio::sync::broadcast::Receiver;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -17,7 +17,6 @@ use crate::backend::Profile;
 
 pub use tokio::sync::broadcast::error::TryRecvError as SubscriptionError;
 pub type OutgoingSubscription = Receiver<OutgoingChange>;
-pub type SendCheckSubscription = Receiver<CheckProgress>;
 pub type TransferSubscription = Receiver<TransferProgress>;
 pub type SignInSubscription = Receiver<SignInProgress>;
 pub type DraftSubscription = Receiver<DraftChange>;
@@ -47,6 +46,8 @@ pub struct Remote {
     here: Option<inbox_client::Client>,
     #[cfg(not(target_arch = "wasm32"))]
     way: Way,
+    #[cfg(not(target_arch = "wasm32"))]
+    sign_in_here: bool,
 }
 
 /// How this app's clients find their servers.
@@ -101,14 +102,19 @@ impl Remote {
     fn away(&self) -> bool {
         matches!((self.main.service().and_then(|s| s.server), self.way.links.own()), (Some(on), Some(own)) if on != own)
     }
-    fn submit(&mut self, c: Command) -> Result<u64, Fault> {
-        if !(this_macs(&c) && self.away()) {
+    fn submit(&mut self, mut c: Command) -> Result<u64, Fault> {
+        let local = matches!(c, Command::NetworkChanged(_) | Command::AdoptClientNow { .. }) || (self.sign_in_here && this_macs(&c));
+        if !self.away() || !local {
             return self.main.submit(c);
         }
         let here = self.here.get_or_insert_with(|| {
             let wake = self.way.wake.clone();
             inbox_client::Client::connect_with(self.way.local(), move || wake())
         });
+        match &mut c {
+            Command::CancelGoogle { request } | Command::KeepSignIn { request } | Command::GoogleRedirect { request, .. } => *request &= !HERE,
+            _ => {}
+        }
         here.submit(c).map(|id| id | HERE)
     }
     fn try_event(&mut self) -> Option<Event> {
@@ -119,7 +125,10 @@ impl Remote {
         while let Some(e) = self.here.as_mut().and_then(inbox_client::Client::try_event) {
             match e {
                 Event::Reply { id, result } => return Some(Event::Reply { id: id | HERE, result }),
-                Event::Authorization(a) => return Some(Event::Authorization(a)),
+                Event::Authorization(mut a) => {
+                    a.request |= HERE;
+                    return Some(Event::Authorization(a));
+                }
                 _ => {}
             }
         }
@@ -136,7 +145,8 @@ impl Remote {
         self.main.stop_within(limit)
     }
     fn subscribe_sign_in(&self) -> SignInSubscription {
-        self.here.as_ref().unwrap_or(&self.main).subscribe_sign_in()
+        if self.sign_in_here && let Some(here) = &self.here { return here.subscribe_sign_in(); }
+        self.main.subscribe_sign_in()
     }
 }
 
@@ -163,8 +173,7 @@ impl std::ops::Deref for Remote {
     }
 }
 
-/// What is this Mac's own service's to do, whichever Mac the mail comes from: its accounts, their
-/// sign-ins and clients, and this computer's network.
+/// Account commands used by the explicit local-follower sign-in.
 #[cfg(not(target_arch = "wasm32"))]
 fn this_macs(c: &Command) -> bool {
     use Command as C;
@@ -222,14 +231,14 @@ impl Mailer {
             return Mailer::here(profile, headless, wake);
         }
         let way = Way { folder: profile.path.clone(), failure: failure.clone(), links: crate::servers::links::Links::open(crate::app::APP_ID, &profile.path, profile.fixture), wake: std::sync::Arc::new(wake) };
-        Ok(Mailer::Remote(Box::new(Remote { main: way.client(None), here: None, way })))
+        Ok(Mailer::Remote(Box::new(Remote { main: way.client(None), here: None, sign_in_here: false, way })))
     }
 
     /// A second way to the mail, beginning with one Mac: the app is on it once it's ready there.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn toward(&self, server: String) -> Option<Mailer> {
         let Mailer::Remote(r) = self else { return None };
-        Some(Mailer::Remote(Box::new(Remote { main: r.way.client(Some(server)), here: None, way: r.way.clone() })))
+        Some(Mailer::Remote(Box::new(Remote { main: r.way.client(Some(server)), here: None, sign_in_here: false, way: r.way.clone() })))
     }
 
     /// Which Mac the app reads through, and its key to them.
@@ -239,6 +248,20 @@ impl Mailer {
             Mailer::Embedded(_) => None,
             Mailer::Remote(r) => Some(&r.way.links),
         }
+    }
+
+    /// The explicit “Sign in on this Mac too” action targets the local follower.
+    pub fn sign_in_here(&mut self, here: bool) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Mailer::Remote(remote) = self { remote.sign_in_here = here; }
+        #[cfg(target_arch = "wasm32")]
+        let _ = here;
+    }
+
+    pub fn remote_sign_in(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Mailer::Remote(remote) = self { return remote.away() && !remote.sign_in_here; }
+        crate::accounts::paste_sign_in()
     }
 
     /// The mail is another Mac's just now: a file named by its path here is nothing to it.
@@ -300,9 +323,6 @@ impl Mailer {
     }
     pub fn subscribe_sign_in(&self) -> SignInSubscription {
         either!(self, m => m.subscribe_sign_in())
-    }
-    pub fn subscribe_send_checks(&self) -> SendCheckSubscription {
-        either!(self, m => m.subscribe_send_checks())
     }
     pub fn subscribe_drafts(&self) -> DraftSubscription {
         either!(self, m => m.subscribe_drafts())

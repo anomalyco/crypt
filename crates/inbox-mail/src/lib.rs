@@ -52,8 +52,16 @@ pub enum DraftServer {
     /// Sent elsewhere: the local draft is gone (answered once, with the last revision).
     SentElsewhere,
 }
+/// Identifies a local developer delivery check on the frozen message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DraftAction {
+    /// Generated only by the explicit local delivery-check command.
+    DeliveryDiagnostic,
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Draft {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<DraftAction>,
     /// Where it is saved: set by the engine on each answer, never stored with the draft.
     #[serde(skip)]
     pub server: DraftServer,
@@ -263,6 +271,7 @@ pub fn make_draft(a: &str, own: &[String], mode: Mode, o: Option<Origin>) -> Opt
 /// make_draft, with the quote's date in the person's offset from UTC (seconds).
 pub fn make_draft_at(a: &str, own: &[String], mode: Mode, o: Option<Origin>, offset_s: i32) -> Option<Draft> {
     let mut d = Draft {
+        action: None,
         server: DraftServer::Local,
         other_version: None,
         attachments: vec![],

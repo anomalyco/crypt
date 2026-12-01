@@ -1,31 +1,33 @@
-//! The keyboard shortcuts sheet (?): every command the table (`mail::commands`) has a key for
-//! where it was opened, in the table's groups and order, each its name as the command menu
-//! says it and its keys as the menu shows them, quiet at the right. Read from the same table
-//! the keys and the menu read, so what it says is what works. The Settings sheet's treatment:
-//! raised, over the scrim, shown whole in one frame.
+//! The keyboard shortcuts sheet (?): every key Crypt has, wherever it acts, grouped as
+//! Superhuman's sheet is (`mail::commands::sheet`, which reads each line's keys from the keys
+//! the commands bind, so what it says is what works), each line its words and its keys at the
+//! right as keycaps, "then" inside a pair and "or" between choices, as Superhuman's sheet draws
+//! them; two columns where the window has room. The Settings sheet's treatment: raised, over
+//! the scrim, shown whole in one frame.
 //!
 //! Keys: it opens on its body, which takes them: J, K and the arrows scroll a row, Space and
 //! Shift-Space a page; Escape or ? closes it; letters never reach the mailbox behind.
 
 use std::cell::Cell;
 
-use inbox_core::Group;
 use rune::{El, Tx, col, el, row, text};
 use rune_kit::Kit;
 
 use crate::host::Host;
-use crate::keys;
-use crate::mail::commands::Command;
 use crate::mail::{Event, Mail, Overlay};
-use crate::parts::{keycap, settings};
+use crate::parts::keycap;
 use crate::theme::{self, ty, weight};
 
 /// The sheet's scroll viewport.
 const KEY: &str = "shortcuts-scroll";
-/// The same width as Settings.
+/// The same width as Settings, in one column.
 const SHEET_W: f32 = 560.0;
-/// A row; J and K scroll by one.
-const ROW_H: f32 = 36.0;
+/// Two columns, from a window this wide.
+const WIDE_W: f32 = 880.0;
+const TWO_W: f32 = 840.0;
+/// A row, and a group's heading; J and K scroll by one. Everything in the body is on this grid,
+/// in both columns, and the keys scroll by it: at rest no line is cut under the title.
+const ROW_H: f32 = 32.0;
 
 thread_local! {
     /// Where the body is scrolled: (offset, end, viewport height).
@@ -39,38 +41,82 @@ pub fn open_at_end() {
     TO_END.set(true);
 }
 
-/// The commands it lists: those with a key or a pair, by group (in the order the table first
-/// names each), each group in the table's order.
-fn groups(mail: &Mail) -> Vec<(Group, Vec<Command>)> {
-    let mut out: Vec<(Group, Vec<Command>)> = Vec::new();
-    for c in mail.commands().into_iter().filter(|c| c.chord.is_some() || !c.keys.is_empty()) {
-        match out.iter_mut().find(|(g, _)| *g == c.group) {
-            Some((_, list)) => list.push(c),
-            None => out.push((c.group, vec![c])),
-        }
+/// A key's caps: on a Mac its modifiers one by one and the key ("⌘", "⇧", "A"); elsewhere
+/// the parts of "Ctrl+Shift+A".
+fn split_caps(key: &str) -> Vec<String> {
+    if !crate::keys::mac() && key.len() > 1 && key.contains('+') {
+        return key.split('+').filter(|p| !p.is_empty()).map(str::to_owned).collect();
     }
-    out
+    let mut caps = Vec::new();
+    let mut rest = key;
+    while let Some(c) = rest.chars().next().filter(|c| matches!(c, '⌘' | '⇧' | '⌥' | '⌃')).filter(|_| rest.chars().count() > 1) {
+        caps.push(c.to_string());
+        rest = &rest[c.len_utf8()..];
+    }
+    caps.push(rest.to_owned());
+    caps
 }
 
-/// A command's row: its name, then its keys as quiet words; spoken "name, keys".
-fn shortcut_row(k: &Kit, key: String, c: &Command) -> El {
+/// The keys as keycaps: "then" between a pair's keys ("G then I"), "or" between choices.
+fn caps(k: &Kit, keys: &str) -> El {
+    // A narrow window (or a large text size) still has a keyboard: only a finger hides them.
+    if theme::frame::finger() {
+        return el();
+    }
     let i = theme::ink(k.dark);
-    let (spoken, shown) = match (c.chord, c.keys.first()) {
-        (Some(chord), _) => (chord.to_owned(), keycap::words(k, chord)),
-        (None, Some(hk)) => (keys::label(hk), keycap::words_for(k, hk)),
-        (None, None) => (String::new(), el()),
-    };
+    let word = |w: &str| text(w.to_owned()).font(ty::META).color(i.faint);
+    let mut r = row().gap(4.0).center_y().a11y_hidden();
+    for (n, choice) in keys.split(" or ").enumerate() {
+        if n > 0 {
+            r = r.child(word("or"));
+        }
+        for (m, key) in choice.split(' ').filter(|p| !p.is_empty()).enumerate() {
+            // "1, 2, 3": keys side by side.
+            let key = key.trim_end_matches(',');
+            if m > 0 && !choice.contains(',') {
+                r = r.child(word("then"));
+            }
+            for cap in split_caps(key) {
+                r = r.child(keycap::chip(k, &cap));
+            }
+        }
+    }
+    r
+}
+
+/// A line: its words, then its keys as keycaps; spoken "words, keys".
+fn shortcut_row(k: &Kit, key: String, words: &str, keys: &str) -> El {
+    let i = theme::ink(k.dark);
     row()
         .key(key)
         .role("listitem")
-        .label(format!("{}, {spoken}", c.label))
+        .label(format!("{words}, {keys}"))
         .w_full()
         .h(ROW_H)
         .px(24.0)
         .gap(16.0)
         .center_y()
-        .child(text(c.label.clone()).font(ty::CONTROL).color(i.text).truncate().grow(1.0).shrink().min_w(0.0).a11y_hidden())
-        .child(shown)
+        .child(text(words.to_owned()).font(ty::CONTROL).color(i.text).truncate().grow(1.0).shrink().min_w(0.0).a11y_hidden())
+        .child(caps(k, keys))
+}
+
+/// A group's heading, one row tall (Settings' is 36: off the grid).
+fn heading(k: &Kit, key: String, name: &str) -> El {
+    let i = theme::ink(k.dark);
+    row().key(key).w_full().h(ROW_H).px(24.0).pt(10.0).pb(4.0).child(text(name.to_owned()).font(ty::HEADING).color(i.muted).role("heading"))
+}
+
+/// A column of groups, each a heading and its lines.
+fn column(k: &Kit, groups: &[(usize, crate::mail::commands::SheetGroup)]) -> El {
+    let mut c = col().w_full().grow(1.0).shrink().min_w(0.0);
+    for (n, (name, lines)) in groups {
+        let mut list = col().key(format!("shortcuts-list-{n}")).role("list").label(*name).w_full();
+        for (m, (words, keys)) in lines.iter().enumerate() {
+            list = list.child(shortcut_row(k, format!("shortcut-{n}-{m}"), words, keys));
+        }
+        c = c.child(heading(k, format!("shortcuts-group-{n}"), name)).child(list);
+    }
+    c
 }
 
 /// The body scrolled by the keys: a row for J, K and the arrows, a page less two rows for
@@ -95,6 +141,8 @@ fn scroll_keys<S: Host>(_s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx) -> bool {
         rune::Key::Text(t) if t == "k" && !ev.mods.shift => y - ROW_H,
         _ => return false,
     };
+    // On the grid, whatever a trackpad left it at.
+    let to = (to / ROW_H).round() * ROW_H;
     tx.scroll_to_instant(KEY, 0.0, to.clamp(0.0, max.max(0.0)));
     true
 }
@@ -109,14 +157,31 @@ pub fn sheet<S: Host>(k: &Kit, mail: &Mail, height: f32, layer: &mut Vec<El>) {
     }
     let i = theme::ink(k.dark);
     let title = crate::words::KEYBOARD_SHORTCUTS;
-    let mut body = col().key("shortcuts-body").w_full().pt(8.0).pb(16.0);
-    for (n, (group, commands)) in groups(mail).into_iter().enumerate() {
-        let mut list = col().key(format!("shortcuts-list-{n}")).role("list").label(group.name()).w_full();
-        for (m, c) in commands.iter().enumerate() {
-            list = list.child(shortcut_row(k, format!("shortcut-{n}-{m}"), c));
+    let groups: Vec<_> = crate::mail::commands::sheet(mail).into_iter().enumerate().collect();
+    // Two columns where the window has room: the groups in order, the second column starting
+    // where the lines (a heading counting as two) are nearest half.
+    let window = rune::memo::layout_size("window").map_or(1200.0, |[w, _]| w);
+    let two = window >= WIDE_W && !theme::frame::touch();
+    let lines_of = |g: &(usize, crate::mail::commands::SheetGroup)| g.1.1.len() + 2;
+    let total: usize = groups.iter().map(lines_of).sum();
+    let mut split = groups.len();
+    if two {
+        let mut run = 0;
+        let mut best = usize::MAX;
+        for (n, g) in groups.iter().enumerate() {
+            run += lines_of(g);
+            let off = run.abs_diff(total - run);
+            if off < best {
+                best = off;
+                split = n + 1;
+            }
         }
-        body = body.child(settings::heading(k, &format!("shortcuts-group-{n}"), group.name())).child(list);
     }
+    let body = if two {
+        row().key("shortcuts-body").w_full().pb(ROW_H * 1.5).items_start().child(column(k, &groups[..split])).child(column(k, &groups[split..]))
+    } else {
+        row().key("shortcuts-body").w_full().pb(ROW_H * 1.5).child(column(k, &groups))
+    };
     let head = row()
         .key("header")
         .w_full()
@@ -126,17 +191,20 @@ pub fn sheet<S: Host>(k: &Kit, mail: &Mail, height: f32, layer: &mut Vec<El>) {
         .justify_between()
         // The dialog carries the name; the title isn't said a second time.
         .child(text(title).key("title").font(weight(ty::ROW, 620.0).lh(22.0)).color(i.text).a11y_hidden())
-        .child(if theme::frame::touch() { el() } else { keycap::chip(k, "Esc") });
+        .child(if theme::frame::finger() { el() } else { keycap::chip(k, "Esc") });
     let safe = theme::frame::safe();
     let top = safe[0] + if height < 760.0 { 24.0 } else { 64.0 };
     // Opens on its body, as Settings does: the keys scroll it and nothing is armed.
     let scroll = col()
         .key(KEY)
         .w_full()
-        .max_h((height - top - safe[2] - 24.0 - 57.0).max(200.0))
+        // Whole rows and a half tall: the half row at its foot says there's more, and with the
+        // body's half row of room at its end, its end is on the grid too.
+        .max_h(((height - top - safe[2] - 24.0 - 57.0).max(200.0) / ROW_H - 0.5).floor() * ROW_H + ROW_H / 2.0)
         // A scene's (open_at_end): held at the end from its first frame.
         .scroll(rune::ScrollSpec { stick_bottom: TO_END.get() })
-        .scroll_edge_fade(16.0)
+        // Only a row's own margin: lines at rest aren't faded, one a trackpad left cut is.
+        .scroll_edge_fade(6.0)
         .focusable(true)
         .tab_index(-1)
         .autofocus()
@@ -149,7 +217,7 @@ pub fn sheet<S: Host>(k: &Kit, mail: &Mail, height: f32, layer: &mut Vec<El>) {
         .role("dialog")
         .label(title)
         .w_full()
-        .max_w(SHEET_W)
+        .max_w(if two { TWO_W } else { SHEET_W })
         .radius(14.0)
         .fill(i.raised)
         .border(1.0, i.edge)

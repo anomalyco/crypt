@@ -20,6 +20,8 @@ pub struct RequestKey {
 }
 pub struct Options {
     pub http_diagnostics: bool,
+    /// Only inboxctl delivery-check: its generated drafts never teach Sent filing.
+    pub delivery_diagnostic: bool,
     pub profile: PathBuf,
     pub poll_interval: Duration,
     pub automatic_sync: bool,
@@ -28,30 +30,31 @@ pub struct Options {
     /// Seed the demo's synthetic accounts into a profile with no accounts (tests, captures,
     /// inboxctl). The app turns it off: a new person's first window has no one else's mail.
     pub demo: bool,
-    /// Accounts that may send in this run only, though their send check hasn't passed
-    /// (inboxctl delivery-check --allow-send, which runs the check). Nothing is kept: the next
-    /// run is as before. Empty in the app.
-    pub send_for_run: Vec<String>,
     /// Round 11: open a copy of a profile as the profile itself (inboxctl --this-is-the-profile):
     /// without it, a profile recorded as last started from another folder is a copy, whose
     /// credentials and servers are left alone.
     pub this_is_the_profile: bool,
     /// The person's other servers; None: there are none, and nothing of them is looked at.
     pub peers: Option<std::sync::Arc<dyn crate::mesh::Peers>>,
+    /// Fetches ahead in the background (list previews, offline copies of the newest mail): the
+    /// long-running service and the app's own engine. A one-shot process (inboxctl's commands)
+    /// reads what's stored and exits, so it starts none.
+    pub prefetch: bool,
 }
 impl Options {
     pub fn new(p: impl Into<PathBuf>) -> Self {
         Self {
             profile: p.into(),
             http_diagnostics: false,
+            delivery_diagnostic: false,
             poll_interval: Duration::from_secs(60),
             automatic_sync: true,
             network_path: NetworkPath::Unknown,
             fixture: false,
             demo: true,
-            send_for_run: vec![],
             this_is_the_profile: false,
             peers: None,
+            prefetch: true,
         }
     }
 }
@@ -89,11 +92,6 @@ pub(crate) fn write_check_marker() {
     if let Some(dir) = PROFILE_DIR.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
         crate::log::ok_or_note("marker not written", std::fs::write(dir.join(inbox_store::salvage::CHECK_MARKER), b""));
     }
-}
-/// Accounts allowed to send for this run only (Options.send_for_run, by name or ID).
-pub(crate) static SEND_FOR_RUN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-pub(crate) fn sends_for_run(a: &str) -> bool {
-    SEND_FOR_RUN.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|v| v == a)
 }
 /// SHA-256 of some bytes, as lowercase hex (from the TLS stack): for tools comparing files.
 pub fn sha256_hex(bytes: &[u8]) -> String {

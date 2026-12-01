@@ -7,7 +7,6 @@ use super::{App, Tx};
 use std::time::{Duration, Instant};
 
 const HOUR: Duration = Duration::from_secs(3600);
-const CHECK: &str = "Check for Updates…";
 pub(super) type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 #[derive(Default)]
@@ -21,14 +20,18 @@ pub(super) struct Updates {
 }
 
 impl Updates {
-    pub(super) fn label(&self) -> Option<&'static str> {
-        self.enabled.then_some(if self.ready() {
-            "A new version is ready. Restart to update."
+    pub(super) fn state(&self) -> super::Update {
+        if !self.enabled {
+            super::Update::Off
+        } else if self.ready() {
+            super::Update::Ready
+        } else if self.busy {
+            super::Update::Checking
         } else if self.current {
-            "Crypt is up to date."
+            super::Update::Current
         } else {
-            CHECK
-        })
+            super::Update::Idle
+        }
     }
 
     pub(super) fn ready(&self) -> bool {

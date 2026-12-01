@@ -1,7 +1,9 @@
-//! One settings sheet, with live effect. Accounts: the mail accounts and adding one, and each
-//! IMAP account's folders. Inbox: bundles. Appearance: a small preview, then mode, accent,
-//! density and text size, and a way back to how they come. Then signatures and the senders whose
-//! images always show. A raised sheet like the command
+//! One settings sheet, with live effect. Accounts: the mail accounts (each opening its own page:
+//! its folders, the addresses it sends from and their signatures) and adding one. Snippets, then
+//! General (this Mac's notifications, badge, login and email links). Appearance: a small preview,
+//! then mode, accent, density and text size, and a way back to how they come. Inbox, Rules and the
+//! senders whose images always show; then Advanced, closed until asked for (OpenCode, agents,
+//! servers, Google clients). A raised sheet like the command
 //! menu, each setting a quiet row, every control the same width so they line up; it scrolls
 //! when the window is short. The add account form takes the same sheet's place, so the sheet's
 //! height springs between the two.
@@ -41,7 +43,7 @@ const TARGET: f32 = 32.0;
 pub(super) fn setting(k: &Kit, key: &str, label: &str, control: El) -> El {
     let i = theme::ink(k.dark);
     // A phone's sheet hasn't the width for a label and a wide control side by side.
-    if theme::frame::phone() && matches!(key, "mode" | "accent" | "density" | "text-size" | "bundles") {
+    if theme::frame::phone() && matches!(key, "mode" | "accent" | "density" | "text-size" | "bundles" | "codes-done" | "auto-images") {
         return col()
             .key(key.to_owned())
             .role("presentation")
@@ -67,7 +69,20 @@ pub(super) fn setting(k: &Kit, key: &str, label: &str, control: El) -> El {
 
 pub(super) fn heading(k: &Kit, key: &str, label: &str) -> El {
     let i = theme::ink(k.dark);
-    row().key(key.to_owned()).w_full().px(24.0).pt(14.0).pb(4.0).child(text(label.to_owned()).font(ty::HEADING).color(i.muted).role("heading"))
+    // The section ⌘K's "Settings: …" opened Settings at: its heading in the accent, so it's found
+    // wherever the scroll could bring it.
+    let marked = MARKED.with(|m| m.borrow().as_deref() == Some(key));
+    row().key(key.to_owned()).w_full().px(24.0).pt(14.0).pb(4.0).child(text(label.to_owned()).font(if marked { weight(ty::HEADING, 640.0) } else { ty::HEADING }).color(if marked { i.accent } else { i.muted }).role("heading"))
+}
+
+thread_local! {
+    /// The section Settings was opened at (`mark_section`), while it stays open.
+    static MARKED: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Settings opened at a section (⌘K's "Settings: Inbox"): its heading is marked until it closes.
+pub fn mark_section(key: Option<String>) {
+    MARKED.with(|m| *m.borrow_mut() = key);
 }
 
 fn segments<S: Host, T: Copy + PartialEq + 'static>(k: &Kit, label: &str, options: &[T], current: T, name: fn(T) -> &'static str, event: fn(T) -> Event) -> El {
@@ -143,12 +158,12 @@ fn mac_note<S: Host>(k: &Kit, key: &str, line: &str, action: Option<(&str, MacCh
     r
 }
 
-/// This Mac: which new mail notifies, the Dock badge, opening at login. Each says plainly
-/// when the system is what keeps it off.
+/// General: which new mail notifies, the Dock badge, opening at login, which app opens email links
+/// (this Mac's own). Each says plainly when the system is what keeps it off.
 fn this_mac<S: Host>(k: &Kit, mac: &MacState) -> El {
     use inbox_mac::{LoginItem, Permission};
     let mut c = col().key("mac-settings").w_full();
-    c = c.child(heading(k, "mac-heading", crate::words::THIS_COMPUTER_CAP));
+    c = c.child(heading(k, "mac-heading", crate::words::GENERAL));
     c = c.child(setting(k, "notify", "New mail", mac_segments::<S, Notify>(k, "New mail", &Notify::ALL, mac.prefs.notify, Notify::name, MacChange::Notify)));
     #[cfg(target_os = "macos")]
     if mac.permission == Permission::Refused && mac.prefs.notify != Notify::Off {
@@ -164,7 +179,7 @@ fn this_mac<S: Host>(k: &Kit, mac: &MacState) -> El {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        c = c.child(setting(k, "badge", crate::words::BADGE_LABEL, mac_segments::<S, bool>(k, crate::words::BADGE_LABEL, &[true, false], mac.prefs.badge, |on| if on { "Unread count" } else { "Off" }, MacChange::Badge)));
+        c = c.child(setting(k, "badge", crate::words::BADGE_LABEL, mac_segments::<S, crate::native::Badge>(k, crate::words::BADGE_LABEL, &crate::native::Badge::ALL, mac.prefs.badge_choice(), crate::native::Badge::name, MacChange::Badge)));
     }
     if mac.login != LoginItem::Unavailable {
         let on = matches!(mac.login, LoginItem::On | LoginItem::NeedsApproval);
@@ -305,16 +320,29 @@ fn preview(k: &Kit) -> El {
 /// Mounts the settings sheet (or the add account form in its place) in `layer` while it's
 /// open; `width` and `height` are the window's.
 pub fn settings_dialog<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, mac: &MacState, composer: &crate::compose::Composer, remote: &crate::remote::Remote, servers: &crate::servers::Servers, width: f32, height: f32, layer: &mut Vec<El>, agents: &crate::agents::Agents) {
+    // A section's mark lasts while Settings stays open.
+    if *mail.overlay() != Overlay::Settings {
+        mark_section(None);
+    }
     let sheet_w = (width - 32.0).min(SHEET_W);
     let (title, body, settings) = match mail.overlay() {
         Overlay::Settings if remote.page && let Some(j) = &servers.joining => (crate::parts::servers::joining_title(j), crate::parts::servers::joining::<S>(k, mail, servers, j), j.preview.is_some()),
         Overlay::Settings if remote.page => (crate::parts::remote::page_name().to_owned(), crate::parts::remote::page::<S>(k, mail, remote, servers, mac), true),
+        // An account's own page, while the account is here.
+        Overlay::Settings if let Some(id) = &accounts.detail && let Some(body) = accounts::detail::<S>(k, mail, accounts, composer, id) => {
+            let a = mail.directory().account(id);
+            (a.and_then(|a| a.info.address.clone()).or_else(|| a.map(|a| a.info.name.clone())).unwrap_or_default(), body, true)
+        }
         Overlay::Settings => ("Settings".to_owned(), settings_body::<S>(k, mail, accounts, composer, mac, remote, sheet_w, agents), true),
         Overlay::AddAccount { .. } => (accounts::form_title(accounts), accounts::form::<S>(k, accounts), false),
         Overlay::Rule { .. } => (crate::parts::rules::title(mail), crate::parts::rules::sheet::<S>(k, mail, height), false),
         _ => return,
     };
-    sheet::<S>(k, &title, body, settings, *mail.overlay() == Overlay::Settings && remote.page, height, layer);
+    let page = remote.page || accounts.detail.as_ref().is_some_and(|id| mail.directory().account(id).is_some());
+    // Adding an account, once Crypt knows whose mail the address is: the sheet takes that
+    // provider's colour (and keeps it through its steps, a failure included).
+    let tint = matches!(mail.overlay(), Overlay::AddAccount { .. }).then(|| accounts.form.look.as_ref().and_then(|l| crate::parts::mark::brand_color(&l.id))).flatten();
+    sheet::<S>(k, &title, body, settings, *mail.overlay() == Overlay::Settings && page, height, tint, layer);
 }
 
 /// "Delete “Receipts”?": what it does to the label's conversations (none are deleted), with
@@ -368,10 +396,10 @@ pub fn delete_label_dialog<S: Host>(k: &Kit, mail: &Mail, height: f32, layer: &m
     layer.push(col().key("delete-label-layer").absolute(0.0, 0.0).w_full().h_full().px(16.0).pt(top).items_center().transition(rune::Transition::none()).child(panel));
 }
 
-/// In the order a person comes for things (round 16, item 7): their accounts and what goes with
-/// each (sign-in clients, the addresses they send from and those addresses' signatures), then
-/// this Mac's notifications and badge, then how it looks, the inbox's bundles, and the senders
-/// whose images show.
+/// In the order a person comes for things: their accounts (each opening its own page: folders,
+/// addresses, signatures), snippets, this Mac's general choices, then how it looks, the inbox,
+/// rules and the senders whose images show; then, closed until asked for, Advanced (OpenCode,
+/// agents, servers, Google clients).
 #[allow(clippy::too_many_arguments)]
 fn settings_body<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, composer: &crate::compose::Composer, mac: &MacState, remote: &crate::remote::Remote, sheet_w: f32, agents: &crate::agents::Agents) -> El {
     let i = theme::ink(k.dark);
@@ -380,25 +408,22 @@ fn settings_body<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, composer: &
     let settings = mail.settings();
 
     let mut body = col().key("settings-body").w_full().pt(8.0).pb(16.0);
-    body = body.child(heading(k, "accounts-heading", "Accounts")).child(accounts::section::<S>(k, mail, accounts, sheet_w)).children(folder_roles::<S>(k, mail));
-    body = body.children(signatures::<S>(k, mail, composer));
+    body = body.child(heading(k, "accounts-heading", "Accounts")).child(accounts::section::<S>(k, mail, accounts));
     body = body.child(crate::parts::snippets::section::<S>(k, mail, composer));
     body = body.child(row().key("accounts-rule").w_full().px(24.0).pt(10.0).pb(6.0).child(el().w_full().h(1.0).fill(i.rule)).a11y_hidden());
     if !cfg!(target_arch = "wasm32") {
         body = body.child(this_mac::<S>(k, mac));
     }
-    #[cfg(all(crypt_release, not(debug_assertions)))]
-    if let Some(label) = mac.update_label {
-        body = body.child(mac_note::<S>(k, "updates", "", Some((label, MacChange::Update))));
-    }
-    body = body.children(crate::parts::remote::row_in_settings::<S>(k, remote));
-    // Settings › OpenCode: the server new mail is sorted by, on this Mac alone (its address,
-    // password and verdicts are here).
-    if !cfg!(target_arch = "wasm32") {
-        body = body.child(crate::parts::opencode::section::<S>(k, mail));
-    }
-    if !cfg!(target_arch = "wasm32") && remote.available {
-        body = body.child(crate::parts::agents::section::<S>(k, mail, agents));
+    // A build that updates itself: where that stands, and its one action.
+    let update = match mac.update {
+        crate::native::Update::Off => None,
+        crate::native::Update::Idle => Some((crate::native::name_and_version(), Some(crate::words::CHECK_FOR_UPDATES))),
+        crate::native::Update::Checking => Some((crate::words::CHECKING_FOR_UPDATES.to_owned(), None)),
+        crate::native::Update::Current => Some((crate::words::UP_TO_DATE.to_owned(), Some(crate::words::CHECK_FOR_UPDATES))),
+        crate::native::Update::Ready => Some((crate::words::UPDATE_READY.to_owned(), Some(crate::words::RESTART_TO_UPDATE))),
+    };
+    if let Some((line, action)) = update {
+        body = body.child(mac_note::<S>(k, "updates", &line, action.map(|a| (a, MacChange::Update))));
     }
     body = body.child(heading(k, "appearance-heading", "Appearance")).child(row().w_full().px(24.0).pt(6.0).pb(6.0).child(preview(k)));
     body = body.child(setting(k, "mode", "Mode", segments::<S, Appearance>(k, "Mode", &Appearance::ALL, settings.appearance, Appearance::name, Event::SetAppearance)));
@@ -421,8 +446,10 @@ fn settings_body<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, composer: &
     }
     body = body.child(crate::parts::rules::section::<S>(k, mail));
 
-    body = body.children(images::<S>(k, composer));
+    body = body.child(images::<S>(k, mail, composer));
     body = body.children(crate::parts::quiet::blocked::<S>(k, mail));
+    body = body.children(providers(k, mail));
+    body = body.children(advanced::<S>(k, mail, accounts, remote, agents, sheet_w));
     if cfg!(target_arch = "wasm32") {
         body = body.child(crate::parts::remote::sign_out::<S>(k, remote));
     }
@@ -430,75 +457,169 @@ fn settings_body<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, composer: &
 }
 
 
-/// Images: the senders whose pictures show without asking (the engine's `ImageSenders`), each
-/// with Remove; "No senders yet." when there are none (the reader's "Always show images from …"
-/// adds them). No line explaining it (4N5). Nothing until the engine has answered.
-fn images<S: Host>(k: &Kit, composer: &crate::compose::Composer) -> Option<El> {
+/// Images: automatic remote image loading (on by default; trackers, Spam and suspicious mail
+/// stay blocked), with the "Always show images from" exception list shown when automatic loading
+/// is off or senders are already saved.
+fn images<S: Host>(k: &Kit, mail: &Mail, composer: &crate::compose::Composer) -> El {
     let i = theme::ink(k.dark);
-    let list = composer.outbox.image_senders.as_ref()?;
-    // None yet: one row, the setting's name and that there's no one, rather than a heading over
-    // an empty list (review of Settings, round 10).
-    if list.is_empty() {
-        return Some(row().key("images").w_full().min_h(44.0).px(24.0).gap(16.0).center_y().justify_between()
-            .child(text("Always show images from").font(ty::CONTROL).color(i.text))
-            .child(text("No one yet").font(ty::UI).color(i.muted)));
+    let auto = mail.auto_images();
+    let toggle = segments::<S, bool>(k, "Load images", &[false, true], auto, |b| if b { "On" } else { "Off" }, Event::SetAutoImages);
+    let mut section = col()
+        .key("images")
+        .w_full()
+        .pb(8.0)
+        .child(heading(k, "images-heading", "Images"))
+        // Its words are the control's name (it read "Load images" under "Load images
+        // automatically"), and short enough to leave the control inside the sheet.
+        .child(setting(k, "auto-images", "Load images", toggle));
+    if let Some(list) = composer.outbox.image_senders.as_ref()
+        && (!auto || !list.is_empty())
+    {
+        if list.is_empty() {
+            section = section.child(
+                row()
+                    .key("images-exceptions")
+                    .w_full()
+                    .min_h(44.0)
+                    .px(24.0)
+                    .gap(16.0)
+                    .center_y()
+                    .justify_between()
+                    .child(text("Always show images from").font(ty::CONTROL).color(i.text))
+                    .child(text("No one yet").font(ty::UI).color(i.muted)),
+            );
+        } else {
+            let mut out = col().key("images-list").w_full().role("list");
+            for entry in list {
+                let sender = entry.sender.clone();
+                // A whole domain is "@x.com" in the engine; said as people read it.
+                let shown = match sender.strip_prefix('@') {
+                    Some(domain) => format!("Anyone at {domain}"),
+                    None => sender.clone(),
+                };
+                let a = sender.clone();
+                let remove = row()
+                    .key(format!("trusted-{sender}-remove"))
+                    .role("button")
+                    .label(format!("Stop always showing images from {shown}"))
+                    .h(28.0)
+                    .px(10.0)
+                    .center()
+                    .radius(7.0)
+                    .focusable(true)
+                    .focus_ring(2.0, 1.0, i.accent)
+                    .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+                    .cursor(rune::Cursor::Pointer)
+                    .child(text("Remove").font(ty::UI).color(i.muted).a11y_hidden())
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(Event::TrustSender(a.clone(), false), tx));
+                out = out.child(
+                    row()
+                        .key(format!("trusted-{sender}"))
+                        .role("listitem")
+                        .label(shown.clone())
+                        .w_full()
+                        .h(36.0)
+                        .px(24.0)
+                        .gap(12.0)
+                        .center_y()
+                        .justify_between()
+                        .child(text(shown).font(ty::CONTROL).color(i.text).truncate().shrink().a11y_hidden())
+                        .child(k.interactive(remove)),
+                );
+            }
+            section = section.child(
+                col()
+                    .key("images-exceptions")
+                    .w_full()
+                    .child(row().w_full().px(24.0).pt(8.0).pb(2.0).child(text("Always show images from").font(ty::UI).color(i.muted)))
+                    .child(out),
+            );
+        }
     }
-    // The heading names the list; the list itself unnamed, so it's said once (87).
-    let mut out = col().key("images-list").w_full().role("list");
-    for entry in list {
-        let sender = entry.sender.clone();
-        // A whole domain is "@x.com" in the engine; said as people read it.
-        let shown = match sender.strip_prefix('@') {
-            Some(domain) => format!("Anyone at {domain}"),
-            None => sender.clone(),
-        };
-        let a = sender.clone();
-        let remove = row()
-            .key(format!("trusted-{sender}-remove"))
-            .role("button")
-            .label(format!("Stop always showing images from {shown}"))
-            .h(28.0)
-            .px(10.0)
-            .center()
-            .radius(7.0)
-            .focusable(true)
-            .focus_ring(2.0, 1.0, i.accent)
-            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-            .cursor(rune::Cursor::Pointer)
-            .child(text("Remove").font(ty::UI).color(i.muted).a11y_hidden())
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(Event::TrustSender(a.clone(), false), tx));
-        out = out.child(row().key(format!("trusted-{sender}")).role("listitem").label(shown.clone()).w_full().h(36.0).px(24.0).gap(12.0).center_y().justify_between().child(text(shown).font(ty::CONTROL).color(i.text).truncate().shrink().a11y_hidden()).child(k.interactive(remove)));
-    }
-    Some(col().key("images").w_full().pb(8.0).child(heading(k, "images-heading", "Always show images from")).child(out))
+    section
 }
 
 
-/// Under the accounts, each IMAP account's folder roles (Sent, Drafts, Archive, Trash, Junk):
-/// the frame's rows (`accounts::folder_rows`), under the account's name. Gmail and the demo
-/// have none to choose.
-fn folder_roles<S: Host>(k: &Kit, mail: &Mail) -> Option<El> {
-    let i = theme::ink(k.dark);
-    let dir = mail.directory();
-    let mut out = col().key("folder-roles").w_full();
-    let mut any = false;
-    for a in dir.accounts.iter().filter(|a| a.info.kind == "imap") {
-        let Some(rows) = accounts::folder_rows::<S>(k, mail, &a.info.id) else { continue };
-        any = true;
-        let name = if a.info.name.trim().is_empty() { a.info.id.clone() } else { a.info.name.clone() };
-        out = out.child(row().key(format!("folders-title-{}", a.info.id)).w_full().px(24.0).pt(12.0).pb(2.0).child(text(format!("Folders in {name}")).font(ty::UI).color(i.muted).role("heading"))).child(rows);
-    }
-    any.then_some(out)
+/// Optional providers (the providers lane adds them): a group of its own above Advanced, shown only
+/// while there is something in it. Nothing yet.
+fn providers(_k: &Kit, _mail: &Mail) -> Option<El> {
+    None
 }
 
-/// A signature per address the person writes from: one row each, its first line or "None", in
+/// What lives in Settings' Advanced part, by key: asked to show one, Settings opens it first.
+pub fn in_advanced(key: &str) -> bool {
+    key == "advanced" || ["opencode", "agent", "remote-open", "client-", "clients-", "ms-client"].iter().any(|p| key.starts_with(p))
+}
+
+/// Advanced, closed until asked for: the OpenCode connection, the agents on this Mac, the person's
+/// servers and the Google clients accounts sign in with. Nothing at all when none of them is here.
+fn advanced<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, remote: &crate::remote::Remote, agents: &crate::agents::Agents, sheet_w: f32) -> Option<El> {
+    let i = theme::ink(k.dark);
+    let native = !cfg!(target_arch = "wasm32");
+    let clients = accounts::clients_block::<S>(k, mail, accounts, sheet_w - 160.0);
+    let servers = crate::parts::remote::row_in_settings::<S>(k, remote);
+    if !native && clients.is_none() && servers.is_none() {
+        return None;
+    }
+    let open = accounts.advanced;
+    let toggle = row()
+        .key("advanced")
+        .role("button")
+        .label(crate::words::ADVANCED)
+        .expanded(open)
+        .w_full()
+        .h(40.0)
+        .px(12.0)
+        .gap(8.0)
+        .center_y()
+        .radius(8.0)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, i.accent)
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+        .cursor(rune::Cursor::Pointer)
+        .child(text(crate::words::ADVANCED).font(ty::HEADING).color(i.muted).a11y_hidden())
+        .child(el().grow(1.0).a11y_hidden())
+        .child(icon(if open { &crate::icons::CHEVRON_DOWN } else { &crate::icons::CHEVRON_RIGHT }, 12.0).color(i.faint).a11y_hidden())
+        .on_key(|s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| {
+            let go = ev.key == rune::Key::Enter && !ev.mods.cmd && !ev.mods.alt && !ev.mods.ctrl && !ev.mods.shift && !tx.key_repeat();
+            if go {
+                s.account(crate::accounts::Action::ToggleAdvanced, tx);
+            }
+            go
+        })
+        .on_press_tx(|s: &mut S, tx: &mut Tx| s.account(crate::accounts::Action::ToggleAdvanced, tx));
+    let mut c = col()
+        .key("advanced-section")
+        .w_full()
+        .child(row().w_full().px(24.0).pt(10.0).pb(6.0).child(el().w_full().h(1.0).fill(i.rule)).a11y_hidden())
+        .child(row().w_full().px(12.0).child(k.interactive(toggle)));
+    if !open {
+        return Some(c);
+    }
+    if native {
+        c = c.child(crate::parts::opencode::section::<S>(k, mail));
+    }
+    if native && remote.available {
+        c = c.child(crate::parts::agents::section::<S>(k, mail, agents));
+    }
+    c = c.children(servers);
+    Some(c.children(clients))
+}
+
+/// A signature per address the person writes from (on an account's page, that account's): one row
+/// each, its first line or "None", in
 /// order of use (the most sent from first; the address new mail goes from first on a tie, then
 /// those with a signature; 97, round 12). A press opens that one's
 /// editor in place (one at a time): a plain field (Return breaks the line), saved as it's typed;
 /// the conventional "-- " line always goes above it. New messages get it under their text,
 /// replies and forwards above the quote; it follows From while untouched.
-fn signatures<S: Host>(k: &Kit, mail: &Mail, composer: &crate::compose::Composer) -> Option<El> {
+pub(super) fn signatures<S: Host>(k: &Kit, mail: &Mail, composer: &crate::compose::Composer, only: Option<&str>) -> Option<El> {
     let i = theme::ink(k.dark);
     let mut ids = crate::compose::identities(mail.directory());
+    // On an account's own page, its own addresses.
+    if let Some(a) = only {
+        ids.retain(|(account, _, _)| account == a);
+    }
     if ids.is_empty() {
         return None;
     }
@@ -655,7 +776,7 @@ fn signatures<S: Host>(k: &Kit, mail: &Mail, composer: &crate::compose::Composer
     }
     // Addresses Gmail lists for a sending account but that can't be used in From yet: listed,
     // with why, and nothing to press.
-    for a in mail.directory().accounts.iter().filter(|a| crate::compose::can_account(a) == crate::compose::Can::Yes) {
+    for a in mail.directory().accounts.iter().filter(|a| crate::compose::can_account(a) == crate::compose::Can::Yes && only.is_none_or(|x| x == a.info.id)) {
         // Not one already listed as usable (the same address verified on another account).
         // And those the engine says it once had and Gmail no longer lists (identity_facts).
         let gone: Vec<(String, crate::words::IdentityWhy)> = a.identity_facts.iter().filter(|f| f.unusable == Some("goneFromAccount")).map(|f| (f.address.clone(), crate::words::IdentityWhy::Gone)).collect();
@@ -716,8 +837,10 @@ fn close_sheet<S: Host>(s: &mut S) {
     }
 }
 
-fn sheet<S: Host>(k: &Kit, title: &str, body: El, settings: bool, page: bool, height: f32, layer: &mut Vec<El>) {
+#[allow(clippy::too_many_arguments)]
+fn sheet<S: Host>(k: &Kit, title: &str, body: El, settings: bool, page: bool, height: f32, tint: Option<rune::Color>, layer: &mut Vec<El>) {
     let i = theme::ink(k.dark);
+    let (fill, edge) = tint.map_or((i.raised, i.edge), |c| crate::parts::mark::tinted(i.raised, i.edge, c));
     let head = row()
         .key("header")
         .w_full()
@@ -759,7 +882,9 @@ fn sheet<S: Host>(k: &Kit, title: &str, body: El, settings: bool, page: bool, he
     let safe = theme::frame::safe();
     let top = safe[0] + if height < 760.0 { 24.0 } else { 64.0 };
     // The body scrolls when the window is shorter than the sheet.
-    let mut scroll = col().key("settings-scroll").w_full().max_h((height - top - safe[2] - 24.0 - 57.0).max(200.0)).scroll(rune::ScrollSpec { stick_bottom: false }).scroll_edge_fade(16.0).child(body.transition(rune::Transition::none()));
+    // A deeper fade at its foot and a scroll bar: a sheet taller than the window reads as going
+    // on, not as a row cut off. A control Tab reaches stops clear of the fade, not under it.
+    let mut scroll = col().key("settings-scroll").w_full().max_h((height - top - safe[2] - 24.0 - 57.0).max(200.0)).scroll(rune::ScrollSpec { stick_bottom: false }).scroll_edge_fade(36.0).scroll_margin(44.0).child(body.transition(rune::Transition::none()));
     // Settings opens on its body, not a button: the arrows scroll it, Tab reaches the first
     // control with its ring, and Return arms nothing. The add account form opens on its field.
     if settings {
@@ -772,8 +897,8 @@ fn sheet<S: Host>(k: &Kit, title: &str, body: El, settings: bool, page: bool, he
         .w_full()
         .max_w(SHEET_W)
         .radius(14.0)
-        .fill(i.raised)
-        .border(1.0, i.edge)
+        .fill(fill)
+        .border(1.0, edge)
         .clip_rounded(14.0)
         // The sheet shows whole in one frame and goes in one; only the scrim under it fades,
         // so its text is never drawn through the page's (appearance 14).
@@ -785,7 +910,7 @@ fn sheet<S: Host>(k: &Kit, title: &str, body: El, settings: bool, page: bool, he
         .modal_click_outside(true)
         .child(head.transition(rune::Transition::none()).instant_changes())
         .child(el().h(1.0).w_full().fill(i.rule).a11y_hidden().transition(rune::Transition::none()))
-        .child(scroll.transition(rune::Transition::none()).instant_changes());
+        .child(k.scroll_bar(scroll.transition(rune::Transition::none()).instant_changes()));
     let panel = k.elevate(panel, &k.elevation.overlay);
     layer.push(el().key("settings-scrim").absolute(0.0, 0.0).w_full().h_full().fill(k.c.scrim).token_motion(k.motion.overlay).a11y_hidden());
     layer.push(col().key("settings-layer").absolute(0.0, 0.0).w_full().h_full().px(16.0).pt(top).items_center().transition(rune::Transition::none()).child(panel));

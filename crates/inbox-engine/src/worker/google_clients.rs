@@ -329,8 +329,12 @@ impl Worker {
         }
     }
     pub(super) fn google_client_auth(&mut self, id: u64, i: GoogleClientInput, add: bool) -> Result<()> {
-        let client = self.store.google_client(&i.client)?.ok_or(Fault::Stale)?;
-        let input = GoogleInput { name: i.name, oauth_config: format!("{CLIENT_PREFIX}{}", client.id).into(), api_base: i.api_base, paste: i.paste };
+        let config = if i.client == crate::api::GOOGLE_BUILT_IN {
+            i.client
+        } else {
+            format!("{CLIENT_PREFIX}{}", self.store.google_client(&i.client)?.ok_or(Fault::Stale)?.id)
+        };
+        let input = GoogleInput { name: i.name, oauth_config: config.into(), api_base: i.api_base, paste: i.paste };
         self.google_auth(id, input, add, add)
     }
     /// AddGoogleClient and CheckGoogleClient { New }: the local checks now, Google's in a job.

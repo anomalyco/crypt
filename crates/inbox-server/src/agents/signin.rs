@@ -74,6 +74,8 @@ pub(crate) fn definitions() -> Vec<Value> {
                         "minLength": 1,
                         "description": "A Google client id from ListGoogleClients: sign in with that client instead of the configuration file."
                     },
+                    "app_id": {"type":"string","maxLength":36,"description":"Microsoft only: the public application ID of your own registration."},
+                    "tenant": {"type":"string","maxLength":255,"description":"Microsoft only, with app_id. Defaults to common."},
                     "api_base": {
                         "type": "string",
                         "minLength": 1,
@@ -144,6 +146,11 @@ async fn add_account(served: &Served, agents: &Agents, caller: &Caller, argument
         return Err(CallError::Invalid("api_base is only for Google accounts.".into()));
     }
     // The input takes the name; the record and the task keep one for the answer.
+    let app_id = text(args,"app_id")?;
+    let tenant = text(args,"tenant")?;
+    if (app_id.is_some() || tenant.is_some()) && kind != "microsoft" || tenant.is_some() && app_id.is_none() {
+        return Err(CallError::Invalid("app_id and tenant are for a Microsoft registration.".into()));
+    }
     let account = name.clone();
     // The browser comes back to the engine's own loopback.
     let input = if kind == "google" {
@@ -157,12 +164,27 @@ async fn add_account(served: &Served, agents: &Agents, caller: &Caller, argument
             AccountInput::Google(GoogleInput { name, oauth_config: config, api_base, paste: false })
         }
     } else {
-        AccountInput::Microsoft(microsoft(name))
+        let mut input = microsoft(name);
+        if let Some(app) = app_id {
+            let parts: Vec<_> = app.split('-').collect();
+            let tenant = tenant.unwrap_or("common");
+            if parts.len() != 5 || !parts.iter().zip([8,4,4,4,12]).all(|(p,n)| p.len() == n && p.bytes().all(|b| b.is_ascii_hexdigit())) ||
+               tenant.is_empty() || tenant.len() > 255 || !tenant.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b,b'-'|b'.')) {
+                return Err(CallError::Invalid("Invalid Microsoft application ID or tenant.".into()));
+            }
+            input.client = MicrosoftClient::Own { app: app.to_owned(), tenant: tenant.to_owned() };
+        }
+        AccountInput::Microsoft(input)
     };
+    begin(served, Command::Add(input), kind, account).await
+}
+
+/// Both adding a mailbox and changing its sign-in client use the engine's authorization flow.
+pub(super) async fn begin(served: &Served, command: Command, kind: &'static str, account: String) -> Result<Value, CallError> {
     let request = REQUESTS.fetch_add(1, Ordering::Relaxed);
     let asking = Asking { who: Principal::Local, may: Arc::new(|| true) };
     let mut connection = served.hub.attach(asking);
-    let refused = match connection.submit(ClientMessage::new(request, Command::Add(input)), 0) {
+    let refused = match connection.submit(ClientMessage::new(request, command), 0) {
         Submitted::Queued => None,
         Submitted::Full => Some(Fault::Full),
         Submitted::Gone => Some(Fault::Closed),
@@ -304,6 +326,7 @@ fn remember(request: u64, sign_in: SignIn) {
 /// else the development file, but only for a profile that isn't a test's. The settings file
 /// that can name one is the app's (prefs.json); the service doesn't read it.
 fn google_config(agents: &Agents) -> Option<PathBuf> {
+    if inbox_engine::google_built_in() { return Some(inbox_api::GOOGLE_BUILT_IN.into()); }
     if let Some(path) = inbox_api::lab_var_os!("INBOX_GOOGLE_OAUTH_CONFIG").filter(|path| !path.is_empty()) {
         return Some(path.into());
     }

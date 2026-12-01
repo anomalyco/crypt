@@ -4,14 +4,14 @@
 
 use inbox_core::{Hotkey, Key};
 use inbox_api::Summary;
-use rune::{El, Icon, Tx, icon, row, text};
+use rune::{El, Icon, Tx, icon, row};
 use rune_kit::{Kit, glyphs};
 
 use crate::host::Host;
 use crate::icons;
 use crate::mail::dir::Rights;
 use crate::mail::{Event, Item, Mail};
-use crate::theme::{self, ty, weight};
+use crate::theme;
 
 pub struct Action {
     /// The word on the button; it never changes, so nothing shifts when the state does.
@@ -125,25 +125,16 @@ fn step<S: Host>(k: &Kit, key: &str, glyph: &'static Icon, label: &str, keyname:
     k.interactive(b)
 }
 
-/// "4 of 27" with previous and next.
-pub fn position_control<S: Host>(k: &Kit, mail: &Mail) -> Option<El> {
-    let (at, n) = position(mail)?;
-    let i = theme::ink(k.dark);
-    Some(
-        row()
-            .key("position")
-            .gap(2.0)
-            .center_y()
-            .child(text(format!("{} of {}", crate::mail::dir::grouped(at), crate::mail::dir::grouped(n))).font(weight(ty::META, 450.0)).color(i.faint).mr(6.0))
-            .child(step::<S>(k, "previous", &glyphs::CHEVRON_UP, "Previous conversation", "K", -1))
-            .child(step::<S>(k, "next", &glyphs::CHEVRON_DOWN, "Next conversation", "J", 1)),
-    )
-}
-
-/// The two steps alone, without "3 of 40": a short window's band while a reply is open (109).
+/// Previous and next conversation, and where the open one stands among them ("Next
+/// conversation, 7 of 30") in their names and tooltips only: a "6 of 30" beside the tabs' unread
+/// counts read as two numbers that meant different things (acceptance O14), and Superhuman's
+/// reader shows its arrows alone.
 pub fn step_buttons<S: Host>(k: &Kit, mail: &Mail) -> Option<El> {
-    position(mail)?;
-    Some(row().key("position").gap(2.0).center_y().child(step::<S>(k, "previous", &glyphs::CHEVRON_UP, "Previous conversation", "K", -1)).child(step::<S>(k, "next", &glyphs::CHEVRON_DOWN, "Next conversation", "J", 1)))
+    let (at, n) = position(mail)?;
+    let of = |label: &str, to: usize| if (1..=n).contains(&to) { format!("{label}, {} of {}", crate::mail::dir::grouped(to), crate::mail::dir::grouped(n)) } else { label.to_owned() };
+    let previous = of("Previous conversation", at.saturating_sub(1));
+    let next = of("Next conversation", at + 1);
+    Some(row().key("position").gap(2.0).center_y().child(step::<S>(k, "previous", &glyphs::CHEVRON_UP, &previous, "K", -1)).child(step::<S>(k, "next", &glyphs::CHEVRON_DOWN, &next, "J", 1)))
 }
 
 /// Back, named for where it goes: "‹ Inbox", with Esc beside it where keys show.

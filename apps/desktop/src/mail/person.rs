@@ -2,12 +2,16 @@
 //! column: who they are, and the latest conversations with them, from the engine's own index
 //! (a search for mail from and to their address). Asked once the cursor rests on it, never
 //! while the person is searching (the engine keeps a few searches pageable), and kept for a
-//! while, so going back to someone shows them at once.
+//! while, so going back to someone shows them at once. Once they're here, the people of the rows
+//! either side are asked for too, so J, K and Done land on someone already known and the column
+//! changes in the key's frame, whole (Superhuman's pane follows the focus in the same frame).
 
 use super::*;
 
-/// How long the cursor rests before their conversations are asked for.
+/// How long the cursor rests before their conversations are asked for: a pointer's sweep, and a
+/// key's move (held down, its repeats come quicker than this, so none is asked for on the way).
 const REST: f64 = 0.25;
+const KEY_REST: f64 = 0.06;
 /// Conversations shown, and people kept.
 const SHOWN: usize = 6;
 const KEPT: usize = 24;
@@ -29,6 +33,11 @@ pub struct Person {
     named: Named,
     /// The person last shown, while the next list is on its way: (name, address).
     last: Option<(String, Option<String>)>,
+    /// The conversation the column was about with `last`: left out of their list while the
+    /// column keeps them (a list on its way), as it was while their row had the cursor.
+    last_here: Option<Key>,
+    /// The conversation the column was about with them.
+    here: Option<Key>,
 }
 
 impl Person {
@@ -128,6 +137,61 @@ impl Mail {
         self.person_for_cursor()
     }
 
+    /// Whether everything the column shows of someone is here: both halves of their conversations
+    /// and the count of their files.
+    pub(super) fn person_complete(&self, address: &str) -> bool {
+        self.who.known.iter().any(|k| k.address == address && k.from.is_some() && k.to.is_some()) && self.browse.counts.contains_key(address)
+    }
+
+    /// The person whose column comes next, so their files are asked for.
+    pub(super) fn person_coming(&self) -> Option<(String, Option<String>)> {
+        self.person()
+    }
+
+    /// The people of the rows either side of the cursor (the next first), by lowercased address,
+    /// less the one the column is about: asked for ahead, so the next key lands on someone known.
+    pub(super) fn person_ahead(&self) -> Vec<String> {
+        if self.finder.is_some() || self.about_something_else() || self.list_settling() {
+            return Vec::new();
+        }
+        let Some(item @ Item::Thread(_)) = self.cursor() else { return Vec::new() };
+        let Some(at) = self.list.position(&item) else { return Vec::new() };
+        // The nearest conversation row each way (headings and bundles aren't anyone's).
+        let near = |up: bool| -> Option<Key> {
+            let mut j = at;
+            for _ in 0..4 {
+                j = if up { j.checked_sub(1)? } else { j + 1 };
+                if let Some(Item::Thread(k)) = row_item(self.list.row(j)?) {
+                    return Some(k);
+                }
+            }
+            None
+        };
+        let mut out = Vec::new();
+        for k in [near(false), near(true)].into_iter().flatten() {
+            if let Some(s) = self.summary(&k)
+                && let Some((_, Some(a))) = self.other(&k, s)
+            {
+                let a = a.to_lowercase();
+                if a != self.who.address && !out.contains(&a) && !a.chars().any(|c| c.is_whitespace() || c == '"') {
+                    out.push(a);
+                }
+            }
+        }
+        out
+    }
+
+    /// The half of someone's question still to ask (true: mail to them), where what's known of
+    /// them is from an older mailbox or missing.
+    pub(super) fn person_missing(&self, address: &str) -> Option<bool> {
+        match self.who.known.iter().find(|k| k.address == address && k.revision == self.latest) {
+            None => Some(true),
+            Some(k) if k.to.is_none() => Some(true),
+            Some(k) if k.from.is_none() => Some(false),
+            Some(_) => None,
+        }
+    }
+
     /// Something other than the cursor's row is what the column is about: a message being written,
     /// the picks, the drafts, the scheduled messages, a search with nothing found.
     fn about_something_else(&self) -> bool {
@@ -193,10 +257,13 @@ impl Mail {
         let (from, to) = (k.from.as_ref()?, k.to.as_ref()?);
         // The conversation left out is the one the column was about when it was held: a pointer's
         // move doesn't put another of that person's conversations in or take one out.
+        // While a list is on its way the column keeps the person it had: what it leaves out is
+        // the conversation it was about with them, not the cursor's row in the coming list.
         let here = match &self.who.held {
             Some(held) => held.here.clone(),
             None => match self.cursor() {
-                Some(Item::Thread(key)) if !self.composing_new() => Some(key),
+                Some(Item::Thread(key)) if !self.composing_new() && self.summary(&key).is_some() => Some(key),
+                _ if !self.composing_new() && self.list_settling() => self.who.last_here.clone(),
                 _ => None,
             },
         };
@@ -219,18 +286,26 @@ impl Mail {
         // has rested (a key's or a click's move lets go at once, in set_selection). So a sweep
         // across rows leaves the column as it was; the first frame after the rest shows the
         // person it ended on.
+        let pointer = self.who.held.is_some();
         if let Some(held) = &self.who.held {
             if now < held.due {
                 return None;
             }
             self.who.held = None;
         }
+        self.who.here = match self.cursor() {
+            Some(Item::Thread(key)) => Some(key),
+            _ => None,
+        };
         let person = self.person_for_cursor();
         // Kept while the list is settling (the column holds it); a row that's here with no one
         // else in it, or a list that has landed with no one, keeps no one.
         let present = matches!(self.cursor(), Some(Item::Thread(key)) if self.summary(&key).is_some());
         if let Some(p) = &person {
             self.who.last = Some(p.clone());
+            if present {
+                self.who.last_here = self.who.here.clone();
+            }
         } else if present || !self.list_settling() {
             self.who.last = None;
         }
@@ -243,12 +318,15 @@ impl Mail {
         if self.who.address.is_empty() {
             return None;
         }
-        self.who.due = now + REST;
+        self.who.due = now + if pointer { REST } else { KEY_REST };
+        // The column shows the new person in this frame either way: whole where they were asked
+        // for ahead (the row was beside the cursor), else their name now and the rest as it comes.
         let fresh = self.who.known.iter().any(|k| k.address == self.who.address && k.revision == self.latest && k.from.is_some() && k.to.is_some());
         if !fresh {
             self.who.ask = vec![true, false];
         }
-        (!fresh).then_some(self.who.due)
+        // Wake when the rest is due: theirs, or the people either side's.
+        Some(self.who.due)
     }
 
     /// The command menu's words, where they could be someone's name.
@@ -284,7 +362,8 @@ impl Mail {
         } else if self.named_near(&words) {
             // A letter typed or taken back: what was answered for the words before, narrowed to
             // the rows still called the words, stands in until the engine says.
-            named.hits.iter().filter(|s| self.others(s).iter().any(|n| called(n, &words))).collect()
+            // (By address too, as the engine's from: matches: a row it found by its address stays.)
+            named.hits.iter().filter(|s| self.others(s).iter().any(|n| called(n, &words)) || s.people.iter().filter(|p| !p.me).filter_map(|p| p.address.as_deref()).any(|a| called(a, &words))).collect()
         } else {
             Vec::new()
         };
@@ -321,14 +400,8 @@ impl Mail {
         others.iter().find(|n| called(n, &words)).or(others.first()).cloned().unwrap_or_else(|| "Me".to_owned())
     }
 
-    /// Someone in the results is called what's typed.
-    pub(super) fn names_someone(&self) -> bool {
-        let words = self.named_now();
-        self.who.named.hits.iter().any(|s| self.others(s).iter().any(|n| called(n, &words)))
-    }
-
     fn named_answer(&mut self, words: String, page: Option<inbox_api::SearchPage>) {
-        // The row under the menu's cursor stays under it as mail comes in above.
+        // The row under the menu's cursor stays under it as the mail under the words changes.
         let at = match &self.overlay {
             Overlay::Commands { active, .. } if *active > 0 => self.filtered_commands().get(*active).map(|c| c.event.clone()),
             _ => None,
@@ -354,17 +427,24 @@ impl Mail {
             self.who.busy = true;
             return Some(Req::Person { address: words, to: false });
         }
-        if self.who.busy || self.who.ask.is_empty() || self.last_now < self.who.due || self.finder.is_some() || self.who.address.is_empty() {
+        if self.who.busy || self.last_now < self.who.due || self.finder.is_some() {
             return None;
         }
-        // An address is one word to search's parser; anything else isn't asked.
-        if self.who.address.chars().any(|c| c.is_whitespace() || c == '"') {
-            self.who.ask.clear();
-            return None;
+        if !self.who.ask.is_empty() && !self.who.address.is_empty() {
+            // An address is one word to search's parser; anything else isn't asked.
+            if self.who.address.chars().any(|c| c.is_whitespace() || c == '"') {
+                self.who.ask.clear();
+                return None;
+            }
+            let to = self.who.ask.remove(0);
+            self.who.busy = true;
+            return Some(Req::Person { address: self.who.address.clone(), to });
         }
-        let to = self.who.ask.remove(0);
+        // The cursor's person is here (or there is none): the people either side, a half at a time.
+        let ahead = self.person_ahead().into_iter().find_map(|a| self.person_missing(&a).map(|to| (a, to)));
+        let (address, to) = ahead?;
         self.who.busy = true;
-        Some(Req::Person { address: self.who.address.clone(), to })
+        Some(Req::Person { address, to })
     }
 
     /// Whether both halves of the question about this person are out or answered.

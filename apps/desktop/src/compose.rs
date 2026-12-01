@@ -38,6 +38,9 @@ use serde::{Deserialize, Serialize};
 
 /// The hold between Send and the message leaving, during which Undo takes it back.
 pub const HOLD_SECS: f64 = 10.0;
+/// How long a message the engine sent stays drawn in its conversation waiting for the copy the
+/// conversation will show (`Outbox::outgoing_for`).
+pub const COPY_WAIT_MS: i64 = 10_000;
 /// How long after its hold a message nobody has taken counts as waiting rather than sending.
 const WAIT_GRACE_MS: i64 = 1500;
 
@@ -53,9 +56,7 @@ pub fn shortened(t: &str) -> String {
 
 /// A forward's block over the original starts with this line.
 pub const FORWARD_MARK: &str = "---------- Forwarded message ----------";
-/// Sending is off for the account: it can't send at all yet (the engine switches sending on by
-/// itself once it can, with its send check). Said the same everywhere it shows.
-pub const CANT_SEND: &str = "Sending isn't switched on yet.";
+pub const CANT_SEND: &str = "No outgoing account is available.";
 /// A refusal the server gave no reason for (7R6: a 404 was worded as the addresses' fault).
 const REJECTED: &str = "The server didn't accept it and didn't say why, so nothing was sent. Try sending it again.";
 
@@ -665,6 +666,13 @@ pub fn senders(dir: &crate::mail::dir::Dir, d: &Draft, first: Option<&str>) -> V
     out
 }
 
+/// The address a draft of `account`'s goes from until the engine names its From: the account's
+/// default send-as address, else its own (as the engine picks for a new message).
+pub fn default_sender(dir: &crate::mail::dir::Dir, account: &str) -> Option<String> {
+    let a = dir.accounts.iter().find(|a| a.info.id == account)?;
+    a.identities.iter().find(|i| i.default && i.verified).map(|i| i.address.clone()).or_else(|| a.info.address.clone()).filter(|x| !x.trim().is_empty())
+}
+
 /// Names two or more of the person's addresses share (lowercased): an address with one of
 /// them is shown as the address alone, since the name can't say which (108: six send-as
 /// addresses, all "Ryan Vogel").
@@ -699,23 +707,6 @@ pub fn named(d: &Draft) -> Option<String> {
         let first = all.first()?.clone();
         Some(if all.len() > 1 { format!("to {first} and {} more", all.len() - 1) } else { format!("to {first}") })
     })
-}
-
-/// From in a compact header (a short window): the part of the address that tells it from the
-/// person's other addresses, never a name alone (108). The part before the @ when no other
-/// address of theirs has it; else "@domain" when no other has that (Ryan's six are all jordan@:
-/// "jordan@post…" was cut in the one part that differs); else the whole address.
-pub fn sender_compact(dir: &crate::mail::dir::Dir, address: &str) -> String {
-    let (local, domain) = address.split_once('@').map_or((address, ""), |(l, d)| (l, d));
-    let others: Vec<&str> = dir.accounts.iter().flat_map(|a| a.identities.iter().filter(|i| i.verified).map(|i| i.address.as_str()).chain(a.info.address.as_deref())).filter(|x| !x.eq_ignore_ascii_case(address)).collect();
-    let part = |x: &str, i: usize| x.split('@').nth(i).unwrap_or("").to_lowercase();
-    if !local.is_empty() && !others.iter().any(|x| part(x, 0) == local.to_lowercase()) {
-        local.to_owned()
-    } else if !domain.is_empty() && !others.iter().any(|x| part(x, 1) == domain.to_lowercase()) {
-        format!("@{domain}")
-    } else {
-        address.to_owned()
-    }
 }
 
 /// An address of the person's, as the reader names it: "me" when it's `account`'s, "me · beta"
@@ -1090,7 +1081,7 @@ fn why(f: &Fault) -> String {
         Fault::Provider(p) if p.reason == "fromNotVerified" => "This From address isn't verified in Gmail, so it can't send yet. Choose another From.".to_owned(),
         // The engine's round 12: an address the account had in From that Gmail no longer lists.
         Fault::Provider(p) if p.reason == "fromGone" => "This From address is no longer an address of this account. Choose another From.".to_owned(),
-        Fault::Provider(p) if matches!(p.reason, "sendCheckRequired" | "smtpTestRequired") => CANT_SEND.to_owned(),
+        Fault::Provider(p) if p.reason == "smtpTestRequired" => CANT_SEND.to_owned(),
         // Over the account's send_limit (the line by the files said so before Send).
         Fault::Provider(p) if p.reason == "messageTooLarge" => "Its files are over what this account can send in one message. Remove some files, or send them in two messages.".to_owned(),
         Fault::Provider(p) if matches!(p.reason, "attachmentNotReady" | "attachmentsNotReady") => crate::words::FILE_NOT_READY.to_owned(),
@@ -1233,17 +1224,17 @@ fn attach_refused(f: &Fault, name: &str) -> String {
 fn failure_words(f: Option<&inbox_api::SendFailure>) -> String {
     use inbox_api::SendFailure as F;
     match f {
-        Some(F::RecipientRefused) => "The server didn't accept one of the addresses. Check them and send it again.".to_owned(),
-        Some(F::MessageTooLarge) => "It's too large for the server to send. Remove some files and send it again.".to_owned(),
+        Some(F::RecipientRefused) => "The server refused a recipient address.".to_owned(),
+        Some(F::MessageTooLarge) => "The message is larger than the server allows.".to_owned(),
         Some(F::SignInNeeded) => "Sign in to this account again in Settings › Accounts, then send it again.".to_owned(),
         Some(F::SenderNotAllowed) => crate::words::SENDER_REFUSED.to_owned(),
-        Some(F::SubmissionDisabled) => crate::words::MS_SMTP_OFF.to_owned(),
+        Some(F::SubmissionDisabled) => "The server refused the message because the organization disabled SMTP for this mailbox.".to_owned(),
         Some(F::RateLimited { retry_after }) => crate::words::plural(retry_after.map_or(1, |s| s.div_ceil(60).max(1) as usize), "The server asked Crypt to wait before sending more. Try again in a minute.", "The server asked Crypt to wait before sending more. Try again in {n} minutes."),
         Some(F::ServerSaidNo { text, .. }) if !text.trim().is_empty() => {
             // Its words, without the reply code ahead of them ("550 5.7.1").
             let words: Vec<&str> = text.split_whitespace().skip_while(|w| w.trim_end_matches('-').chars().all(|c| c.is_ascii_digit() || c == '.')).collect();
             let line: String = words.join(" ").chars().take(160).collect();
-            if line.is_empty() { REJECTED.to_owned() } else { format!("The server didn't accept it. It said: “{line}”") }
+            if line.is_empty() { REJECTED.to_owned() } else { format!("The server refused the message: “{line}”.") }
         }
         _ => REJECTED.to_owned(),
     }
@@ -1302,6 +1293,9 @@ pub struct Outbox {
     /// People matching what's typed in a recipient field: (name, address), and the query.
     pub people: Vec<(String, String)>,
     pub people_query: String,
+    /// Of `people`, the addresses the impostor guard would doubt (lowercased): ones with the name
+    /// of someone the person writes to at another address, never written to themselves (W7).
+    people_doubt: Vec<String>,
     /// Names found for addresses committed bare: (address, name), until applied.
     named: Vec<(String, String)>,
     /// The demo's drafts file couldn't be written the last time (a full disk, a read-only
@@ -1425,7 +1419,7 @@ impl Outbox {
         let dir = profile.map(Path::to_path_buf);
         let files: HashMap<String, Local> = dir.as_ref().and_then(|d| std::fs::read(d.join(FILES_FILE)).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         tidy_pasted(dir.as_deref(), &files, &drafts);
-        Outbox { relays: HashMap::new(), file, dir, files, drafts, outgoing: Vec::new(), answers: HashMap::new(), sent_files: Vec::new(), discarded: None, seq: 0, queue: Vec::new(), comes_back: false, carry: HashSet::new(), on: String::new(), held: HashMap::new(), sent_said: HashMap::new(), reread: HashSet::new(), known: HashMap::new(), saving: HashSet::new(), again: HashSet::new(), keep: HashSet::new(), drop: HashSet::new(), listed: HashSet::new(), retried: HashSet::new(), happened: Vec::new(), people: Vec::new(), people_query: String::new(), named: Vec::new(), write_failed: std::cell::Cell::new(false), image_senders: None, images_changed: false, sent_counts: std::collections::BTreeMap::new(), flush_wanted: HashSet::new(), countdown: None, file_ops: Vec::new(), cancelled: HashSet::new(), files_done: HashSet::new(), told_sign_in: HashSet::new(), token: 0 }
+        Outbox { relays: HashMap::new(), file, dir, files, drafts, outgoing: Vec::new(), answers: HashMap::new(), sent_files: Vec::new(), discarded: None, seq: 0, queue: Vec::new(), comes_back: false, carry: HashSet::new(), on: String::new(), held: HashMap::new(), sent_said: HashMap::new(), reread: HashSet::new(), known: HashMap::new(), saving: HashSet::new(), again: HashSet::new(), keep: HashSet::new(), drop: HashSet::new(), listed: HashSet::new(), retried: HashSet::new(), happened: Vec::new(), people: Vec::new(), people_query: String::new(), people_doubt: Vec::new(), named: Vec::new(), write_failed: std::cell::Cell::new(false), image_senders: None, images_changed: false, sent_counts: std::collections::BTreeMap::new(), flush_wanted: HashSet::new(), countdown: None, file_ops: Vec::new(), cancelled: HashSet::new(), files_done: HashSet::new(), told_sign_in: HashSet::new(), token: 0 }
     }
 
     /// The profile folder, where pasted pictures go.
@@ -2423,7 +2417,7 @@ impl Outbox {
                 let o = self.outgoing.remove(at);
                 self.drafts.push(o.draft.clone());
                 self.write();
-                self.happened.push(Happened::Failed(o.draft, "The server didn't accept one of the addresses. Check them and send it again.".to_owned()));
+                self.happened.push(Happened::Failed(o.draft, "The server refused a recipient address.".to_owned()));
             }
         }
         changed
@@ -2508,10 +2502,13 @@ impl Outbox {
     }
 
     /// What a conversation shows of its messages on their way. Once the engine has accepted
-    /// one, the conversation has the message itself.
-    pub fn outgoing_for(&self, thread: &Key) -> impl Iterator<Item = &Outgoing> {
+    /// one, the conversation has the message itself: it stays until the conversation shows that
+    /// copy (`thread_view`; W5: for a frame between them the reply under it moved up into its
+    /// place), at most `COPY_WAIT_MS`. One Undo is taking back stays until its draft is back,
+    /// which takes its place in that frame (the words travel from it, `Tx::launch`).
+    pub fn outgoing_for(&self, thread: &Key, now_ms: i64) -> impl Iterator<Item = &Outgoing> {
         let t = (thread.account.clone(), thread.id.clone());
-        self.outgoing.iter().filter(move |o| o.draft.thread.as_ref() == Some(&t) && !o.undo && !matches!(o.state, SendState::Failed(_)) && !(o.draft.engine && o.state == SendState::Sent))
+        self.outgoing.iter().filter(move |o| o.draft.thread.as_ref() == Some(&t) && !matches!(o.state, SendState::Failed(_)) && !(o.draft.engine && o.state == SendState::Sent && now_ms - o.at_ms > COPY_WAIT_MS))
     }
 
     /// The engine answered `ask`.
@@ -2765,6 +2762,8 @@ impl Outbox {
             }
             (Ask::People { query }, Ok(Answer::People(hits))) => {
                 if query == self.people_query {
+                    let name = |n: &str| n.trim().to_lowercase();
+                    self.people_doubt = hits.iter().filter(|h| !h.written_to && !name(&h.name).is_empty() && hits.iter().any(|o| o.written_to && name(&o.name) == name(&h.name) && !o.address.eq_ignore_ascii_case(&h.address))).map(|h| h.address.to_ascii_lowercase()).collect();
                     self.people = hits.into_iter().map(|h| (h.name, h.address)).collect();
                 }
             }
@@ -3032,6 +3031,7 @@ impl Outbox {
                 return;
             }
             "rejected" => {
+                if matches!(o.state, SendState::Failed(_)) { return; }
                 o.asking = true;
                 o.state = SendState::Failed(failure_words(s.failure.as_ref()));
                 let id = o.draft.id.clone();
@@ -3190,6 +3190,22 @@ pub struct Composer {
     pub later_at: Option<i64>,
     /// The writing area just opened: the view scrolls it into sight once.
     pub reveal: bool,
+    /// A reply's To, Cc and Bcc shown as their rows (a press on its one-line summary, ⇧⌘O, a
+    /// key into one of them); until then a reply shows who it goes to on one line.
+    pub recipients_open: bool,
+    /// Files are being dragged over the writing area.
+    pub drop_over: bool,
+    /// A reply just opened at its conversation's end: the next frame (its card laid out) glides the
+    /// conversation to show it (`App::reveal_composer`).
+    pub glide_end: bool,
+    /// Until when (frame clock) that glide runs: nothing holds the reply where it shows meanwhile.
+    pub gliding_until: f64,
+    /// When that glide was asked for: while it runs the card's foot rides with the card instead
+    /// of holding to the pane's foot (it showed there alone, the card still under the fold).
+    pub glide_began: Option<Instant>,
+    /// Undo asked for a sent reply (its outgoing id): when its draft comes back, its words travel
+    /// from the message on its way back into the card (`App::reveal_composer`).
+    pub undoing: Option<u64>,
     /// The highlighted suggestion under a recipient field, and whether Escape put them away.
     pub pick_at: usize,
     pub people_hidden: bool,
@@ -3283,6 +3299,12 @@ impl Composer {
             later: TextEdit::new(""),
             later_at: None,
             reveal: false,
+            recipients_open: false,
+            drop_over: false,
+            undoing: None,
+            glide_end: false,
+            gliding_until: 0.0,
+            glide_began: None,
             pick_at: 0,
             people_hidden: false,
             dirty: None,
@@ -3336,9 +3358,16 @@ impl Composer {
         })
     }
 
+    /// The conversation is gliding to a reply just opened (`glide_began`, for about its spring).
+    pub fn gliding(&self) -> bool {
+        self.glide_began.is_some_and(|at| at.elapsed() < Duration::from_millis(450))
+    }
+
     /// Shows `d` in the fields, caret and all.
     pub fn load(&mut self, mut d: Draft) {
         self.later_open = false;
+        self.recipients_open = false;
+        self.drop_over = false;
         self.later = TextEdit::new("");
         self.asked_no_subject = false;
         self.asked_no_file = false;
@@ -3438,7 +3467,15 @@ impl Composer {
     /// Who to suggest under recipient field `f` for what's typed there: the engine's people
     /// (written to first, then recent), or for the demo's accounts the people in conversations
     /// read this run. Those already in the field are left out.
-    pub fn suggestions(&self, f: Field, seen: &[(String, String)]) -> Vec<(String, String)> {
+    /// Why the impostor guard doubts a suggested address (W7), in a few words: a sign on a message
+    /// from it read this run (`doubtful`, Mail's), or it has the name of someone the person writes
+    /// to at another address and was never written to.
+    pub fn doubt(&self, address: &str, doubtful: &[(String, String)]) -> Option<String> {
+        let a = address.to_ascii_lowercase();
+        doubtful.iter().find(|(x, _)| *x == a).map(|(_, why)| why.clone()).or_else(|| self.outbox.people_doubt.contains(&a).then(|| crate::words::NOT_USUAL_ADDRESS.to_owned()))
+    }
+
+    pub fn suggestions(&self, f: Field, seen: &[(String, String)], doubtful: &[(String, String)]) -> Vec<(String, String)> {
         let edit = self.edit_ref(f);
         let typed = edit.text.trim().to_lowercase();
         if typed.is_empty() || !edit.focused || self.people_hidden || !Field::RECIPIENTS.contains(&f) {
@@ -3469,7 +3506,8 @@ impl Composer {
         // The engine ranks and filters (accents folded, how often, own addresses and list senders
         // out: round 4); the app only leaves out who's already in the field.
         let mut seen_addr: Vec<String> = Vec::new();
-        mine.into_iter()
+        let mut found: Vec<(String, String)> = mine
+            .into_iter()
             .chain(list)
             .filter(|(_, a)| !taken(a))
             .filter(|(_, a)| {
@@ -3478,8 +3516,12 @@ impl Composer {
                 seen_addr.push(a);
                 new
             })
-            .take(6)
-            .collect()
+            .collect();
+        // An address the impostor guard doubts comes after the rest, marked (W7: "Ana Ruiz" at
+        // the impostor's address was offered as an equal of the real one).
+        found.sort_by_key(|(_, a)| self.doubt(a, doubtful).is_some());
+        found.truncate(6);
+        found
     }
 
     /// The token a suggestion becomes.
@@ -3626,6 +3668,9 @@ impl Composer {
         for g in [Field::To, Field::Cc, Field::Bcc, Field::Subject, Field::Body, Field::Quote] {
             self.edit(g).focused = g == f;
         }
+        if Field::RECIPIENTS.contains(&f) {
+            self.recipients_open = true;
+        }
         self.revision += 1;
     }
 
@@ -3644,6 +3689,24 @@ impl Composer {
         }
         self.touch();
         self.revision += 1;
+    }
+
+    /// Superhuman's "move to Bcc" for an introduction (⇧⌘I): who the reply was to (the
+    /// introducer) goes to Bcc and the people copied (the ones introduced) become its To. Nothing
+    /// changes, and false comes back, when no one is copied.
+    pub fn move_to_bcc(&mut self) -> bool {
+        let Some(d) = self.draft.as_mut() else { return false };
+        if d.fields.cc.is_empty() {
+            return false;
+        }
+        let to = std::mem::replace(&mut d.fields.to, std::mem::take(&mut d.fields.cc));
+        d.fields.show_cc = true;
+        d.fields.show_bcc = true;
+        self.add_tokens(Field::Bcc, to);
+        self.recipients_open = true;
+        self.touch();
+        self.revision += 1;
+        true
     }
 
     /// Bcc shown, beside a Cc that came with a reply all.

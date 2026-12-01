@@ -192,11 +192,15 @@ pub struct Named {
     pub at_ms: i64,
 }
 
+/// Conversations each of the brief's lists names, at most: the app says three, one person once
+/// and only the place's account's, so it's given enough to choose from.
+const NAMED: usize = 50;
+
 /// What the morning brief says, from the mail here.
 #[derive(Clone, Debug, Default)]
 pub struct Morning {
     /// Conversations from people that came in since last night and are unread, newest first
-    /// (at most three), and how many there are.
+    /// (at most NAMED), and how many there are.
     pub overnight: Vec<Named>,
     pub overnight_total: usize,
     /// Invitations that start today, soonest first (at most two).
@@ -204,7 +208,7 @@ pub struct Morning {
     /// Reminders that come back today, soonest first (at most two).
     pub back: Vec<Named>,
     /// Conversations still waiting on the person from before last night, newest first (at most
-    /// three), and how many.
+    /// NAMED), and how many.
     pub waiting: Vec<Named>,
     pub waiting_total: usize,
 }
@@ -235,7 +239,7 @@ impl Store {
                 continue;
             }
             m.overnight_total += 1;
-            if m.overnight.len() < 3 {
+            if m.overnight.len() < NAMED {
                 m.overnight.push(Named { account, conversation, who, address, subject, at_ms });
             }
         }
@@ -282,7 +286,7 @@ impl Store {
                 continue;
             }
             m.waiting_total += 1;
-            if m.waiting.len() < 3 {
+            if m.waiting.len() < NAMED {
                 m.waiting.push(Named { account, conversation, who: name, address, subject, at_ms });
             }
         }

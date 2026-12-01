@@ -1,5 +1,5 @@
 //! The morning brief: from the first look at the inbox each morning until noon, one quiet
-//! paragraph under the band. Who wrote since last night, what's on today (invitations, reminders
+//! line under the band, on each of the inbox's splits. Who wrote since last night, what's on today (invitations, reminders
 //! coming back), and who's still waiting on the person's answer from before, each part a link
 //! that opens its mail. Put away with its close button, it stays away for the rest of the day.
 
@@ -17,10 +17,35 @@ use crate::theme::{self, frame as f, ty};
 
 /// The link that opens the conversations waiting on the person.
 const WAITING: &str = "waiting";
+/// Its Hide button's key.
+const HIDE: &str = "brief-close";
 
 /// A name as it's said in passing: the first word of it.
 fn first(name: &str) -> &str {
     name.split_whitespace().next().unwrap_or(name).trim_end_matches(',')
+}
+
+/// Whom a list names (three at most, each person once: Marcus's two conversations are one
+/// Marcus) and how many more people there are; conversations past those the engine named count
+/// as one person each.
+fn people(v: &[Named], total: usize) -> (Vec<&Named>, usize) {
+    // People by their whole name (two Marcuses are two people); those named, by the first name
+    // said (never "Marcus, Marcus").
+    let mut people: Vec<String> = vec![];
+    let mut named: Vec<&Named> = vec![];
+    for n in v {
+        let whole = n.who.trim().to_lowercase();
+        if people.contains(&whole) {
+            continue;
+        }
+        people.push(whole);
+        if named.len() < 3 && !named.iter().any(|o| first(&o.who).eq_ignore_ascii_case(first(&n.who))) {
+            named.push(n);
+        }
+    }
+    let all = people.len() + total.saturating_sub(v.len());
+    let more = all.saturating_sub(named.len());
+    (named, more)
 }
 
 /// "A", "A and B", "A, B and C".
@@ -55,8 +80,8 @@ fn words(m: &Morning, clock: &inbox_core::LocalClock) -> (String, Vec<(Range<usi
     };
     let id = |n: &Named| n.key.row_key();
     if m.overnight_total > 0 {
-        let more = m.overnight_total.saturating_sub(m.overnight.len());
-        let names: Vec<(String, String)> = m.overnight.iter().map(|n| (first(&n.who).to_owned(), id(n))).collect();
+        let (named, more) = people(&m.overnight, m.overnight_total);
+        let names: Vec<(String, String)> = named.into_iter().map(|n| (first(&n.who).to_owned(), id(n))).collect();
         let tail = match more {
             0 => " wrote.".to_owned(),
             1 => ", and one more.".to_owned(),
@@ -101,8 +126,8 @@ fn words(m: &Morning, clock: &inbox_core::LocalClock) -> (String, Vec<(Range<usi
         t.push_str("waiting on your answer");
         links.push((start..t.len(), WAITING.to_owned()));
         t.push_str(": ");
-        let more = m.waiting_total.saturating_sub(m.waiting.len());
-        let names: Vec<(String, String)> = m.waiting.iter().map(|n| (first(&n.who).to_owned(), id(n))).collect();
+        let (named, more) = people(&m.waiting, m.waiting_total);
+        let names: Vec<(String, String)> = named.into_iter().map(|n| (first(&n.who).to_owned(), id(n))).collect();
         let n = names.len();
         for (i, (said, link)) in names.into_iter().enumerate() {
             if i > 0 {
@@ -121,6 +146,12 @@ fn words(m: &Morning, clock: &inbox_core::LocalClock) -> (String, Vec<(Range<usi
     (t, links)
 }
 
+/// Put away for today; the keys go back to the list the button leaves.
+fn hide(s: &mut App, tx: &mut Tx) {
+    s.send(Event::Know(KnowEvent::PutAway), tx);
+    tx.focus(crate::parts::list::KEY, false);
+}
+
 /// The brief, while it's the morning and it has something to say.
 pub fn block(s: &App, k: &Kit) -> Option<El> {
     let mail = &s.mail;
@@ -129,9 +160,10 @@ pub fn block(s: &App, k: &Kit) -> Option<El> {
     }
     let m = mail.morning()?;
     let i = theme::ink(k.dark);
-    let (said, links) = words(m, mail.clock());
+    let (said, links) = words(&m, mail.clock());
     let spans: Vec<Span> = links.iter().map(|(r, _)| Span::new(r.start, r.end).color(i.text)).collect();
-    let mut t = rich(said.clone(), spans).key("brief-words").font(ty::UI).color(i.muted).w_full().grow(1.0).shrink().min_w(0.0).label(said);
+    // One line at every width, on every split: the first row stays where it is as tabs change.
+    let mut t = rich(said.clone(), spans).key("brief-words").font(ty::UI).color(i.muted).truncate().w_full().grow(1.0).shrink().min_w(0.0).label(said);
     for (r, id) in &links {
         t = t.link(Link::new(r.clone(), id.clone()).hover(LinkPaint::new().underline(i.text)));
     }
@@ -144,7 +176,7 @@ pub fn block(s: &App, k: &Kit) -> Option<El> {
         }
     });
     let close = row()
-        .key("brief-close")
+        .key(HIDE)
         .role("button")
         .label("Hide until tomorrow")
         .help("Hide until tomorrow")
@@ -157,6 +189,20 @@ pub fn block(s: &App, k: &Kit) -> Option<El> {
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
         .cursor(rune::Cursor::Pointer)
         .child(icon(&glyphs::CLOSE, 12.0).color(i.faint).group_color(i.muted).a11y_hidden())
-        .on_press_tx(|s: &mut App, tx: &mut Tx| s.send(Event::Know(KnowEvent::PutAway), tx));
-    Some(row().key("brief").role("note").w_full().pl(f::text_x()).pr(f::end() - 6.0).pt(2.0).pb(12.0).gap(12.0).items_start().child(t).child(k.interactive(close).mt(-4.0)))
+        .on_press_tx(hide)
+        // Its own keys (Return, Space) make it a Tab stop after the brief's words, as a link is,
+        // without Full Keyboard Access.
+        .on_key(|s: &mut App, ev: &rune::KeyEvent, tx: &mut Tx| {
+            let plain = !(ev.mods.cmd || ev.mods.alt || ev.mods.ctrl || ev.mods.shift);
+            if plain && (ev.key == rune::Key::Enter || matches!(&ev.key, rune::Key::Text(t) if t == " ")) {
+                hide(s, tx);
+                return true;
+            }
+            false
+        });
+    // It and the selection line take each other's place in a frame (picking starts or ends):
+    // its fade ran its words through "1 selected" and the line's buttons.
+    // A region of its own: F6 takes the keys to it from the list (its links, then Hide, by Tab),
+    // and on to the next pane; the list keeps J and K.
+    Some(row().key("brief").role("region").label("Morning brief").w_full().pl(f::text_x()).pr(f::end() - 6.0).pt(2.0).pb(12.0).gap(12.0).items_start().child(t).child(k.interactive(close).mt(-4.0)).transition(rune::Transition::none()))
 }

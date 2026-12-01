@@ -93,7 +93,7 @@ impl Imap {
         match wire.command(create).await {
             // Another client may have created it since LIST. Confirm it exists either way.
             Ok(_) | Err(Error::Refused) => {
-                self.folders = Self::list_folders(wire, &self.account).await?;
+                self.folders = Self::list_folders(wire, &self.account, &self.caps).await?;
                 if self.folders.values().any(|f| f.name == name) { Ok(()) } else { Err(Error::Refused) }
             }
             Err(e) => Err(e),
@@ -186,10 +186,16 @@ impl Imap {
         if st.wire.examine(&to.name).await?.0 != dest_gen {
             return Ok(Ambiguous);
         }
-        let ids = st
-            .wire
-            .search_uids(&format!("UID SEARCH UID {floor}:*"))
-            .await?;
+        // Gmail's All Mail has the message from before the move, so it's looked for there by its
+        // Message-ID, not among what has come since.
+        let (query, floor) = if to.all_mail {
+            let mid = sig.rsplit(':').next().and_then(|v| URL_SAFE_NO_PAD.decode(v).ok()).and_then(|v| String::from_utf8(v).ok()).filter(|m| m.is_ascii() && !m.contains(['"', '\\', '\r', '\n']));
+            let Some(mid) = mid else { return Ok(Ambiguous) };
+            (format!("UID SEARCH HEADER Message-ID \"{mid}\""), 0)
+        } else {
+            (format!("UID SEARCH UID {floor}:*"), floor)
+        };
+        let ids = st.wire.search_uids(&query).await?;
         // A batch moves up to 1,000 at once: its witnesses share one floor.
         if ids.len() > 2048 {
             return Ok(Ambiguous);
@@ -212,6 +218,10 @@ impl Imap {
         Ok(match (original, matches.as_slice()) {
             (true, []) => Original,
             (false, [(n, _)]) => Destination(format!("{dest}:{dest_gen}:{n}")),
+            // In All Mail either way: still where it was, so not moved.
+            (true, _) if to.all_mail => Original,
+            // Out of All Mail is a copy: it's there still, and where it was to go.
+            (true, [(n, _)]) if from.all_mail => Destination(format!("{dest}:{dest_gen}:{n}")),
             _ => Ambiguous,
         })
     }
@@ -333,7 +343,8 @@ impl Imap {
     /// Many messages of one folder at once: UID STORE by set for read and star; UID MOVE by set
     /// for a move (UID COPY, then STORE \Deleted and UID EXPUNGE of that set, where MOVE is
     /// missing; refused without UIDPLUS, whose COPYUID gives the new UIDs and whose UID EXPUNGE
-    /// touches nothing else). Per message: Changed (with its new key after a move), Unchanged
+    /// touches nothing else). Out of Gmail's All Mail it is UID COPY alone, and nothing is ever
+    /// flagged deleted or expunged there. Per message: Changed (with its new key after a move), Unchanged
     /// (already so), Gone (not in the folder now), Uncertain (moved but its new UID not said).
     async fn apply_set(&self, op: s::BoundOperation) -> Result<s::ApplyReport> {
         let mut locs = vec![];
@@ -400,7 +411,11 @@ impl Imap {
                     if !has("UIDPLUS") || self.folders.get(from).map(|f| &f.name) != Some(&folder.name) {
                         return Err(Error::Unsupported);
                     }
-                    let to_name = self.folders.get(to).ok_or(Error::Gone)?.name.clone();
+                    let dest = self.folders.get(to).ok_or(Error::Gone)?;
+                    let to_name = dest.name.clone();
+                    // Gmail keeps the message in All Mail whatever else it's in; only Trash and
+                    // Spam take it out, by a move of the server's own.
+                    let stays = folder.all_mail && !(has("MOVE") && matches!(dest.role, s::Role::Trash | s::Role::Junk));
                     let mailbox = || to_name.clone().try_into().map_err(|_| Error::Protocol);
                     let expand = |v: &[UidElement]| -> Vec<u32> {
                         v.iter().flat_map(|e| match e {
@@ -408,7 +423,9 @@ impl Imap {
                             UidElement::Range(a, b) => a.get().min(b.get())..=a.get().max(b.get()),
                         }).collect()
                     };
-                    let reply = if has("MOVE") {
+                    let reply = if stays {
+                        st.wire.command(CommandBody::Copy { sequence_set: set.clone(), mailbox: mailbox()?, uid: true }).await?
+                    } else if has("MOVE") {
                         // RFC 6851: one command, atomic on the server (never a copy left half done).
                         st.wire.command(CommandBody::Move { sequence_set: set.clone(), mailbox: mailbox()?, uid: true }).await?
                     } else {
@@ -436,8 +453,8 @@ impl Imap {
                         out.insert(by_uid[u].clone(), match moved.remove(u) {
                             Some(k) => (s::Outcome::Changed, Some(k)),
                             // MOVE without COPYUID: moved, its new UID unknown (found again by
-                            // its witness).
-                            None if has("MOVE") => (s::Outcome::Uncertain, None),
+                            // its witness). So too a copy that leaves nothing to take away.
+                            None if has("MOVE") || stays => (s::Outcome::Uncertain, None),
                             // Round 13: a COPY the server didn't confirm: the source stays.
                             None => (s::Outcome::CopiedUnconfirmed, None),
                         });

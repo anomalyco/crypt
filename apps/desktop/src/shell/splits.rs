@@ -36,6 +36,9 @@ pub fn tab_keys(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.key != rune::Key::Tab || m.cmd || m.alt || m.ctrl || s.mail.split_shown().is_none() || !s.mail.has_tabs() || !s.mail.list_shown() {
         return false;
     }
+    if super::turn::stepping(tx) {
+        s.send(Event::HoldTabs, tx);
+    }
     s.send(Event::StepTab(if m.shift { -1 } else { 1 }), tx);
     true
 }

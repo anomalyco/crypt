@@ -30,6 +30,16 @@ pub fn words(m: &ReaderMessage) -> Option<String> {
     })
 }
 
+/// What a suggested recipient's address carries when the guard doubts it (W7), in a few words
+/// beside it: a sign found on a message from it.
+pub fn short_words(sign: &Impostor) -> String {
+    match sign {
+        Impostor::Name { .. } => crate::words::NOT_USUAL_ADDRESS.to_owned(),
+        Impostor::Lookalike { like, .. } => format!("looks like {like}"),
+        Impostor::Unverified { .. } => "not confirmed as its sender".to_owned(),
+    }
+}
+
 /// The line, or None.
 pub fn line(k: &Kit, m: &ReaderMessage) -> Option<El> {
     let said = words(m)?;

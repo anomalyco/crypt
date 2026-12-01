@@ -726,11 +726,29 @@ impl Flow {
     }
 }
 
-const PAGE_DONE: &str = "Google has let Crypt in. Return to Crypt, which is finishing signing in.\n\nYou can close this page.";
-const PAGE_REFUSED: &str = "You didn't allow Crypt, so nothing was added. Return to Crypt to try again.\n\nYou can close this page.";
-const PAGE_BLOCKED: &str = "Your organization doesn't let Crypt use this Google account, so nothing was added. Ask whoever runs your account, then return to Crypt.\n\nYou can close this page.";
-const PAGE_CLOSED: &str = "Signing in was stopped in Crypt, so nothing was added. Return to Crypt to sign in again.\n\nYou can close this page.";
-const PAGE_OTHER: &str = "Crypt isn't waiting for this page. Return to Crypt to sign in.\n\nYou can close this page.";
+const PAGE_DONE: &str = "Google let Crypt in. You can close this page.";
+const PAGE_REFUSED: &str = "Crypt wasn't allowed, so nothing was added. You can close this page.";
+const PAGE_BLOCKED: &str = "Your organization doesn't allow Crypt, so nothing was added. You can close this page.";
+const PAGE_CLOSED: &str = "Signing in was stopped in Crypt. You can close this page.";
+const PAGE_OTHER: &str = "Crypt isn't waiting for this page. You can close it.";
+/// Receive the redirect on a native client's loopback when the engine is on another machine.
+/// The engine still owns the verifier, validates the redirect and exchanges the code.
+pub async fn client_callback(listener: std::net::TcpListener, redirect: Url, state: Zeroizing<String>) -> Result<Zeroizing<String>> {
+    let listener = TcpListener::from_std(listener).map_err(|_| Error::Offline)?;
+    loop {
+        let (mut socket, _) = listener.accept().await.map_err(|_| Error::Offline)?;
+        let request = read_callback(&mut socket).await.map(Zeroizing::new);
+        let valid = request.as_ref().ok().and_then(|raw| Url::parse(raw).ok()).is_some_and(|mut u| {
+            let mut states = u.query_pairs().filter(|(k, _)| k == "state");
+            let matches = states.next().is_some_and(|(_, v)| v == state.as_str()) && states.next().is_none();
+            u.set_query(None);
+            matches && u == redirect
+        });
+        respond_text(&mut socket, if valid { "Return to Crypt to finish signing in." } else { PAGE_OTHER }, !valid).await;
+        if valid { return request; }
+    }
+}
+
 /// Read one HTTP request's head from the loopback socket: the full callback address.
 pub(crate) async fn read_callback(socket: &mut tokio::net::TcpStream) -> Result<String> {
     tokio::time::timeout(Duration::from_secs(3), async {

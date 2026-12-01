@@ -1,64 +1,91 @@
-//! How to add an address: which provider, how to sign in, and the IMAP and SMTP servers. Known
-//! providers by domain first, then the provider's autoconfig and Thunderbird's database
-//! (https only), then DNS (MX names the provider; SRV per RFC 6186/8314), then guesses. All of
-//! it within two seconds; what isn't known by then is left out and `complete` is false.
-//! Tests set INBOX_TEST_DISCOVERY to a JSON file of recorded answers: no live lookups at all.
+//! How to add an address: which provider, how to sign in, and the IMAP and SMTP servers. The
+//! provider table (`inbox_api::providers`) answers first: the address's domain, or the first MX
+//! host that names a provider. A record answers at once where the table trusts its servers (or it
+//! has none); where it doesn't, they are looked up first (the provider's autoconfig and
+//! Thunderbird's database, https only; SRV per RFC 6186/8314), and its own are the fallback. A
+//! domain it doesn't know: autoconfig, SRV, then guesses. All of it within two seconds; what
+//! isn't known by then is left out and `complete` is false. Tests call `discover_with` with
+//! recorded answers: no live lookups at all.
 use std::collections::BTreeMap;
 use std::time::Duration;
+use inbox_api::providers::{self, Host, Kind, MxPick, Password, Provider, Trust, Username};
 pub use inbox_api::provider::{AppPassword, Discovery, DiscoverySource, ProviderKind, Security, ServerSetting, SignIn, UsernameForm};
 
-
-struct Known {
-    name: &'static str,
-    kind: ProviderKind,
-    imap: Option<(&'static str, u16, Security)>,
-    smtp: Option<(&'static str, u16, Security)>,
-    user: UsernameForm,
-    app: Option<(&'static str, bool)>,
-    reason: Option<&'static str>,
+/// A host name: 253 characters at most, two labels or more of lower-case letters, digits and
+/// hyphens (no label empty, over 63 characters, or leading or trailing a hyphen).
+fn valid_host(host: &str) -> bool {
+    let label = |l: &str| !l.is_empty() && l.len() <= 63 && !l.starts_with('-') && !l.ends_with('-') && l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    host.len() <= 253 && host.split('.').count() >= 2 && host.split('.').all(label)
 }
-fn known(domain: &str) -> Option<Known> {
-    use ProviderKind::*;
-    use Security::*;
-    let k = |name, imap, smtp, user, app| Some(Known { name, kind: Imap, imap: Some(imap), smtp: Some(smtp), user, app, reason: None });
-    match domain {
-        "gmail.com" | "googlemail.com" => Some(Known { name: "Gmail", kind: Google, imap: None, smtp: None, user: UsernameForm::Address, app: None, reason: None }),
-        "outlook.com" | "hotmail.com" | "live.com" | "msn.com" | "outlook.co.uk" | "hotmail.co.uk" | "live.co.uk" => {
-            Some(Known { name: "Outlook.com", kind: Microsoft, imap: None, smtp: None, user: UsernameForm::Address, app: None, reason: None })
-        }
-        "icloud.com" | "me.com" | "mac.com" => k("iCloud Mail", ("imap.mail.me.com", 993, Implicit), ("smtp.mail.me.com", 587, Starttls), UsernameForm::Address, Some(("https://account.apple.com/account/manage/section/security", false))),
-        "yahoo.com" | "ymail.com" | "rocketmail.com" | "yahoo.co.uk" | "yahoo.fr" | "yahoo.de" | "yahoo.co.jp" => k("Yahoo Mail", ("imap.mail.yahoo.com", 993, Implicit), ("smtp.mail.yahoo.com", 465, Implicit), UsernameForm::Address, Some(("https://login.yahoo.com/account/security", false))),
-        "aol.com" => k("AOL Mail", ("imap.aol.com", 993, Implicit), ("smtp.aol.com", 465, Implicit), UsernameForm::Address, Some(("https://login.aol.com/account/security", false))),
-        "fastmail.com" | "fastmail.fm" => k("Fastmail", ("imap.fastmail.com", 993, Implicit), ("smtp.fastmail.com", 465, Implicit), UsernameForm::Address, Some(("https://app.fastmail.com/settings/security/apps", false))),
-        "zoho.com" | "zohomail.com" => k("Zoho Mail", ("imap.zoho.com", 993, Implicit), ("smtp.zoho.com", 465, Implicit), UsernameForm::Address, Some(("https://accounts.zoho.com/home#security/app_password", true))),
-        "gmx.com" | "gmx.us" => k("GMX", ("imap.gmx.com", 993, Implicit), ("mail.gmx.com", 587, Starttls), UsernameForm::Address, Some(("https://www.gmx.com/mail/settings/", true))),
-        "gmx.net" | "gmx.de" | "gmx.at" | "gmx.ch" => k("GMX", ("imap.gmx.net", 993, Implicit), ("mail.gmx.net", 587, Starttls), UsernameForm::Address, Some(("https://www.gmx.net/mail/settings/", true))),
-        "yandex.com" | "yandex.ru" | "ya.ru" => k("Yandex Mail", ("imap.yandex.com", 993, Implicit), ("smtp.yandex.com", 465, Implicit), UsernameForm::Address, Some(("https://id.yandex.com/security/app-passwords", false))),
-        "mail.ru" | "inbox.ru" | "list.ru" | "bk.ru" => k("Mail.ru", ("imap.mail.ru", 993, Implicit), ("smtp.mail.ru", 465, Implicit), UsernameForm::Address, Some(("https://id.mail.ru/security", false))),
-        "proton.me" | "protonmail.com" | "pm.me" | "protonmail.ch" => Some(Known { name: "Proton Mail", kind: Unknown, imap: None, smtp: None, user: UsernameForm::Address, app: None, reason: Some("bridgeRequired") }),
-        _ => None,
+/// The record's host on this address's domain, in ASCII; a fixed name as it is; None for the
+/// account's own (never filled in, guessed or shown), or a name that isn't one.
+fn host_for(host: Host, domain: &str) -> Option<String> {
+    match host {
+        Host::Fixed(h) => Some(h.to_owned()),
+        Host::OnDomain { before, after } => match url::Host::parse(&format!("{before}{domain}{after}")) {
+            Ok(url::Host::Domain(h)) => valid_host(&h).then_some(h),
+            _ => None,
+        },
+        Host::PerAccount => None,
     }
 }
-/// The provider an MX host belongs to (custom domains hosted by a known provider).
-fn by_mx(host: &str) -> Option<&'static str> {
-    let h = host.trim_end_matches('.').to_ascii_lowercase();
-    let ends = |s: &str| h == s || h.ends_with(&format!(".{s}"));
-    if ends("google.com") || ends("googlemail.com") {
-        Some("gmail.com")
-    } else if ends("mail.protection.outlook.com") || ends("outlook.com") {
-        Some("outlook.com")
-    } else if ends("mail.icloud.com") || ends("icloud.com") {
-        Some("icloud.com")
-    } else if ends("messagingengine.com") {
-        Some("fastmail.com")
-    } else if ends("zoho.com") || ends("zoho.eu") {
-        Some("zoho.com")
-    } else if ends("yahoodns.net") {
-        Some("yahoo.com")
-    } else if ends("protonmail.ch") {
-        Some("proton.me")
-    } else {
-        None
+/// What the record's servers take as the user name: an empty literal one is the person's own.
+fn username(form: Username) -> UsernameForm {
+    match form {
+        Username::Address => UsernameForm::Address,
+        Username::LocalPart => UsernameForm::LocalPart,
+        Username::Other => UsernameForm::Literal(String::new()),
+    }
+}
+/// Whether the record's servers are looked up first, its own only the fallback (the table's
+/// trust rule): they were never reached, or are a pattern.
+fn needs_lookup(p: &Provider) -> bool {
+    matches!(p.kind, Kind::Imap | Kind::Google) && p.imap.is_some() && p.trust == Trust::Unchecked
+}
+/// The record's answer: its kind, sign-in, servers and the one reason there are none.
+fn answer(address: &str, domain: &str, p: &Provider, source: DiscoverySource, named: bool) -> Discovery {
+    let setting = |s: providers::Server| -> Vec<ServerSetting> {
+        let Some(host) = host_for(s.host, domain) else { return vec![] };
+        vec![ServerSetting { host, port: s.port, security: s.security, username: username(p.username) }]
+    };
+    let (imap, smtp) = match p.kind {
+        Kind::Imap | Kind::Google => (p.imap.map(setting).unwrap_or_default(), p.smtp.map(setting).unwrap_or_default()),
+        Kind::Microsoft | Kind::Bridge | Kind::Unsupported => (vec![], vec![]),
+    };
+    let sign_in = match p.kind {
+        Kind::Google => SignIn::Google,
+        Kind::Microsoft => SignIn::Microsoft,
+        Kind::Imap => match p.password {
+            Password::AppPassword | Password::AppPasswordIf2fa => SignIn::Password {
+                app_password: Some(AppPassword { provider: p.name.into(), page: p.app_password_url.unwrap_or_default().into(), needs_two_factor: p.password == Password::AppPasswordIf2fa }),
+            },
+            Password::Account | Password::OauthOnly => SignIn::Password { app_password: None },
+        },
+        Kind::Bridge | Kind::Unsupported => SignIn::Password { app_password: None },
+    };
+    let (reason, complete) = match p.kind {
+        Kind::Bridge => (Some("bridgeRequired"), true),
+        Kind::Unsupported => (Some("noImap"), true),
+        Kind::Imap if matches!(p.imap.map(|s| s.host), Some(Host::PerAccount)) => (Some("accountServer"), true),
+        Kind::Imap if p.imap.is_some_and(|s| matches!(s.host, Host::OnDomain { .. })) && imap.is_empty() => (Some("notFound"), false),
+        Kind::Imap | Kind::Google | Kind::Microsoft => (None, true),
+    };
+    Discovery {
+        address: address.into(),
+        provider: match p.kind {
+            Kind::Google => ProviderKind::Google,
+            Kind::Microsoft => ProviderKind::Microsoft,
+            Kind::Imap => ProviderKind::Imap,
+            Kind::Bridge | Kind::Unsupported => ProviderKind::Unknown,
+        },
+        provider_name: named.then(|| p.name.into()),
+        provider_id: named.then(|| p.id.into()),
+        sign_in,
+        imap,
+        smtp,
+        source,
+        complete,
+        reason,
     }
 }
 
@@ -213,49 +240,66 @@ fn parse_autoconfig(xml: &str) -> Option<(Option<String>, Vec<ServerSetting>, Ve
     (!imap.is_empty()).then_some((name, imap, smtp))
 }
 
-fn from_known(address: &str, k: Known, source: DiscoverySource) -> Discovery {
-    let set = |s: Option<(&str, u16, Security)>| s.map(|(h, p, sec)| vec![ServerSetting { host: h.into(), port: p, security: sec, username: k.user.clone() }]).unwrap_or_default();
-    Discovery {
-        address: address.into(),
-        provider: k.kind,
-        provider_name: Some(k.name.into()),
-        sign_in: match k.kind {
-            ProviderKind::Google => SignIn::Google,
-            ProviderKind::Microsoft => SignIn::Microsoft,
-            _ => SignIn::Password { app_password: k.app.map(|(page, two)| AppPassword { provider: k.name.into(), page: page.into(), needs_two_factor: two }) },
-        },
-        imap: set(k.imap),
-        smtp: set(k.smtp),
-        source,
-        complete: true,
-        reason: k.reason,
+/// What the lookups found, in today's order: the first autoconfig that reads (its display name
+/// and servers), else SRV's servers (implicit TLS first).
+#[allow(clippy::type_complexity, reason = "a lookup's answer under its timeout, as tokio::join! hands it over")]
+fn found(
+    http: [&Result<Result<String, Fail>, tokio::time::error::Elapsed>; 3],
+    srv: [&Result<Result<Vec<(u16, u16, String)>, Fail>, tokio::time::error::Elapsed>; 4],
+) -> Option<(Option<String>, Vec<ServerSetting>, Vec<ServerSetting>, DiscoverySource)> {
+    for answer in http {
+        if let Ok(Ok(xml)) = answer
+            && let Some((name, imap, smtp)) = parse_autoconfig(xml)
+        {
+            return Some((name, imap, smtp, DiscoverySource::Autoconfig));
+        }
     }
+    let settings = |answer: &Result<Result<Vec<(u16, u16, String)>, Fail>, tokio::time::error::Elapsed>, security: Security| -> Vec<ServerSetting> {
+        match answer {
+            Ok(Ok(v)) => v.iter().map(|(_, port, host)| ServerSetting { host: host.trim_end_matches('.').to_ascii_lowercase(), port: *port, security, username: UsernameForm::Address }).collect(),
+            _ => vec![],
+        }
+    };
+    let mut imap = settings(srv[0], Security::Implicit);
+    imap.extend(settings(srv[1], Security::Starttls));
+    let mut smtp = settings(srv[2], Security::Implicit);
+    smtp.extend(settings(srv[3], Security::Starttls));
+    (!imap.is_empty()).then_some((None, imap, smtp, DiscoverySource::Srv))
 }
 
-/// What can be said with no network: a known provider by domain, else Unknown.
+/// What can be said with no network: the provider table's answer by domain, else Unknown.
 pub fn offline(address: &str) -> Discovery {
     let address = address.trim().to_owned();
     let domain = address.rsplit_once('@').map(|(_, d)| d.trim_end_matches('.').to_ascii_lowercase()).unwrap_or_default();
-    match known(&domain) {
-        Some(k) => from_known(&address, k, DiscoverySource::KnownProvider),
-        None => Discovery { address, provider: ProviderKind::Unknown, provider_name: None, sign_in: SignIn::Password { app_password: None }, imap: vec![], smtp: vec![], source: DiscoverySource::Guess, complete: false, reason: Some("offline") },
+    match providers::by_domain(&domain) {
+        Some(p) => answer(&address, &domain, p, if needs_lookup(p) { DiscoverySource::Autoconfig } else { DiscoverySource::KnownProvider }, true),
+        None => Discovery { address, provider: ProviderKind::Unknown, provider_name: None, provider_id: None, sign_in: SignIn::Password { app_password: None }, imap: vec![], smtp: vec![], source: DiscoverySource::Guess, complete: false, reason: Some("offline") },
     }
 }
-/// Discover an address's provider and settings, within two seconds. `public`: another device
-/// asks, and only public addresses are asked for its autoconfig.
-#[allow(clippy::type_complexity, reason = "a DNS lookup's result under a timeout, read in one closure")]
+/// Discover an address's provider and settings, within two seconds: the provider table's answer
+/// (by domain, then by MX; an unchecked record has its servers looked up first), else the
+/// lookups' own answer, else a guess. `public`: another device asks, and only public addresses
+/// are asked for its autoconfig.
 pub async fn discover(address: &str, public: bool) -> Discovery {
+    discover_with(address, public, recorded()).await
+}
+/// discover, with the answers its lookups get: `rec` (the tests'), or None for live lookups.
+#[allow(clippy::type_complexity, reason = "a DNS lookup's result under a timeout, read in one closure")]
+async fn discover_with(address: &str, public: bool, rec: Option<Recorded>) -> Discovery {
     let address = address.trim().to_owned();
     let domain = match address.rsplit_once('@') {
         Some((l, d)) if !l.is_empty() && d.contains('.') && !d.contains(['/', ' ', ':']) => d.trim_end_matches('.').to_ascii_lowercase(),
         _ => {
-            return Discovery { address, provider: ProviderKind::Unknown, provider_name: None, sign_in: SignIn::Password { app_password: None }, imap: vec![], smtp: vec![], source: DiscoverySource::Guess, complete: true, reason: Some("invalidAddress") };
+            return Discovery { address, provider: ProviderKind::Unknown, provider_name: None, provider_id: None, sign_in: SignIn::Password { app_password: None }, imap: vec![], smtp: vec![], source: DiscoverySource::Guess, complete: true, reason: Some("invalidAddress") };
         }
     };
-    if let Some(k) = known(&domain) {
-        return from_known(&address, k, DiscoverySource::KnownProvider);
+    let named = providers::by_domain(&domain);
+    // Its servers need no lookup (the table trusts them, or there are none): answer at once.
+    if let Some(p) = named
+        && !needs_lookup(p)
+    {
+        return answer(&address, &domain, p, DiscoverySource::KnownProvider, true);
     }
-    let rec = recorded();
     let budget = Duration::from_millis(1900);
     let enc = url::form_urlencoded::byte_serialize(domain.as_bytes()).collect::<String>();
     let urls = [
@@ -287,47 +331,47 @@ pub async fn discover(address: &str, public: bool) -> Discovery {
     let network = states.iter().filter(|s| **s == 1).count();
     let tried = states.len();
     let offline = network == tried;
-    let mut d = Discovery { address: address.clone(), provider: ProviderKind::Imap, provider_name: None, sign_in: SignIn::Password { app_password: None }, imap: vec![], smtp: vec![], source: DiscoverySource::Guess, complete: !timed_out && !offline, reason: if offline { Some("offline") } else if timed_out { Some("timeout") } else { None } };
+    let live = found([&own, &wellknown, &ispdb], [&imaps, &imap, &subs, &sub]);
+    // The record's answer with the lookups' servers where they found any (its account-issued
+    // server, or a pattern that made no host name, is then not needed; nothing is guessed).
+    let with_live = |p: &Provider, named: bool, (_, imap, smtp, source): (Option<String>, Vec<ServerSetting>, Vec<ServerSetting>, DiscoverySource)| {
+        let mut out = answer(&address, &domain, p, source, named);
+        out.imap = imap;
+        out.smtp = smtp;
+        if matches!(out.reason, Some("accountServer" | "notFound")) {
+            out.reason = None;
+            out.complete = true;
+        }
+        out
+    };
+    // A domain the table knows but doesn't trust: the lookups answer, else its own servers.
+    if let Some(p) = named {
+        if let Some(live) = live {
+            return with_live(p, true, live);
+        }
+        return answer(&address, &domain, p, DiscoverySource::Autoconfig, true);
+    }
     // MX at a known provider decides who it is (Google Workspace, Microsoft 365, iCloud custom domains, ...).
     if let Ok(Ok(hosts)) = &mx
-        && let Some(k) = hosts.iter().find_map(|h| by_mx(h)).and_then(known)
+        && let Some((p, named)) = hosts.iter().find_map(|h| providers::by_mx(h).map(|pick| match pick {
+            MxPick::Provider(p) => (p, true),
+            MxPick::Servers(p) => (p, false),
+        }))
     {
-        let mut out = from_known(&address, k, DiscoverySource::Mx);
-        // A domain of its own at Google or Microsoft is their business service.
-        out.provider_name = match out.provider {
-            ProviderKind::Google => Some("Google Workspace".into()),
-            ProviderKind::Microsoft => Some("Microsoft 365".into()),
-            _ => out.provider_name,
-        };
-        return out;
-    }
-    // Autoconfig: the provider's own, then the central database.
-    for r in [&own, &wellknown, &ispdb] {
-        if let Ok(Ok(xml)) = r
-            && let Some((name, im, sm)) = parse_autoconfig(xml)
-        {
-            d.provider_name = name;
-            d.imap = im;
-            d.smtp = sm;
-            d.source = DiscoverySource::Autoconfig;
-            return d;
+        if !needs_lookup(p) {
+            return answer(&address, &domain, p, DiscoverySource::Mx, named);
         }
-    }
-    // SRV (RFC 6186, RFC 8314): implicit TLS first.
-    let srv = |r: &Result<Result<Vec<(u16, u16, String)>, Fail>, tokio::time::error::Elapsed>, sec: Security| -> Vec<ServerSetting> {
-        match r {
-            Ok(Ok(v)) => v.iter().map(|(_, port, host)| ServerSetting { host: host.trim_end_matches('.').to_ascii_lowercase(), port: *port, security: sec, username: UsernameForm::Address }).collect(),
-            _ => vec![],
+        if let Some(live) = live {
+            return with_live(p, named, live);
         }
-    };
-    let mut im = srv(&imaps, Security::Implicit);
-    im.extend(srv(&imap, Security::Starttls));
-    let mut sm = srv(&subs, Security::Implicit);
-    sm.extend(srv(&sub, Security::Starttls));
-    if !im.is_empty() {
-        d.imap = im;
-        d.smtp = sm;
-        d.source = DiscoverySource::Srv;
+        return answer(&address, &domain, p, DiscoverySource::Mx, named);
+    }
+    let mut d = Discovery { address: address.clone(), provider: ProviderKind::Imap, provider_name: None, provider_id: None, sign_in: SignIn::Password { app_password: None }, imap: vec![], smtp: vec![], source: DiscoverySource::Guess, complete: !timed_out && !offline, reason: if offline { Some("offline") } else if timed_out { Some("timeout") } else { None } };
+    if let Some((name, imap, smtp, source)) = live {
+        d.provider_name = name;
+        d.imap = imap;
+        d.smtp = smtp;
+        d.source = source;
         return d;
     }
     if offline {
@@ -439,5 +483,291 @@ mod dns {
             at = rdata + len;
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use inbox_api::providers::{Kind, Mx, Password, Trust, MX, PROVIDERS};
+
+    fn runtime() -> tokio::runtime::Runtime {
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { panic!("no runtime") };
+        rt
+    }
+    /// Recorded answers: one MX host for this domain, and nothing else.
+    fn mx_recorded(domain: &str, host: &str) -> Option<Recorded> {
+        Some(Recorded { dns: BTreeMap::from([(format!("MX {domain}"), vec![serde_json::Value::String(host.to_owned())])]), ..Default::default() })
+    }
+    /// What the table says an MX suffix names.
+    fn mx_pick(suffix: &str) -> Option<Mx> {
+        MX.binary_search_by(|(s, _)| (*s).cmp(suffix)).ok().and_then(|at| MX.get(at)).map(|(_, pick)| *pick)
+    }
+
+    /// Every address domain the table gives out answers with that record: its id, kind, sign-in,
+    /// servers and reason, by the table's trust.
+    #[test]
+    fn every_domain_names_its_provider() {
+        let rt = runtime();
+        let mut domains = 0;
+        let mut kinds = [0usize; 5];
+        for p in PROVIDERS {
+            match p.kind {
+                Kind::Imap => kinds[0] += 1,
+                Kind::Google => kinds[1] += 1,
+                Kind::Microsoft => kinds[2] += 1,
+                Kind::Bridge => kinds[3] += 1,
+                Kind::Unsupported => kinds[4] += 1,
+            }
+            for d in p.domains {
+                domains += 1;
+                let found = rt.block_on(discover_with(&format!("someone@{d}"), false, Some(Recorded::default())));
+                assert_eq!(found.provider_id.as_deref(), Some(p.id), "{d}");
+                let kind = match p.kind {
+                    Kind::Google => ProviderKind::Google,
+                    Kind::Microsoft => ProviderKind::Microsoft,
+                    Kind::Imap => ProviderKind::Imap,
+                    Kind::Bridge | Kind::Unsupported => ProviderKind::Unknown,
+                };
+                assert_eq!(found.provider, kind, "{d}");
+                match p.kind {
+                    Kind::Google => assert!(matches!(&found.sign_in, SignIn::Google), "{d}"),
+                    Kind::Microsoft => assert!(matches!(&found.sign_in, SignIn::Microsoft), "{d}"),
+                    Kind::Imap if matches!(p.password, Password::AppPassword | Password::AppPasswordIf2fa) => {
+                        let SignIn::Password { app_password: Some(app) } = &found.sign_in else { panic!("{d}: no app password") };
+                        assert_eq!(app.provider, p.name, "{d}");
+                        assert_eq!(app.page, p.app_password_url.unwrap_or_default(), "{d}");
+                        assert_eq!(app.needs_two_factor, p.password == Password::AppPasswordIf2fa, "{d}");
+                    }
+                    Kind::Imap | Kind::Bridge | Kind::Unsupported => assert!(matches!(&found.sign_in, SignIn::Password { app_password: None }), "{d}"),
+                }
+                let reason = match p.kind {
+                    Kind::Bridge => Some("bridgeRequired"),
+                    Kind::Unsupported => Some("noImap"),
+                    Kind::Imap => match p.imap.map(|s| s.host) {
+                        Some(Host::PerAccount) => Some("accountServer"),
+                        Some(h @ Host::OnDomain { .. }) if host_for(h, d).is_none() => Some("notFound"),
+                        _ => None,
+                    },
+                    Kind::Google | Kind::Microsoft => None,
+                };
+                assert_eq!(found.reason, reason, "{d}");
+                if p.kind == Kind::Imap && matches!(p.imap.map(|s| s.host), Some(Host::Fixed(_))) {
+                    assert_eq!(found.imap.len(), 1, "{d}");
+                    assert_eq!(found.smtp.len(), 1, "{d}");
+                    for s in found.imap.iter().chain(&found.smtp) {
+                        assert!(valid_host(&s.host), "{d}: {}", s.host);
+                        assert!(!s.host.contains(['<', '>', '*', '%']), "{d}: {}", s.host);
+                    }
+                }
+                if matches!(p.kind, Kind::Bridge | Kind::Unsupported | Kind::Microsoft) {
+                    assert!(found.imap.is_empty() && found.smtp.is_empty(), "{d}: a server guess");
+                }
+                // Nothing is recorded here: a record whose servers are looked up first answers
+                // with its own (as Autoconfig), every other at once.
+                let source = if needs_lookup(p) { DiscoverySource::Autoconfig } else { DiscoverySource::KnownProvider };
+                assert_eq!(found.source, source, "{d}");
+            }
+        }
+        let unchecked = PROVIDERS.iter().filter(|p| p.trust == Trust::Unchecked).count();
+        println!("records: {}, domains: {domains}; imap {}, google {}, microsoft {}, bridge {}, unsupported {}; unchecked {unchecked}", PROVIDERS.len(), kinds[0], kinds[1], kinds[2], kinds[3], kinds[4]);
+        assert!(domains > 0 && unchecked > 0);
+    }
+
+    /// Every MX suffix answers with the record (or servers, or nothing) the table's rule picked
+    /// for it; every suffix a loaded record claims is in the table.
+    #[test]
+    fn every_mx_suffix_names_the_rule_s_record() {
+        let rt = runtime();
+        let domain = "mx-check.example";
+        let (mut claimed, mut business, mut servers, mut unclear) = (0usize, 0usize, 0usize, 0usize);
+        for (suffix, pick) in MX {
+            let found = rt.block_on(discover_with(&format!("someone@{domain}"), false, mx_recorded(domain, &format!("mx1.{suffix}"))));
+            match pick {
+                Mx::Provider(i) => {
+                    let p = &PROVIDERS[usize::from(*i)];
+                    assert_eq!(found.provider_id.as_deref(), Some(p.id), "{suffix}");
+                    assert_eq!(found.source, DiscoverySource::Mx, "{suffix}");
+                    assert!(p.mx_suffixes.contains(suffix), "{suffix}: {}", p.id);
+                    if PROVIDERS.iter().filter(|q| q.mx_suffixes.contains(suffix)).count() == 1 {
+                        claimed += 1;
+                    } else {
+                        business += 1;
+                    }
+                    if let Some(s) = p.imap
+                        && let Host::OnDomain { before, after } = s.host
+                    {
+                        let want = format!("{before}{domain}{after}");
+                        assert_eq!(found.imap.first().map(|s| s.host.as_str()), Some(want.as_str()), "{suffix}: imap");
+                    }
+                    if let Some(s) = p.smtp
+                        && let Host::OnDomain { before, after } = s.host
+                    {
+                        let want = format!("{before}{domain}{after}");
+                        assert_eq!(found.smtp.first().map(|s| s.host.as_str()), Some(want.as_str()), "{suffix}: smtp");
+                    }
+                    if matches!(p.imap.map(|s| s.host), Some(Host::PerAccount)) {
+                        assert!(found.imap.is_empty() && found.smtp.is_empty(), "{suffix}");
+                        assert_eq!(found.reason, Some("accountServer"), "{suffix}");
+                    }
+                }
+                Mx::Servers(i) => {
+                    servers += 1;
+                    let p = &PROVIDERS[usize::from(*i)];
+                    assert!(found.provider_id.is_none() && found.provider_name.is_none(), "{suffix}");
+                    assert_eq!(found.source, DiscoverySource::Mx, "{suffix}");
+                    let host = p.imap.and_then(|s| host_for(s.host, domain));
+                    assert_eq!(found.imap.first().map(|s| s.host.clone()), host, "{suffix}");
+                }
+                Mx::Unclear => {
+                    unclear += 1;
+                    assert!(found.provider_id.is_none(), "{suffix}");
+                    assert_eq!(found.source, DiscoverySource::Guess, "{suffix}");
+                }
+            }
+        }
+        // Every claimed suffix is in the table, unless the record is a no-IMAP gateway with no
+        // domains of its own (it claims nothing).
+        for p in PROVIDERS {
+            for suffix in p.mx_suffixes {
+                if p.kind == Kind::Unsupported && p.domains.is_empty() {
+                    continue;
+                }
+                assert!(mx_pick(suffix).is_some(), "{}: {suffix}", p.id);
+            }
+        }
+        println!("MX: Provider naming the claimant {claimed}, naming another record {business}; Servers {servers}; Unclear {unclear}");
+        assert!(claimed > 0 && business > 0 && servers > 0 && unclear > 0);
+    }
+
+    /// A server name on the address's own domain takes that domain, in ASCII; a domain that can't
+    /// be a host name gives no server rather than a bad one.
+    #[test]
+    fn pattern_hosts_take_the_address_domain() {
+        let rt = runtime();
+        let domain = "bücher.example";
+        let ascii = "xn--bcher-kva.example";
+        let (mut records, mut checked) = (0usize, 0usize);
+        let mut pattern = None;
+        for (i, p) in PROVIDERS.iter().enumerate() {
+            let Some(server) = p.imap else { continue };
+            let Host::OnDomain { before, after } = server.host else { continue };
+            records += 1;
+            for suffix in p.mx_suffixes {
+                if !matches!(mx_pick(suffix), Some(Mx::Provider(n)) if usize::from(n) == i) {
+                    continue;
+                }
+                pattern.get_or_insert(*suffix);
+                checked += 1;
+                let found = rt.block_on(discover_with(&format!("someone@{domain}"), false, mx_recorded(domain, &format!("mx1.{suffix}"))));
+                let want = format!("{before}{ascii}{after}");
+                assert_eq!(found.imap.first().map(|s| s.host.as_str()), Some(want.as_str()), "{suffix}");
+                assert_eq!(found.reason, None, "{suffix}");
+            }
+        }
+        // A label of 64 characters is no host name.
+        let Some(suffix) = pattern else { panic!("no host on the address's domain") };
+        let bad = format!("{}.example", "a".repeat(64));
+        let found = rt.block_on(discover_with(&format!("someone@{bad}"), false, mx_recorded(&bad, &format!("mx1.{suffix}"))));
+        assert!(found.imap.is_empty(), "imap");
+        assert_eq!(found.reason, Some("notFound"));
+        assert!(!found.complete, "complete");
+        println!("records with a host on the domain: {records}, MX suffixes checked: {checked}");
+        assert!(records > 0 && checked > 0);
+    }
+
+    /// A checked record answers with no lookup at all; a domain the table doesn't know is a guess.
+    #[test]
+    fn known_domains_answer_at_once() {
+        let rt = runtime();
+        let mut checked = 0;
+        for p in PROVIDERS.iter().filter(|p| p.trust == Trust::Checked) {
+            let Some(d) = p.domains.first() else { continue };
+            checked += 1;
+            let start = std::time::Instant::now();
+            let found = rt.block_on(discover_with(&format!("someone@{d}"), false, Some(Recorded { delay_ms: 5000, ..Default::default() })));
+            assert_eq!(found.source, DiscoverySource::KnownProvider, "{d}");
+            assert!(start.elapsed() < std::time::Duration::from_millis(50), "{d}: {:?}", start.elapsed());
+        }
+        let found = rt.block_on(discover_with("someone@nobody-knows.example", false, Some(Recorded::default())));
+        assert!(found.provider_id.is_none());
+        assert_eq!(found.source, DiscoverySource::Guess);
+        println!("checked records that answered at once: {checked}");
+        assert!(checked > 0);
+    }
+
+    /// The answers today's providers gave before the table, field by field: Gmail, Outlook, iCloud,
+    /// Yahoo, AOL, Fastmail, Zoho, GMX (both), Yandex, Mail.ru and Proton by domain, and what their
+    /// MX hosts named. Two deliberate changes among them: mail.protonmail.ch is Proton Mail for
+    /// Business, and mx.zoho.eu answers the European record.
+    #[test]
+    fn today_s_providers_answer_as_before() {
+        struct Want {
+            id: &'static str,
+            name: &'static str,
+            kind: ProviderKind,
+            imap: Option<(&'static str, u16, Security)>,
+            smtp: Option<(&'static str, u16, Security)>,
+            app: Option<(&'static str, bool)>,
+            reason: Option<&'static str>,
+        }
+        let rt = runtime();
+        let cases: [(&str, Option<&str>, Want); 20] = [
+            ("someone@gmail.com", None, Want { id: "gmail", name: "Gmail", kind: ProviderKind::Google, imap: Some(("imap.gmail.com", 993, Security::Implicit)), smtp: Some(("smtp.gmail.com", 465, Security::Implicit)), app: None, reason: None }),
+            ("someone@outlook.com", None, Want { id: "microsoft-outlook", name: "Outlook.com", kind: ProviderKind::Microsoft, imap: None, smtp: None, app: None, reason: None }),
+            ("someone@icloud.com", None, Want { id: "icloud", name: "iCloud Mail", kind: ProviderKind::Imap, imap: Some(("imap.mail.me.com", 993, Security::Implicit)), smtp: Some(("smtp.mail.me.com", 587, Security::Starttls)), app: Some(("https://account.apple.com/account/manage/section/security", false)), reason: None }),
+            ("someone@yahoo.com", None, Want { id: "yahoo", name: "Yahoo Mail", kind: ProviderKind::Imap, imap: Some(("imap.mail.yahoo.com", 993, Security::Implicit)), smtp: Some(("smtp.mail.yahoo.com", 465, Security::Implicit)), app: Some(("https://login.yahoo.com/account/security", false)), reason: None }),
+            ("someone@aol.com", None, Want { id: "aol", name: "AOL Mail", kind: ProviderKind::Imap, imap: Some(("imap.aol.com", 993, Security::Implicit)), smtp: Some(("smtp.aol.com", 465, Security::Implicit)), app: Some(("https://login.aol.com/account/security", false)), reason: None }),
+            ("someone@fastmail.com", None, Want { id: "fastmail", name: "Fastmail", kind: ProviderKind::Imap, imap: Some(("imap.fastmail.com", 993, Security::Implicit)), smtp: Some(("smtp.fastmail.com", 465, Security::Implicit)), app: Some(("https://app.fastmail.com/settings/security/apps", false)), reason: None }),
+            ("someone@zoho.com", None, Want { id: "zoho-com", name: "Zoho Mail", kind: ProviderKind::Imap, imap: Some(("imap.zoho.com", 993, Security::Implicit)), smtp: Some(("smtp.zoho.com", 465, Security::Implicit)), app: Some(("https://accounts.zoho.com/home#security/app_password", true)), reason: None }),
+            ("someone@gmx.com", None, Want { id: "gmx-com", name: "GMX", kind: ProviderKind::Imap, imap: Some(("imap.gmx.com", 993, Security::Implicit)), smtp: Some(("mail.gmx.com", 587, Security::Starttls)), app: Some(("https://www.gmx.com/mail/settings/", true)), reason: None }),
+            ("someone@gmx.net", None, Want { id: "gmx-net", name: "GMX", kind: ProviderKind::Imap, imap: Some(("imap.gmx.net", 993, Security::Implicit)), smtp: Some(("mail.gmx.net", 587, Security::Starttls)), app: Some(("https://www.gmx.net/mail/settings/", true)), reason: None }),
+            ("someone@yandex.com", None, Want { id: "yandex", name: "Yandex Mail", kind: ProviderKind::Imap, imap: Some(("imap.yandex.com", 993, Security::Implicit)), smtp: Some(("smtp.yandex.com", 465, Security::Implicit)), app: Some(("https://id.yandex.com/security/app-passwords", false)), reason: None }),
+            ("someone@mail.ru", None, Want { id: "mail-ru", name: "Mail.ru", kind: ProviderKind::Imap, imap: Some(("imap.mail.ru", 993, Security::Implicit)), smtp: Some(("smtp.mail.ru", 465, Security::Implicit)), app: Some(("https://id.mail.ru/security", false)), reason: None }),
+            ("someone@proton.me", None, Want { id: "proton", name: "Proton Mail", kind: ProviderKind::Unknown, imap: None, smtp: None, app: None, reason: Some("bridgeRequired") }),
+            ("someone@mx-check.example", Some("aspmx.l.google.com"), Want { id: "google-workspace", name: "Google Workspace", kind: ProviderKind::Google, imap: Some(("imap.gmail.com", 993, Security::Implicit)), smtp: Some(("smtp.gmail.com", 465, Security::Implicit)), app: None, reason: None }),
+            ("someone@mx-check.example", Some("x.mail.protection.outlook.com"), Want { id: "microsoft-365", name: "Microsoft 365", kind: ProviderKind::Microsoft, imap: None, smtp: None, app: None, reason: None }),
+            ("someone@mx-check.example", Some("mx01.mail.icloud.com"), Want { id: "icloud", name: "iCloud Mail", kind: ProviderKind::Imap, imap: Some(("imap.mail.me.com", 993, Security::Implicit)), smtp: Some(("smtp.mail.me.com", 587, Security::Starttls)), app: Some(("https://account.apple.com/account/manage/section/security", false)), reason: None }),
+            ("someone@mx-check.example", Some("in1-smtp.messagingengine.com"), Want { id: "fastmail", name: "Fastmail", kind: ProviderKind::Imap, imap: Some(("imap.fastmail.com", 993, Security::Implicit)), smtp: Some(("smtp.fastmail.com", 465, Security::Implicit)), app: Some(("https://app.fastmail.com/settings/security/apps", false)), reason: None }),
+            ("someone@mx-check.example", Some("mx.zoho.com"), Want { id: "zoho-com", name: "Zoho Mail", kind: ProviderKind::Imap, imap: Some(("imap.zoho.com", 993, Security::Implicit)), smtp: Some(("smtp.zoho.com", 465, Security::Implicit)), app: Some(("https://accounts.zoho.com/home#security/app_password", true)), reason: None }),
+            ("someone@mx-check.example", Some("mta5.am0.yahoodns.net"), Want { id: "yahoo", name: "Yahoo Mail", kind: ProviderKind::Imap, imap: Some(("imap.mail.yahoo.com", 993, Security::Implicit)), smtp: Some(("smtp.mail.yahoo.com", 465, Security::Implicit)), app: Some(("https://login.yahoo.com/account/security", false)), reason: None }),
+            ("someone@mx-check.example", Some("mail.protonmail.ch"), Want { id: "proton-business", name: "Proton Mail for Business", kind: ProviderKind::Unknown, imap: None, smtp: None, app: None, reason: Some("bridgeRequired") }),
+            ("someone@mx-check.example", Some("mx.zoho.eu"), Want { id: "zoho-eu", name: "Zoho Mail (Europe)", kind: ProviderKind::Imap, imap: Some(("imap.zoho.eu", 993, Security::Implicit)), smtp: Some(("smtp.zoho.eu", 465, Security::Implicit)), app: Some(("", true)), reason: None }),
+        ];
+        let count = cases.len();
+        for (address, mx, want) in cases {
+            let rec = match mx {
+                Some(host) => Recorded { dns: BTreeMap::from([("MX mx-check.example".to_owned(), vec![serde_json::Value::String(host.to_owned())])]), ..Default::default() },
+                None => Recorded::default(),
+            };
+            let found = rt.block_on(discover_with(address, false, Some(rec)));
+            assert_eq!(found.provider_id.as_deref(), Some(want.id), "{address}");
+            assert_eq!(found.provider_name.as_deref(), Some(want.name), "{address}");
+            assert_eq!(found.provider, want.kind, "{address}");
+            assert_eq!(found.imap.len(), usize::from(want.imap.is_some()), "{address}");
+            assert_eq!(found.smtp.len(), usize::from(want.smtp.is_some()), "{address}");
+            for (got, want) in [(found.imap.first(), want.imap), (found.smtp.first(), want.smtp)] {
+                match (got, want) {
+                    (Some(s), Some((host, port, security))) => {
+                        assert_eq!((s.host.as_str(), s.port, s.security), (host, port, security), "{address}");
+                        assert_eq!(s.username, UsernameForm::Address, "{address}");
+                    }
+                    (None, None) => {}
+                    _ => panic!("{address}: a server"),
+                }
+            }
+            match (&found.sign_in, want.app) {
+                (SignIn::Google, None) => assert_eq!(want.kind, ProviderKind::Google, "{address}"),
+                (SignIn::Microsoft, None) => assert_eq!(want.kind, ProviderKind::Microsoft, "{address}"),
+                (SignIn::Password { app_password: Some(app) }, Some((page, two))) => {
+                    assert_eq!(app.page, page, "{address}");
+                    assert_eq!(app.needs_two_factor, two, "{address}");
+                }
+                (SignIn::Password { app_password: None }, None) => {}
+                _ => panic!("{address}: sign-in"),
+            }
+            assert_eq!(found.reason, want.reason, "{address}");
+        }
+        println!("today's providers: {count} answers");
     }
 }

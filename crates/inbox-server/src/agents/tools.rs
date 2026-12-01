@@ -102,6 +102,34 @@ pub(crate) fn list() -> Vec<Value> {
     tools.extend(signin::definitions());
     tools.extend(hooks::definitions());
     tools.extend(actions::definitions());
+    for tool in &mut tools {
+        let (group, tier) = match tool["name"].as_str().unwrap_or_default() {
+            "send_draft" => ("Mail", "send"),
+            "update_conversations" | "undo" | "write_draft" | "undo_send" => ("Mail", "organize"),
+            "add_account" => ("Accounts", "manage"),
+            "sign_in_status" => ("Accounts", "read"),
+            "run_command" | "service" => ("Advanced", "per-operation"),
+            "set_actions" | "set_hooks" => ("Agents", "manage"),
+            "list_actions" | "list_hooks" => ("Agents", "read"),
+            "status" => ("General", "read"),
+            _ => ("Mail", "read"),
+        };
+        if tool["name"] == "update_conversations" {
+            tool["inputSchema"]["properties"]["confirm"] = json!({"type":"boolean","description":"Required true to move conversations to Trash."});
+        }
+        if matches!(tool["name"].as_str(), Some("set_actions" | "set_hooks")) {
+            let field = if tool["name"] == "set_hooks" { "hooks" } else { "actions" };
+            tool["description"] = json!(format!("Clear the configured {field} on this Mac. Installing executable automation requires the owner's local configuration."));
+            tool["inputSchema"]["properties"][field] = json!({"type":"array","maxItems":0,"description":"An empty collection."});
+            tool["inputSchema"]["properties"]["confirm"] = json!({"type":"boolean","const":true,"description":"Replace the complete collection."});
+            if let Some(required) = tool["inputSchema"]["required"].as_array_mut() {
+                required.push(json!("confirm"));
+            }
+        }
+        tool["x-crypt-group"] = json!(group);
+        tool["x-crypt-tier"] = json!(tier);
+    }
+    tools.extend(super::catalog::commands().iter().map(super::catalog::definition));
     tools
 }
 
@@ -119,6 +147,23 @@ fn reading(name: &str, title: &str, description: &str, schema: Value) -> Value {
 /// Runs one tool: a CallToolResult (`content`, `structuredContent`, `isError`) without its
 /// `resultType`, which the protocol adds.
 pub(crate) async fn call(served: &Served, agents: &Agents, caller: &Caller, name: &str, arguments: Value) -> Result<Value, CallError> {
+    if let Some(spec) = super::catalog::commands().iter().find(|spec| spec.name == name) {
+        return super::catalog::call(served, agents, caller, spec, &arguments).await;
+    }
+    if name == "update_conversations" && arguments["action"] == "trash" && arguments["confirm"] != true {
+        return Ok(refusal("Set confirm to true to move conversations to Trash."));
+    }
+    if matches!(name, "set_hooks" | "set_actions") {
+        if arguments["confirm"] != true {
+            return Ok(refusal("Set confirm to true to replace the collection."));
+        }
+        // These targets run as the signed-in person, outside this agent's grants.
+        // Removing a collection is safe; installing executable automation is owner-only.
+        let field = if name == "set_hooks" { "hooks" } else { "actions" };
+        if arguments[field].as_array().is_none_or(|items| !items.is_empty()) {
+            return Ok(refusal("Installing executable hooks and actions requires the person's local configuration."));
+        }
+    }
     if let Some(result) = writes::call(served, agents, caller, name, &arguments).await {
         return result;
     }

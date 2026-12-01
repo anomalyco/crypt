@@ -67,9 +67,10 @@ fn sender_row(k: &Kit, mail: &Mail, n: usize, g: &SenderGroup, screener: bool, a
     let unread = if g.unread > 0 { format!(", {} unread", g.unread) } else { String::new() };
     let when = mail.clock().list_date(g.latest_ms);
     let label = format!("{}, {count}{unread}, newest {}, {when}", g.name, crate::words::subject(&g.subject));
-    let who = text(g.name.clone()).font(if g.unread > 0 { weight(ty::ROW, 510.0) } else { ty::ROW }).color(i.text).truncate().shrink();
-    let subject = text(count).font(ty::ROW).color(i.text).truncate().shrink();
-    let preview = text(crate::words::subject(&g.subject)).font(ty::ROW).color(i.faint).truncate_fade().grow(1.0).shrink().min_w(0.0);
+    use crate::parts::rows::column::{ROW_TEXT, SENDER_READ, SENDER_UNREAD};
+    let who = text(g.name.clone()).font(weight(ROW_TEXT, if g.unread > 0 { SENDER_UNREAD } else { SENDER_READ })).color(i.text).truncate().shrink();
+    let subject = text(count).font(ROW_TEXT).color(i.text).truncate().shrink();
+    let preview = text(crate::words::subject(&g.subject)).font(ROW_TEXT).color(i.faint).truncate_fade().grow(1.0).shrink().min_w(0.0);
     let date = text(when).font(ty::META).color(i.faint).group_opacity(1.0, 0.0);
     let mut r = row()
         .key(format!("sender-{}-{}", g.account, g.sender))
@@ -87,7 +88,7 @@ fn sender_row(k: &Kit, mail: &Mail, n: usize, g: &SenderGroup, screener: bool, a
         .on_press_tx(move |s: &mut App, tx: &mut Tx| s.send(at.clone(), tx))
         .child(row().w(f::sender()).min_w(f::sender()).child(who).a11y_hidden())
         .child(el().w(24.0))
-        .child(row().grow(1.0).min_w(0.0).gap(10.0).clip_rounded(0.0).child(subject).child(preview).a11y_hidden())
+        .child(row().grow(1.0).min_w(0.0).gap(14.0).clip_rounded(0.0).child(subject).child(preview).a11y_hidden())
         .child(el().w(16.0))
         .child(date.a11y_hidden());
     // Under the pointer: what a key does, by name, where the date was (a touch screen has none;

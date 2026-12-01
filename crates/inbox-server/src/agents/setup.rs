@@ -34,6 +34,7 @@ pub(crate) fn definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "confirm": {"type":"boolean","description":"Set true to explicitly confirm a destructive change."},
                     "command": {
                         "type": ["string", "object"],
                         "description": "The engine command: a unit variant's name as a string, or an object with one key, the variant's name, and its fields."
@@ -47,10 +48,11 @@ pub(crate) fn definitions() -> Vec<Value> {
         json!({
             "name": "service",
             "title": "Use Crypt's service",
-            "description": "Calls the service's own routes, the ones Crypt › Settings uses: this Mac and the other Macs (GET /api/mesh, POST /api/mesh/invite to invite one, POST /api/mesh/join/preview and then POST /api/mesh/join to join, DELETE /api/mesh/servers/{id} to remove one), remote access (GET and PUT /api/remote), and devices (GET /api/devices, POST /api/pair for a pairing link). Reading always works; changes need the person to allow this agent to change the setup, and a pairing code between two Macs is always confirmed by the person on both.",
+            "description": "Calls the service's own routes, the ones Crypt › Settings uses: this Mac and the other Macs (GET /api/mesh, DELETE /api/mesh/servers/{id} to remove one), remote access (GET and PUT /api/remote), and devices (GET /api/devices, device pairing is owner-only). Reading always works; changes need the person to allow this agent to change the setup, and a pairing code between two Macs is always confirmed by the person on both.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "confirm": {"type":"boolean","description":"Required true for DELETE."},
                     "method": { "type": "string", "enum": ["GET", "PUT", "POST", "DELETE"] },
                     "path": { "type": "string", "maxLength": 300, "description": "The route's path, such as /api/mesh or /api/devices, starting with /api/." },
                     "body": { "type": "object", "description": "The JSON body, for the routes that take one." }
@@ -103,23 +105,41 @@ async fn status(served: &Served, agents: &Agents, caller: &Caller) -> Result<Val
 
 /// Any engine command, held to the caller's tier: reading and organizing, sending if allowed, and
 /// the setup if allowed.
-async fn run_command(served: &Served, agents: &Agents, caller: &Caller, arguments: &Value) -> Result<Value, CallError> {
+pub(super) async fn run_command(served: &Served, agents: &Agents, caller: &Caller, arguments: &Value) -> Result<Value, CallError> {
     let shape = &arguments["command"];
     let Some(name) = variant(shape) else {
         return Err(CallError::Invalid("command must be a command's name, or an object with one key: the command's name".into()));
     };
+    if matches!(name, "BeginSendCheck" | "RunSendCheck" | "ConfirmSendCheck") {
+        return Ok(refusal("Send checks are a local developer diagnostic."));
+    }
     let tier = command_tier(name);
     if matches!(tier, Tier::Send | Tier::Manage) && !agents.clients.allows(&caller.client, tier) {
         return Ok(denied(caller, tier));
+    }
+    if (super::tiers::requires_confirmation(name) || matches!(name, "Act" | "SubmitMail" | "SubmitMailKeys" | "SubmitMailAll") && (shape[name]["action"] == "Trash" || shape[name]["edit"] == "Trash")) && arguments["confirm"] != true {
+        return Ok(refusal("Set confirm to true to make this change. Nothing was changed."));
+    }
+    if name == "Attachment" {
+        return Ok(refusal("Use read_attachment to read the file without a host path."));
     }
     // A sign-in link is how Google and Microsoft accounts are added; never a password in a command.
     if matches!(name, "Add" | "Test") && matches!(variant(&shape[name]), Some("Google" | "GoogleClient" | "Microsoft")) {
         return Ok(refusal("Use add_account for Google and Microsoft accounts: it returns the sign-in link."));
     }
+    if matches!(name, "AddGoogleClient" | "CheckGoogleClient") && !shape[name]["api_base"].is_null() {
+        return Ok(refusal("Use the configured provider to check a client."));
+    }
     let command = match serde_json::from_value::<Command>(shape.clone()) {
         Ok(command) => command,
-        Err(e) => return Err(CallError::Invalid(cut(&e.to_string(), 300))),
+        Err(_) => return Err(CallError::Invalid("Invalid arguments for the engine command.".to_owned())),
     };
+    if matches!(command, Command::ConnectOpenCode { address: Some(_), .. } | Command::ConnectOpenCode { password: Some(_), .. }) {
+        return Ok(refusal("Connect the local OpenCode registration, or set another server in Crypt."));
+    }
+    if command.local_only() && !matches!(command, Command::OpenCodeStatus | Command::DisconnectOpenCode | Command::SetOpenCodeModel {..} | Command::ConnectOpenCode { .. }) {
+        return Ok(refusal("This command requires the person's local app."));
+    }
     let answer = match ask(served, command).await {
         Ok(answer) => answer,
         Err(fault) => return Ok(refusal(fault_words(&fault))),
@@ -137,7 +157,7 @@ async fn run_command(served: &Served, agents: &Agents, caller: &Caller, argument
 
 /// One of the service's own routes, as Settings calls it: reading always, changes only for a caller
 /// the person allowed to change the setup.
-async fn service(served: &Served, agents: &Agents, caller: &Caller, arguments: &Value) -> Result<Value, CallError> {
+pub(super) async fn service(served: &Served, agents: &Agents, caller: &Caller, arguments: &Value) -> Result<Value, CallError> {
     let method = arguments["method"].as_str().unwrap_or_default();
     let path = arguments["path"].as_str().unwrap_or_default();
     let Some(tier) = route_tier(method, path) else {
@@ -145,6 +165,9 @@ async fn service(served: &Served, agents: &Agents, caller: &Caller, arguments: &
     };
     if tier == Tier::Manage && !agents.clients.allows(&caller.client, Tier::Manage) {
         return Ok(denied(caller, tier));
+    }
+    if (method == "DELETE" || (method == "PUT" && path == "/api/remote")) && arguments["confirm"] != true {
+        return Ok(refusal("Set confirm to true to change this setting. Nothing was changed."));
     }
     let Some(registration) = registration::read(&agents.profile) else {
         return Ok(refusal("Crypt's service can't be found."));
@@ -178,6 +201,21 @@ async fn service(served: &Served, agents: &Agents, caller: &Caller, arguments: &
     let value = if body.is_empty() { Value::Null } else { serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null) };
     if (200..300).contains(&status) {
         let mut value = value;
+        if path.starts_with("/api/mesh/") {
+            // The person compares pairing codes and distributes invitations.
+            fn hide_pairing(value: &mut Value) {
+                match value {
+                    Value::Array(items) => items.iter_mut().for_each(hide_pairing),
+                    Value::Object(map) => {
+                        map.remove("code");
+                        map.remove("invite");
+                        map.values_mut().for_each(hide_pairing);
+                    }
+                    _ => {}
+                }
+            }
+            hide_pairing(&mut value);
+        }
         scrub(&mut value);
         return Ok(ok(json!({ "status": status, "answer": value })));
     }
@@ -268,7 +306,7 @@ fn mac_row(server: &ServerView, this: &str) -> Value {
 }
 
 /// The refusal for a tier this caller doesn't have: sending, or the setup.
-fn denied(caller: &Caller, tier: Tier) -> Value {
+pub(super) fn denied(caller: &Caller, tier: Tier) -> Value {
     let what = if tier == Tier::Send { "Sending" } else { "Changing the setup" };
     refusal(format!("{what} is off for {} on this Mac. The person can allow it in Crypt › Settings › Agents.", caller.name))
 }
@@ -276,12 +314,4 @@ fn denied(caller: &Caller, tier: Tier) -> Value {
 /// The client the service's own routes are asked with, made once.
 fn client() -> Option<&'static reqwest::Client> {
     CLIENT.get_or_init(|| reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(30)).build().ok()).as_ref()
-}
-
-/// A sentence cut to what the model should read of it.
-fn cut(text: &str, max: usize) -> String {
-    match text.char_indices().nth(max) {
-        Some((end, _)) => text[..end].to_owned(),
-        None => text.to_owned(),
-    }
 }

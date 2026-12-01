@@ -8,28 +8,15 @@ use inbox_api::{Fault, GoogleInput, ImapInput, MailIdentity, Tls};
 use rune::TextEdit;
 use zeroize::Zeroizing;
 
-/// The kinds of account the form can add, each with its own fields; the chooser shows while
-/// there's more than one.
+/// How the form is signing the account in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
+    /// With a password, to the account's own server.
     Imap,
-    /// Signed in with Google in the browser.
+    /// With Google in the browser.
     Google,
-    /// Signed in with Microsoft in the browser, with the person's own app registration.
+    /// With Microsoft in the browser.
     Microsoft,
-}
-
-impl Kind {
-    // Google first: most people's mail.
-    pub const ALL: &'static [Kind] = &[Kind::Google, Kind::Microsoft, Kind::Imap];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Kind::Imap => "Other (IMAP)",
-            Kind::Google => "Google",
-            Kind::Microsoft => "Microsoft",
-        }
-    }
 }
 
 /// How the form's connection is secured.
@@ -56,6 +43,21 @@ impl Security {
             Security::Starttls => 143,
         }
     }
+
+    fn tls(self) -> Tls {
+        match self {
+            Security::Tls => Tls::Implicit,
+            Security::Starttls => Tls::Starttls,
+        }
+    }
+
+    /// And on the outgoing server.
+    pub fn out_port(self) -> u16 {
+        match self {
+            Security::Tls => 465,
+            Security::Starttls => 587,
+        }
+    }
 }
 
 /// Where the form's test or add stands.
@@ -65,8 +67,6 @@ pub enum Status {
     /// Continue asked the engine what the address is (Discover: two seconds at most).
     Looking,
     Testing,
-    /// The test connected.
-    Tested,
     Adding,
     /// Google sign-in has started; the browser hasn't been handed the page yet.
     Opening,
@@ -88,7 +88,7 @@ pub enum Status {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
     Address,
-    /// Google sign-in needs a client of the person's own, and none fits yet: its ID and secret.
+    /// A client of the person's own (Google's ID and secret, Microsoft's registration), added now.
     Client,
     Google,
     Password,
@@ -112,15 +112,16 @@ pub enum Provider {
     },
 }
 
-/// A provider that takes an app-specific password, not the account's own: its name, the
-/// sentence, and where to make one.
+/// A provider that takes an app-specific password, not the account's own: the sentence, and
+/// where to make one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppPassword {
-    pub provider: String,
-    pub words: String,
-    pub button: String,
+    pub words: &'static str,
     pub url: String,
 }
+
+/// Google's page for making an app password.
+const GOOGLE_APP_PASSWORDS: &str = "https://myaccount.google.com/apppasswords";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Discovery {
@@ -134,11 +135,18 @@ pub struct Discovery {
     pub open_server: bool,
     /// Its outgoing server as found (host, port, STARTTLS), set up with the account (IMAP).
     pub smtp: Option<(String, u16, bool)>,
+    /// Google's mail reached with an app password instead, where the person chooses that (or
+    /// this build has no sign-in of its own): its servers and where one is made.
+    pub by_password: Option<Box<Discovery>>,
+    /// The provider's id (`inbox_api::providers`), where discovery knows it by name.
+    pub id: Option<String>,
+    /// The provider has no IMAP at all: the address step says so, and there's no password step.
+    pub no_imap: bool,
 }
 
 /// The engine's Discover (round 5) as the form takes it: Google, Microsoft, or an IMAP server
 /// with its settings, the kind of password and where an app password is made; what to say when
-/// it couldn't tell (offline, not found, out of time), with the server fields open then.
+/// it couldn't tell (not found, out of time), with the server fields open then.
 pub fn from_engine(d: inbox_api::Discovery) -> Discovery {
     use inbox_api::{DiscoverySource, ProviderKind, SignIn, UsernameForm};
     let domain = d.address.rsplit('@').next().unwrap_or("").to_ascii_lowercase();
@@ -149,62 +157,91 @@ pub fn from_engine(d: inbox_api::Discovery) -> Discovery {
         DiscoverySource::Srv => "srv",
         DiscoverySource::Guess => "guess",
     };
-    let app_password = match &d.sign_in {
-        SignIn::Password { app_password: Some(p) } => Some(AppPassword {
-            words: crate::words::fill(if p.needs_two_factor { "{provider} needs an app password, made once two-step sign-in is on. Not the password you sign in with." } else { "{provider} needs an app password, not the one you sign in with." }, &[("provider", &p.provider)]),
-            // Where it's made, as the person will see it: in the provider's own site ("Make one
-            // in Fastmail"), else at the page's host (iCloud's are made at account.apple.com, 118).
-            button: {
-                let host = p.page.split("://").nth(1).unwrap_or(&p.page).split('/').next().unwrap_or("").trim_start_matches("www.").to_owned();
-                let named = p.provider.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
-                if host.is_empty() || (!named.is_empty() && host.to_ascii_lowercase().contains(&named)) {
-                    crate::words::fill("Make one in {provider}", &[("provider", &p.provider)])
-                } else {
-                    crate::words::fill("Make one at {host}", &[("host", &host)])
-                }
+    let imap = |app_password: Option<AppPassword>| {
+        let first = d.imap.first();
+        let (local_username, username) = match first.map(|s| &s.username) {
+            Some(UsernameForm::LocalPart) => (true, None),
+            Some(UsernameForm::Literal(u)) => (false, Some(u.clone())),
+            _ => (false, None),
+        };
+        Provider::Imap {
+            host: first.map(|s| s.host.clone()).unwrap_or_default(),
+            port: first.map_or(993, |s| s.port),
+            security: match first.map(|s| s.security) {
+                Some(inbox_api::Security::Starttls) => Security::Starttls,
+                _ => Security::Tls,
             },
-            url: p.page.clone(),
-            provider: p.provider.clone(),
-        }),
-        _ => None,
-    };
-    let provider = match d.provider {
-        ProviderKind::Google => Provider::Google,
-        ProviderKind::Microsoft => Provider::Microsoft,
-        ProviderKind::Imap | ProviderKind::Unknown => {
-            let first = d.imap.first();
-            let (local_username, username) = match first.map(|s| &s.username) {
-                Some(UsernameForm::LocalPart) => (true, None),
-                Some(UsernameForm::Literal(u)) => (false, Some(u.clone())),
-                _ => (false, None),
-            };
-            Provider::Imap {
-                host: first.map(|s| s.host.clone()).unwrap_or_default(),
-                port: first.map_or(993, |s| s.port),
-                security: match first.map(|s| s.security) {
-                    Some(inbox_api::Security::Starttls) => Security::Starttls,
-                    _ => Security::Tls,
-                },
-                local_username,
-                username,
-                app_password,
-            }
+            local_username,
+            username,
+            app_password,
         }
     };
-    // Found (a known provider, its own autoconfig, MX, SRV): nothing to say. Not found, out of
-    // time or offline: say so, and the server fields open, with a guess where there is one.
+    let smtp = d.smtp.first().map(|s| (s.host.clone(), s.port, s.security == inbox_api::Security::Starttls));
+    let mut by_password = None;
+    let provider = match d.provider {
+        ProviderKind::Google => {
+            let app = AppPassword { words: crate::words::APP_PASSWORD_GMAIL, url: GOOGLE_APP_PASSWORDS.to_owned() };
+            by_password = (!d.imap.is_empty()).then(|| Box::new(Discovery { provider: imap(Some(app)), source, note: None, open_server: false, smtp: smtp.clone(), by_password: None, id: d.provider_id.clone(), no_imap: false }));
+            Provider::Google
+        }
+        ProviderKind::Microsoft => Provider::Microsoft,
+        ProviderKind::Imap | ProviderKind::Unknown => imap(match &d.sign_in {
+            SignIn::Password { app_password: Some(p) } => Some(AppPassword { words: if p.needs_two_factor { crate::words::APP_PASSWORD_TWO_STEP } else { crate::words::APP_PASSWORD }, url: p.page.clone() }),
+            _ => None,
+        }),
+    };
+    // Found (a known provider, its own autoconfig, MX, SRV): nothing to say. Not found or out of
+    // time: say so, and the server fields open, with a guess where there is one.
     let unsure = matches!(d.provider, ProviderKind::Unknown) || matches!(d.source, DiscoverySource::Guess) || (!d.complete && d.imap.is_empty());
+    // A provider that names its server or its user name per account (in its control panel, or an
+    // account ID): the fields open for the person to fill in, with the provider's note.
+    let record = d.provider_id.as_deref().and_then(inbox_api::providers::by_id);
+    let own_username = matches!(d.imap.first().map(|s| &s.username), Some(UsernameForm::Literal(u)) if u.is_empty());
+    let own_server = d.reason == Some("accountServer");
     let note = match d.reason {
-        Some("bridgeRequired") => Some("Proton Mail works only through Proton Mail Bridge: fill in the server and the password Bridge shows.".to_owned()),
-        Some("offline") if unsure => Some(crate::words::fill("You're offline, so {domain}'s server couldn't be looked up. Fill in its settings, or try again once you're connected.", &[("domain", &domain)])),
-        _ if unsure => Some(crate::words::fill("Couldn't find the server for {domain}. Fill in its settings.", &[("domain", &domain)])),
+        Some("bridgeRequired") => Some(crate::words::BRIDGE.to_owned()),
+        Some("timeout") => Some(crate::words::fill(crate::words::NO_SERVER_TIMEOUT, &[("domain", &domain)])),
+        Some("noImap") => Some(record.and_then(|p| p.note).map_or_else(|| crate::words::fill(crate::words::NO_IMAP, &[("name", record.map_or("This provider", |p| p.name))]), str::to_owned)),
+        _ if own_server || own_username => record.and_then(|p| p.note).map(str::to_owned),
+        _ if unsure => Some(crate::words::fill(crate::words::NO_SERVER_FOUND, &[("domain", &domain)])),
         _ => None,
     };
-    let smtp = d.smtp.first().map(|s| (s.host.clone(), s.port, s.security == inbox_api::Security::Starttls));
-    Discovery { provider, source, note, open_server: unsure, smtp }
+    Discovery { provider, source, note, open_server: unsure || own_server || own_username, smtp, by_password, id: d.provider_id, no_imap: d.reason == Some("noImap") }
 }
 
-/// A field of the form, for edits and focus.
+/// A test profile's Gmail servers are its stand-in's (INBOX_GMAIL_IMAP and INBOX_GMAIL_SMTP,
+/// host:port, implicit TLS), never Google's.
+pub fn stand_in_gmail(d: &mut Discovery, fixture: bool) {
+    if !fixture {
+        return;
+    }
+    let at = |v: Result<String, std::env::VarError>| v.ok().and_then(|v| v.rsplit_once(':').and_then(|(h, p)| p.parse::<u16>().ok().map(|p| (h.to_owned(), p))));
+    if let (Some((h, p)), Provider::Imap { host, port, .. }) = (at(inbox_api::lab_var!("INBOX_GMAIL_IMAP")), &mut d.provider) {
+        (*host, *port) = (h, p);
+    }
+    if let Some((h, p)) = at(inbox_api::lab_var!("INBOX_GMAIL_SMTP")) {
+        d.smtp = Some((h, p, false));
+    }
+}
+
+/// A test profile's other known providers (iCloud, Yahoo, Fastmail, …, by name or MX) reach a
+/// stand-in too when INBOX_TEST_IMAP and INBOX_TEST_SMTP name one (host:port, implicit TLS).
+pub fn stand_in_imap(d: &mut Discovery, fixture: bool) {
+    if !fixture || !matches!(d.source, "known" | "mx") {
+        return;
+    }
+    let at = |v: Result<String, std::env::VarError>| v.ok().and_then(|v| v.rsplit_once(':').and_then(|(h, p)| p.parse::<u16>().ok().map(|p| (h.to_owned(), p))));
+    // Only servers the provider names (Proton's, behind its Bridge, are the person's to type).
+    if let (Some((h, p)), Provider::Imap { host, port, security, .. }) = (at(inbox_api::lab_var!("INBOX_TEST_IMAP")), &mut d.provider)
+        && !host.is_empty()
+    {
+        (*host, *port, *security) = (h, p, Security::Tls);
+    }
+    if let Some((h, p)) = at(inbox_api::lab_var!("INBOX_TEST_SMTP")).filter(|_| d.smtp.is_some()) {
+        d.smtp = Some((h, p, false));
+    }
+}
+
 /// Where letters typed on a control are going: to a field asked for the keys (and the frames
 /// it's waited for them), or nowhere on the control that has them (its key).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -213,6 +250,7 @@ pub enum Typing {
     On(String),
 }
 
+/// A field of the form, for edits and focus.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Field {
     Name,
@@ -220,13 +258,15 @@ pub enum Field {
     Server,
     Port,
     Username,
+    /// The outgoing server (blank: the account only receives) and its port.
+    OutServer,
+    OutPort,
     Password,
     /// The address the browser ended up on, for a sign-in it couldn't hand back.
     Redirect,
-    /// A Google client's ID, secret and (from Settings) name.
+    /// A Google client's ID and secret.
     ClientId,
     ClientSecret,
-    ClientName,
 }
 
 pub struct Form {
@@ -235,15 +275,13 @@ pub struct Form {
     pub step: Step,
     /// What the address's mail is, once Continue has asked.
     pub discovery: Option<Discovery>,
-    /// Add Account tests first; this adds once the test passes.
-    pub add_after_test: bool,
     /// Signing an existing account in again: its name, and the form shows no fields.
     pub reauth: Option<String>,
     /// That account's address, for saying which account Google must sign in as (7R5).
     pub reauth_address: Option<String>,
-    /// The address that was waiting on the browser when Inbox last closed (7N5): said while the
-    /// field still holds it.
-    pub interrupted: Option<String>,
+    /// A sign-in that didn't finish the last time Inbox ran: the address step says so once, until
+    /// Continue.
+    pub unfinished: Option<String>,
     /// Allowing this Google account (its id) to change its mail, through the same sign-in.
     pub modify: Option<String>,
     /// The pasted address, cleared once it's been handed to the engine.
@@ -255,26 +293,124 @@ pub struct Form {
     pub username: TextEdit,
     pub password: TextEdit,
     pub security: Security,
+    pub out_server: TextEdit,
+    pub out_port: TextEdit,
+    pub out_security: Security,
     /// The person typed these themselves, so the form stops filling them in.
     pub port_set: bool,
     pub username_set: bool,
     pub server_set: bool,
+    pub out_server_set: bool,
+    pub out_port_set: bool,
     /// The server settings are open (the person asked, or a problem names one of them).
     pub show_server: bool,
     pub status: Status,
     /// The engine request the status waits on.
     pub request: Option<u64>,
-    /// A client of the person's own: its ID, its secret (a secure field) and, added from
-    /// Settings, its name.
+    /// A client of the person's own: its ID and its secret (a secure field).
     pub client_id: TextEdit,
     pub client_secret: TextEdit,
-    pub client_name: TextEdit,
-    /// The client this sign-in uses (its ID), named on the browser step.
+    /// The client this sign-in uses (its ID).
     pub client: Option<String>,
-    /// The browser step's list of the other clients is open.
-    pub picking_client: bool,
-    /// Adding a client from Settings: the client step alone, no address and no sign-in.
-    pub client_only: bool,
+    /// The provider's page for making an app password was opened from this step.
+    pub app_page_opened: bool,
+    /// "Other ways to connect" is open.
+    pub ways_open: bool,
+    /// "Other ways to connect" was pressed on the address step: the next step opens with its ways
+    /// shown, and Google's or Microsoft's sign-in isn't opened by itself.
+    pub ways_first: bool,
+    /// A Microsoft address's registration step shows the registration form: the person chose to
+    /// use their own app registration (before that, one sentence and the link).
+    pub ms_own: bool,
+    /// Whose mail the address is, as the sheet shows it now: its logo, its colour and its words.
+    /// It follows `target`, a frame after the typing, so the change animates and the typing
+    /// doesn't.
+    pub look: Option<Look>,
+    /// The lookup of an address whose domain isn't a provider's own (its MX), while it's waited
+    /// for or due.
+    pub lookup: Option<Lookup>,
+    /// The engine's last answer for an address (lookup or Continue): Continue takes it at once
+    /// while it's the address in the field.
+    pub peeked: Option<Peeked>,
+    /// Continue was pressed with the provider shown: Google's or Microsoft's sign-in opens as
+    /// soon as its step does (one press, not two).
+    pub go_on: bool,
+}
+
+/// Whose mail an address is, as the add-your-mail steps show it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Look {
+    /// The provider's id (`inbox_api::providers`).
+    pub id: String,
+    /// What it's called here: "Google Workspace" for a domain of one's own at Google.
+    pub name: String,
+}
+
+/// A lookup of what an address is, as it's typed.
+#[derive(Clone, Debug)]
+pub struct Lookup {
+    pub address: String,
+    /// When it's sent (the app's clock): at once for a provider's own domain, else once the
+    /// typing has paused.
+    pub due: f64,
+    pub request: Option<u64>,
+    /// It has run long enough to say so ("Looking up example.com…").
+    pub said: bool,
+}
+
+/// The engine's answer for an address.
+#[derive(Clone, Debug)]
+pub struct Peeked {
+    pub address: String,
+    pub answer: inbox_api::Discovery,
+    /// The person's clients that fit it (a Google address).
+    pub fits: Option<Vec<String>>,
+}
+
+/// How long the typing pauses before an address at a domain of its own is looked up.
+pub const LOOKUP_PAUSE: f64 = 0.35;
+/// How long a lookup runs before the sheet says it's looking.
+pub const LOOKUP_SAID: f64 = 0.3;
+
+/// An address whose domain is whole enough to look up: something@name.tld, two letters at least
+/// after the last dot.
+pub fn looks_complete(a: &str) -> bool {
+    looks_like_address(a) && a.rsplit('.').next().is_some_and(|tld| tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic()))
+}
+
+impl Form {
+    /// Whose mail the address in the field is known to be: a provider's (`Some(Some)`), its own
+    /// domain or the engine's answer for this address; no provider's (`Some(None)`), the engine
+    /// answered for it and named none; or not known yet (`None`), the domain still being written
+    /// or its lookup not answered.
+    pub fn recognised(&self) -> Option<Option<Look>> {
+        let address = self.address.text.trim();
+        if !looks_complete(address) {
+            return None;
+        }
+        if let Some(p) = self.peeked.as_ref().filter(|p| p.address.eq_ignore_ascii_case(address)) {
+            let known = p.answer.provider_id.as_deref().and_then(inbox_api::providers::by_id);
+            return Some(known.map(|pr| Look { id: pr.id.to_owned(), name: p.answer.provider_name.clone().unwrap_or_else(|| pr.name.to_owned()) }));
+        }
+        inbox_api::providers::of_address(address).map(|pr| Some(Look { id: pr.id.to_owned(), name: pr.name.to_owned() }))
+    }
+
+    /// Whose the sheet shows the address to be: what it's recognised as. Until then (the part
+    /// after the "@" being edited, or its lookup out), the provider shown stays, so one provider
+    /// changes straight to another; with no domain at all (no "@" left, the field cleared too),
+    /// no one's.
+    pub fn target(&self) -> Option<Look> {
+        if !self.address.text.contains('@') {
+            return None;
+        }
+        self.recognised().unwrap_or_else(|| self.look.clone())
+    }
+
+    /// A lookup is running for the address in the field.
+    pub fn looking_up(&self) -> bool {
+        let address = self.address.text.trim();
+        self.lookup.as_ref().is_some_and(|l| l.request.is_some() && l.address.eq_ignore_ascii_case(address))
+    }
 }
 
 impl Default for Form {
@@ -283,10 +419,9 @@ impl Default for Form {
             kind: Kind::Google,
             step: Step::Address,
             discovery: None,
-            add_after_test: false,
             reauth: None,
             reauth_address: None,
-            interrupted: None,
+            unfinished: None,
             modify: None,
             redirect: TextEdit::new(""),
             name: TextEdit::new(""),
@@ -296,18 +431,28 @@ impl Default for Form {
             username: TextEdit::new(""),
             password: TextEdit::new("").secure(),
             security: Security::Tls,
+            out_server: TextEdit::new(""),
+            out_port: TextEdit::new(Security::Tls.out_port().to_string()),
+            out_security: Security::Tls,
             port_set: false,
             username_set: false,
             server_set: false,
+            out_server_set: false,
+            out_port_set: false,
             show_server: false,
             status: Status::Editing,
             request: None,
             client_id: TextEdit::new(""),
             client_secret: TextEdit::new("").secure(),
-            client_name: TextEdit::new(""),
             client: None,
-            picking_client: false,
-            client_only: false,
+            app_page_opened: false,
+            ways_open: false,
+            ways_first: false,
+            ms_own: false,
+            look: None,
+            lookup: None,
+            peeked: None,
+            go_on: false,
         }
     }
 }
@@ -322,10 +467,11 @@ impl Form {
             Field::Address => &mut self.address,
             Field::ClientId => &mut self.client_id,
             Field::ClientSecret => &mut self.client_secret,
-            Field::ClientName => &mut self.client_name,
             Field::Server => &mut self.server,
             Field::Port => &mut self.port,
             Field::Username => &mut self.username,
+            Field::OutServer => &mut self.out_server,
+            Field::OutPort => &mut self.out_port,
             Field::Password => &mut self.password,
             Field::Redirect => &mut self.redirect,
         }
@@ -348,6 +494,8 @@ impl Form {
             Field::Server => self.server_set = !self.server.text.trim().is_empty() && Some(self.server.text.trim().to_owned()) != guess_server(self.address.text.trim()),
             Field::Username => self.username_set = !self.username.text.is_empty() && self.username.text != self.address.text,
             Field::Port => self.port_set = self.port.text != self.security.port().to_string(),
+            Field::OutServer => self.out_server_set = !self.out_server.text.trim().is_empty(),
+            Field::OutPort => self.out_port_set = self.out_port.text != self.out_security.out_port().to_string(),
             // A sign-in in progress keeps its state while the address is pasted.
             Field::Redirect => return,
             // The download Google offers, pasted whole into either field: both filled.
@@ -379,6 +527,16 @@ impl Form {
         self.security = s;
         if !self.port_set {
             self.port.replace_text(s.port().to_string());
+        }
+        if !self.busy() {
+            self.status = Status::Editing;
+        }
+    }
+
+    pub fn set_out_security(&mut self, s: Security) {
+        self.out_security = s;
+        if !self.out_port_set {
+            self.out_port.replace_text(s.out_port().to_string());
         }
         if !self.busy() {
             self.status = Status::Editing;
@@ -447,7 +605,7 @@ impl Form {
             return Err((Field::Address, "Fill in your email address."));
         }
         if !typed.is_empty() && !looks_like_address(typed) {
-            return Err((Field::Address, "That isn't a complete address, like you@example.com."));
+            return Err((Field::Address, crate::words::NOT_AN_ADDRESS));
         }
         if name.is_empty() {
             return Err((Field::Name, "Give the account a name."));
@@ -465,35 +623,101 @@ impl Form {
         if fixture && !source_is_loopback(&host) {
             return Err((Field::Server, "A test profile only adds a server on this Mac."));
         }
+        // The outgoing server as the settings have it: the person's own choice where they can
+        // change it, and blank there for an account that only receives.
+        let known = self.known();
+        let out = self.out_server.text.trim().to_owned();
+        let smtp = if out.is_empty() {
+            None
+        } else {
+            let port = self.out_port.text.trim().parse::<u16>().ok().filter(|p| *p > 0).ok_or((Field::OutPort, "The port is a number, like 465."))?;
+            if fixture && !source_is_loopback(&out) && !known {
+                return Err((Field::OutServer, "A test profile only adds a server on this Mac."));
+            }
+            Some(inbox_api::SmtpServer { host: out, port, tls: self.out_security.tls(), chosen: !known })
+        };
         Ok(ImapInput {
             name,
             host,
             user,
             port,
-            tls: match self.security {
-                Security::Tls => Tls::Implicit,
-                Security::Starttls => Tls::Starttls,
-            },
+            tls: self.security.tls(),
             password: Zeroizing::new(self.password.text.clone()),
             test_ca: ca.filter(|_| fixture),
             fixture_secret_file: fixture,
-            // Its outgoing server as discovered, set up with the same sign-in as it is added.
-            smtp: self.discovery.as_ref().and_then(|d| d.smtp.clone()).map(|(host, port, starttls)| inbox_api::SmtpServer { host, port, tls: if starttls { Tls::Starttls } else { Tls::Implicit } }),
+            receive_only: smtp.is_none() && !known,
+            smtp,
         })
     }
 
-    /// The server it will connect to, for the sentences ("imap.example.com didn't accept …").
+    /// The server it will connect to, for the sentences ("imap.example.com didn't answer.").
     pub fn host(&self) -> String {
         let h = self.server.text.trim();
         if h.is_empty() { "The server".to_owned() } else { h.to_owned() }
     }
 
+    /// What a password signs in to: the address's own server, or Google's by an app password.
+    pub fn by_password(&self) -> Option<&Discovery> {
+        let d = self.discovery.as_ref()?;
+        if matches!(d.provider, Provider::Imap { .. }) { Some(d) } else { d.by_password.as_deref() }
+    }
+
+    /// The provider is one the engine knows: its servers are what they are, with no settings.
+    pub fn known(&self) -> bool {
+        self.by_password().is_some_and(|d| d.source == "known")
+    }
+
     /// The app password a provider wants, if the address's provider is one.
     pub fn app_password(&self) -> Option<AppPassword> {
-        match &self.discovery {
+        match self.by_password() {
             Some(Discovery { provider: Provider::Imap { app_password, .. }, .. }) => app_password.clone(),
             _ => None,
         }
+    }
+
+    /// The app password is the "only with two-step sign-in" kind: the provider takes the account's
+    /// usual password as well.
+    pub fn two_step(&self) -> bool {
+        self.app_password().is_some_and(|p| p.words == crate::words::APP_PASSWORD_TWO_STEP)
+    }
+
+    /// Signing in with a password: the step, its servers filled in from what was found (the
+    /// person's own edits kept), the keys in the password.
+    pub fn use_password(&mut self) {
+        let Some(d) = self.by_password().cloned() else { return };
+        let Provider::Imap { host, port, security, local_username, username, .. } = d.provider else { return };
+        let address = self.address.text.trim().to_owned();
+        self.kind = Kind::Imap;
+        self.step = Step::Password;
+        self.status = Status::Editing;
+        self.ways_open = false;
+        if !self.server_set {
+            self.server.replace_text(host);
+        }
+        self.security = security;
+        if !self.port_set {
+            self.port.replace_text(port.to_string());
+        }
+        if !self.username_set {
+            self.username.replace_text(match username {
+                Some(u) => u,
+                None if local_username => address.split('@').next().unwrap_or("").to_owned(),
+                None => address,
+            });
+        }
+        let found = d.smtp.unwrap_or_default();
+        // Open only when the engine couldn't tell, or where the password would go to an outgoing
+        // server on another domain: that is the person's to see first.
+        self.show_server = d.open_server || d.source != "known" && !same_domain(&found.0, self.server.text.trim());
+        if !self.out_server_set {
+            self.out_security = if found.2 { Security::Starttls } else { Security::Tls };
+            self.out_server.replace_text(found.0);
+            if !self.out_port_set {
+                self.out_port.replace_text(if found.1 > 0 { found.1 } else { self.out_security.out_port() }.to_string());
+            }
+        }
+        self.address.focused = false;
+        self.password.focused = true;
     }
 
     /// Forgets the password and any pasted address: the secure field wipes its buffers as it's
@@ -522,10 +746,106 @@ pub fn paste_sign_in() -> bool {
     false
 }
 
+/// A remote sign-in has the service's verifier and the client's browser. Arm the listener
+/// before opening the browser; dropping the handle cancels the bounded wait.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct Callback {
+    pub request: u64,
+    pub result: std::sync::mpsc::Receiver<zeroize::Zeroizing<String>>,
+    _cancel: tokio::sync::oneshot::Sender<()>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Callback {
+    pub fn start(request: u64, address: &str, wake: std::sync::Arc<dyn Fn() + Send + Sync>) -> Option<Self> {
+        let page = url::Url::parse(address).ok()?;
+        let param = |key: &str| page.query_pairs().find(|(k, _)| k == key).map(|(_, v)| v.into_owned());
+        let redirect = url::Url::parse(&param("redirect_uri")?).ok()?;
+        // Only the two callback addresses Crypt registers, even if the service sends another.
+        let port = match redirect.as_str() {
+            "http://127.0.0.1:38921/v1/oauth/google/callback" => 38921,
+            "http://localhost:38923/" => 38923,
+            _ => return None,
+        };
+        let state = zeroize::Zeroizing::new(param("state")?);
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).ok()?;
+        listener.set_nonblocking(true).ok()?;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
+        let (cancel, closed) = tokio::sync::oneshot::channel();
+        let (tx, result) = std::sync::mpsc::channel();
+        std::thread::Builder::new().name("crypt-sign-in".into()).spawn(move || rt.block_on(async {
+            tokio::select! {
+                _ = closed => {},
+                result = tokio::time::timeout(std::time::Duration::from_secs(300), inbox_engine::client_callback(listener, redirect, state)) => {
+                    if let Ok(Ok(url)) = result && tx.send(url).is_ok() { wake(); }
+                }
+            }
+        })).ok()?;
+        Some(Self { request, result, _cancel: cancel })
+    }
+}
+
+/// Two servers of one domain (imap.example.com and smtp.example.com), or both on this computer.
+fn same_domain(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b) || source_is_loopback(a) && source_is_loopback(b) || a.contains('.') && crate::mail::glance::registrable(a) == crate::mail::glance::registrable(b)
+}
+
 /// An address with a name, an @ and a domain with a dot in it.
 pub fn looks_like_address(a: &str) -> bool {
     let Some((user, domain)) = a.split_once('@') else { return false };
     !user.is_empty() && !a.contains(char::is_whitespace) && domain.contains('.') && !domain.starts_with('.') && !domain.ends_with('.')
+}
+
+/// A provider's own domain the address's domain is one edit away from ("outlok.com" for
+/// "outlook.com", "gmial.com" for "gmail.com"): a typo, and the domain to offer instead. Only an
+/// address with one "@" and a domain with a dot in it, five letters or more, that is no
+/// provider's own; and only a provider's domain of seven letters or more, so short ones never
+/// match by accident.
+/// A personal Microsoft address this build has no registration for: no step after the address
+/// can add it (only a developer's own app registration).
+pub fn ms_blocked(f: &Form) -> bool {
+    let a = f.address.text.trim();
+    f.look.as_ref().and_then(|l| inbox_api::providers::by_id(&l.id)).is_some_and(|p| p.kind == inbox_api::providers::Kind::Microsoft) && crate::microsoft::built_in_for(a).is_none() && crate::microsoft::personal(a)
+}
+
+/// An address no step can add: a provider with no IMAP at all (its record says so), or a personal
+/// Microsoft address this build can't sign in.
+pub fn no_way_in(f: &Form) -> bool {
+    ms_blocked(f) || f.look.as_ref().and_then(|l| inbox_api::providers::by_id(&l.id)).is_some_and(|p| p.kind == inbox_api::providers::Kind::Unsupported)
+}
+
+pub fn near_miss(address: &str) -> Option<&'static str> {
+    let (_, domain) = address.split_once('@')?;
+    if address.matches('@').count() != 1 || domain.len() < 5 || !domain.contains('.') {
+        return None;
+    }
+    let domain = domain.to_ascii_lowercase();
+    if inbox_api::providers::by_domain(&domain).is_some() {
+        return None;
+    }
+    inbox_api::providers::PROVIDERS.iter().find_map(|p| p.domains.iter().copied().find(|&d| d.len() >= 7 && one_edit_away(&domain, d)))
+}
+
+/// Two domains one edit apart: a letter added, taken out or changed, or two side by side
+/// swapped. A domain is ASCII, so a byte is a letter.
+fn one_edit_away(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    match a.len().abs_diff(b.len()) {
+        0 => {
+            let mut off = (0..a.len()).filter(|&i| a[i] != b[i]);
+            match (off.next(), off.next(), off.next()) {
+                (Some(_), None, _) => true,
+                (Some(i), Some(j), None) if j == i + 1 => a[i] == b[j] && a[j] == b[i],
+                _ => false,
+            }
+        }
+        1 => {
+            let (short, long) = if a.len() < b.len() { (a, b) } else { (b, a) };
+            let skip = (0..short.len()).find(|&i| short[i] != long[i]).unwrap_or(short.len());
+            short[skip..] == long[skip + 1..]
+        }
+        _ => false,
+    }
 }
 
 /// The IMAP server for an address: the big providers' own, else imap. and the domain (the
@@ -548,6 +868,20 @@ pub fn guess_server(address: &str) -> Option<String> {
     Some(if known.is_empty() { format!("imap.{domain}") } else { known.to_owned() })
 }
 
+/// What the outgoing server did with the account's sign-in, from the engine's "smtp…" faults: the
+/// same fault of the mail server's, and AuthRequired where it turned the sign-in down.
+pub fn outgoing(f: Fault) -> Option<Fault> {
+    let Fault::Provider(p) = f else { return None };
+    Some(match p.reason {
+        "smtpSignIn" => Fault::AuthRequired,
+        "smtpCertificate" => Fault::Certificate,
+        "smtpOffline" | "smtpNotPublic" => Fault::Offline,
+        "smtpRefused" => Fault::ServerRefused,
+        "smtpNoAnswer" => Fault::Provider(inbox_api::ProviderFailure { reason: "noAnswer", ..p }),
+        _ => return None,
+    })
+}
+
 /// What the form says when this computer has no Google sign-in configuration.
 pub const NO_GOOGLE: &str = concat!("Sign-in with Google isn't set up on ", mac!(), ".");
 
@@ -560,7 +894,6 @@ fn source_is_loopback(host: &str) -> bool {
 pub enum Action {
     /// Open the add account form.
     Open,
-    SetKind(Kind),
     /// Start signing in with Google.
     SignIn,
     /// Stop waiting for the browser.
@@ -575,9 +908,9 @@ pub enum Action {
     SignInAgain(String),
     /// An IMAP account's new password, from the sheet that asks for it.
     SetPassword,
-    Test,
     Add,
     SetSecurity(Security),
+    SetOutSecurity(Security),
     Edited(Field),
     /// Show or hide the server settings.
     ToggleServer,
@@ -593,12 +926,6 @@ pub enum Action {
     Rename,
     /// Leave the name as it was (Escape).
     CancelRename,
-    /// The folder step: this folder (None: no folder) for this role, until Done.
-    PickRole(&'static str, Option<String>),
-    /// The folder step: name the folders chosen (SetMailboxRole) and close.
-    RolesDone,
-    /// The folder step: leave the roles as they are and close.
-    RolesSkip,
     /// Settings' folder rows: name this account's folder for a role at once.
     SetRole { account: String, role: &'static str, mailbox: Option<String> },
     /// Not back from the browser: give it the sign-in page again (a new sign-in).
@@ -626,27 +953,39 @@ pub enum Action {
     SaveClient,
     /// Google's page for making a client, in the browser.
     OpenConsole(String),
-    /// The browser step: show the other clients, or sign in with this one.
-    ToggleClients,
+    /// Show the other ways to connect.
+    Ways,
+    /// The address step: go on without opening the browser, with the other ways shown.
+    WaysFirst,
+    /// A Microsoft address's registration step: show the registration form.
+    OwnMicrosoft,
+    /// A way: the browser, with this client (Google's) or the registration Inbox carries
+    /// (Microsoft's); an app password; a new client of the person's own.
     PickClient(String),
-    /// The browser step: a new client for this address (the client step).
+    UseMicrosoft,
+    UsePassword,
     NewClient,
-    /// Settings: add a client (the client step alone).
-    AddClient,
     StartClientRename(String),
     ClientRename,
     CancelClientRename,
     RemoveClient(String),
     /// A client's More in Settings: its actions, or closed again.
     ClientMore(String),
-    /// "Signing in didn't finish": Sign in again (the address step, the keys in it).
-    FailedSignInAgain,
     /// A client's ID to the clipboard (an administrator trusts a client by its ID).
     CopyClientId(String),
     /// Copy a link to send someone (a Microsoft administrator's consent link).
     CopyLink(String),
     /// The address step: find out what the address's mail is and go on to its step.
     Continue,
+    /// The address step's suggestion: the address's domain becomes this one.
+    FixDomain(String),
+    /// The address step for one this build can't add (a personal Microsoft address with no
+    /// registration): the field cleared for another.
+    OtherAddress,
+    /// The same address step's quiet link: on to the person's own app registration's form.
+    OwnFromAddress,
+    /// The password step after a lookup that ran out of time: look the address up again.
+    LookAgain,
     /// Back to the address (Change).
     Back,
     /// Open the provider's page for making an app password.
@@ -657,46 +996,67 @@ pub enum Action {
     Typed { text: Option<String>, form: bool },
     /// A key that isn't a letter, Space or Return: the typing on a control is over.
     TypingEnd,
+    /// Settings: this account's own page, and back to the list.
+    OpenDetail(String),
+    CloseDetail,
+    /// Settings' Advanced part opened or closed.
+    ToggleAdvanced,
 }
 
 /// The roles an IMAP server may leave unnamed, in the order the step asks for them.
 /// In the sidebar's order (round 18): Drafts, Sent, Archive, Spam, Trash.
 pub const ROLES: [&str; 5] = ["drafts", "sent", "archive", "junk", "trash"];
 
-/// After an IMAP account is added whose server doesn't say which folder is Sent, Drafts,
-/// Archive, Trash or Junk: which is which, pre-filled from the engine's suggestions.
-#[derive(Clone, Debug, Default)]
-pub struct RolesStep {
-    /// The new account, once the directory shows it.
-    pub account: Option<String>,
+/// An account just added, its logo beside its name for a moment.
+#[derive(Clone, Debug)]
+pub struct Arrived {
+    pub account: String,
+    /// Who it's with (None: the generic mark).
+    pub look: Option<Look>,
+    pub since: rune::time::Instant,
+    /// Settings, where it was added from, has been scrolled to its row (where the logo lands).
+    pub placed: bool,
+}
+
+/// How long the logo stays by a new account's name.
+pub const ARRIVED_SECS: f64 = 1.6;
+
+/// An account just added, until the directory shows it: the sheet closes then, and what the
+/// person isn't asked about is set up (its name, its folders, changing its mail).
+#[derive(Clone, Debug)]
+pub struct Added {
     /// The accounts there were before the add (the new one is the one that isn't).
     pub known: Vec<String>,
-    /// The account's folders: (ID, name).
-    pub folders: Vec<(String, String)>,
-    /// Per role: the folder chosen, and whether the server (or an earlier choice) named it.
-    pub picks: Vec<(&'static str, Option<String>, bool)>,
+    pub google: bool,
+    /// Its name, where the person gave none: this address, or (Google) the one it signed in as.
+    pub name: Option<String>,
+    pub by_address: bool,
+    pub since: rune::time::Instant,
+    /// The sheet has closed on it.
+    pub shown: bool,
 }
 
 #[derive(Default)]
 pub struct Accounts {
-    /// The folder step after adding an IMAP account (shown in the add account sheet).
-    pub roles: Option<RolesStep>,
-    /// After adding a Google account whose grant is read-only: (the accounts there were before;
-    /// the new one once it shows). The sheet says what won't work and offers Allow changes.
-    pub granted: Option<(Vec<String>, Option<String>)>,
+    /// An account just added: its logo, flown from the sheet, beside its name in the accounts
+    /// column for a moment.
+    pub arrived: Option<Arrived>,
+    /// The next frame's change animates though no input caused it (the sheet turning a
+    /// provider's, the step an answer leads to, the sheet leaving on the new account).
+    pub animate: bool,
+    /// Settings' Advanced part is open (closed each time Settings closes).
+    pub advanced: bool,
+    /// Settings shows this account's own page (its id) instead of the list.
+    pub detail: Option<String>,
+    pub added: Option<Added>,
+    /// Letting Inbox change this account's mail (an IMAP or Microsoft one), asked from Settings.
+    pub allowing: Option<String>,
     /// Google signed in as another account than the address typed (6W5): the new account's id,
     /// the address it signed in as, and the one typed. Keep, or Sign in again.
     pub other: Option<(u64, String, String)>,
     /// The address typed when the Google sign-in started (the form's field is cleared by the
     /// time the account arrives).
     pub typed_at_add: String,
-    /// The new Google account was added under a made-up name ("Google", "Google-2"): it takes its
-    /// address once Google says what it is.
-    pub name_by_address: bool,
-    /// The same for a new IMAP account added without a name: the address it was added with.
-    pub imap_rename: Option<String>,
-    /// The read-only step is for an IMAP account: nothing here can change that yet.
-    pub granted_imap: bool,
     /// Letting Inbox change an IMAP or Microsoft account's mail (ConfigureImapWrites): the
     /// request on its way, and the folders chosen when the server names no Archive or Trash.
     pub writes: Option<WritesAsk>,
@@ -742,9 +1102,6 @@ pub struct Accounts {
     pub client_refused: Option<(String, Vec<String>)>,
     /// Why a client's new name wasn't taken (7R3), shown under its field.
     pub client_rename_problem: Option<&'static str>,
-    /// A client added from Settings that was already here (its id, the name typed): said in
-    /// its row (7R3).
-    pub client_kept: Option<(String, String)>,
     /// The address Google signed in as (accounts.other) is already an account here (7R4).
     pub other_here: bool,
     /// That happened signing an account in again: no Keep, only Sign in again (the engine's round 12).
@@ -770,7 +1127,7 @@ pub struct Accounts {
     pub copied: Option<String>,
     /// The client whose More is open in Settings (Copy ID, Rename, Remove).
     pub client_more: Option<String>,
-    /// "Signing in didn't finish" was answered with Sign in again: the address step shows.
+    /// The last sign-in's failure (the engine's) has been looked at, once a run.
     pub failed_seen: bool,
     /// Bumped when any of this changes, for the views that draw it.
     pub revision: u64,
@@ -794,4 +1151,44 @@ pub struct WritesAsk {
     pub settling: u16,
     /// Allowed, but the server can't move mail (no MOVE): star and read only.
     pub no_move: bool,
+}
+
+#[cfg(test)]
+mod catalog {
+    use super::{Provider, from_engine};
+    use inbox_api::providers::{Kind, PROVIDERS};
+
+    /// Every provider with no IMAP, or only through a bridge, as discovery answers it: its one
+    /// sentence, and no server to try.
+    #[test]
+    fn no_imap_and_bridge_providers_say_so() {
+        let (mut none, mut bridges) = (0, 0);
+        for p in PROVIDERS.iter().filter(|p| matches!(p.kind, Kind::Unsupported | Kind::Bridge)) {
+            let bridge = p.kind == Kind::Bridge;
+            let d = from_engine(inbox_api::Discovery {
+                address: "someone@example.com".into(),
+                provider: inbox_api::ProviderKind::Unknown,
+                provider_name: Some(p.name.into()),
+                provider_id: Some(p.id.into()),
+                sign_in: inbox_api::SignIn::Password { app_password: None },
+                imap: vec![],
+                smtp: vec![],
+                source: inbox_api::DiscoverySource::KnownProvider,
+                complete: true,
+                reason: Some(if bridge { "bridgeRequired" } else { "noImap" }),
+            });
+            let want = if bridge { crate::words::BRIDGE.to_owned() } else { p.note.map_or_else(|| crate::words::fill(crate::words::NO_IMAP, &[("name", p.name)]), str::to_owned) };
+            assert_eq!(d.note.as_deref(), Some(want.as_str()), "{}", p.id);
+            assert_eq!(d.no_imap, !bridge, "{}", p.id);
+            assert!(matches!(&d.provider, Provider::Imap { host, .. } if host.is_empty()), "{}: no server", p.id);
+            assert!(d.smtp.is_none(), "{}: no outgoing server", p.id);
+            if bridge {
+                bridges += 1;
+            } else {
+                none += 1;
+            }
+        }
+        println!("no IMAP: {none}, bridge: {bridges}");
+        assert!(none > 0 && bridges > 0);
+    }
 }

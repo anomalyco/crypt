@@ -226,7 +226,7 @@ impl Worker {
             self.store
                 .select_from(&a, Some(&send.from), &[])
                 .map_err(|_| Fault::Invalid)?;
-            if !self.store.send_enabled(&a)? {
+            if !self.store.transport_ready(&a)? {
                 return Err(Fault::Invalid);
             }
             // Its draft is the other server's: what becomes of the message here (refused, sent elsewhere)

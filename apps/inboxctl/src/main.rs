@@ -1,10 +1,11 @@
-//! Gate (a) command client. The profile is always explicit; only sync constructs sources.
+//! Gate (a) command client. Released clients default to their user's profile; only sync constructs sources.
 mod agents;
 mod engine;
 mod keychain;
 mod plan;
 mod scale;
 mod service;
+mod profile;
 mod imap;
 use inbox_source::{self as src, PartSink, Source};
 use inbox_store::{Demo, Row, Store};
@@ -20,12 +21,12 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
-const USAGE: &str = "usage: inboxctl --profile PATH [--fixture] COMMAND
+const USAGE: &str = "usage: inboxctl [--profile PATH] [--fixture] COMMAND
   view --preset column|runway|editorial|shelf [--scope inboxes|starred|BOX] [--rows] [--page-size N --pages N] [--stack ID | --open-bundle ID | --tab ID | --all | --more]
   perf [--preset LAYOUT] [--samples N] [--sync ACCOUNT] (warm store latency and process RSS on POSIX)\n  read-timing NAME [--uncached [--pair]] [--during-backfill | --offline] [--diagnose-http] (counts, timings and optional redacted part structure)\n  preview-timing IMAP_ID [--cancel] | read-close-check GOOGLE_ID THREAD\n  directory | open ACCOUNT THREAD [--preset editorial] | reader ACCOUNT THREAD [--hydrate] | action ACCOUNT THREAD read|unread|star|unstar|archive|delete | action --stack ID archive | undo-local ID
   watch --events projection,account [--poll-ms N] [--duration-ms N] [--stall-ms N]
   account add|test|test-add|test-discard imap --name NAME --host HOST --port N --tls implicit|starttls --user USER --read-only [--address EMAIL --identity-name NAME] [--smtp HOST:PORT [--smtp-starttls]] [--fixture --test-ca CA --fixture-secret-file]
-  account add|test|cancel-check google --name NAME --oauth-config PATH [--api-base LOOPBACK_URL] --access read-only [--paste]\n  account list | account identity NAME [--address EMAIL --identity-name NAME] | account password NAME | account remove NAME | stack-preview STACK [--preset LAYOUT] [--scope SCOPE] [--limit N] | labels NAME --safe | capabilities NAME [--expect FIELD=VALUE]
+  account add|test|cancel-check google --name NAME --oauth-config PATH [--api-base LOOPBACK_URL] --access read-only [--paste]\n  account list | account identity NAME [--address EMAIL --identity-name NAME] | account password NAME | account remove NAME --confirm | stack-preview STACK [--preset LAYOUT] [--scope SCOPE] [--limit N] | labels NAME --safe | capabilities NAME [--expect FIELD=VALUE]
   provider-facts ACCOUNT (how an IMAP or Microsoft account's servers behave; read only, addresses redacted)
   mail rights ACCOUNT | mail policy ACCOUNT [--archive ID] [--trash ID] | mail act ACCOUNT THREAD SCOPE read|unread|star|unstar|archive|trash|spam|not-spam|label-add|label-remove|move [BOX] [--offline]
   people ACCOUNT|--all QUERY [--samples N] | account rename ACCOUNT DISPLAY_NAME
@@ -33,10 +34,10 @@ const USAGE: &str = "usage: inboxctl --profile PATH [--fixture] COMMAND
   mail outgoing-list ACCOUNT | mail draft-show ID --parts | mail draft-undo-discard ID REV
   mail send-check FROM_ACCOUNT TO_ACCOUNT [--reply] | mail smtp ACCOUNT --host HOST --port N --tls implicit|starttls --filing server|append [--sent BOX] [--user LOGIN --password-stdin]
   mail identities ACCOUNT | mail compose ACCOUNT [new|reply ENTRY|reply-all ENTRY|forward ENTRY] [--from ADDRESS] | mail draft-save ID REV [--to ADDRESS] [--cc ADDRESS] [--bcc ADDRESS] [--subject SUBJECT] [--body-stdin]
-  mail draft-show ID | mail draft-list ACCOUNT | mail draft-discard ID REV | mail outgoing OP | mail undo-send OP | mail submit ID REV (fixture only) | mail retry-send OP (fixture only)
+  mail draft-show ID | mail draft-list ACCOUNT | mail draft-discard ID REV --confirm | mail outgoing OP | mail undo-send OP | mail submit ID REV (fixture only) | mail retry-send OP (fixture only)
   mail star-check GOOGLE_ACCOUNT MESSAGE_ID | mail receipt OP | mail undo OP [--offline] | account authorize NAME --access modify --paste | account read-only NAME
-  mcp (MCP over stdio for an agent) | tool NAME [JSON] (one of its tools, as the client inboxctl) | agents | agents allow|stop CLIENT send|manage (allow: typed at a terminal) | agents forget CLIENT
-  service status|stop | service hosts [add|remove NAME] (the names a proxy serves it at, over https) | pair | remote [on|off] | password [--show] [--new] (the background service; a new password signs every device out)\n  sync NAME --once [--pages N] [--timing] | sync NAME --until-caught-up [--timing] | sync --all [--measure-view] | sync --once
+  credentials file (Linux: allow owner-only password files when no Secret Service is available)\n  help [GROUP [--json]] | control NAME [JSON|-] | mcp [--client ID] (MCP over stdio for an agent) | tool NAME [JSON|-] (one of its tools, as the client inboxctl) | agents | agents allow|stop CLIENT send|manage (allow: typed at a terminal) | agents forget CLIENT --confirm
+  serve (run the Linux headless service)\n  service status|stop | service hosts [add|remove NAME] (the names a proxy serves it at, over https) | pair | remote [on|off] | password [--show] [--new] (the background service; a new password signs every device out)\n  sync NAME --once [--pages N] [--timing] | sync NAME --until-caught-up [--timing] | sync --all [--measure-view] | sync --once
   list NAME --scope BOX [--offline] [--counts-only | --ids-only --limit N] | show THREAD --hydrate [--safe] [--limit N] [--diagnose-http] | probe THREAD --direct --expect unread=true|starred=true
   demo init --seed N --at TIMESTAMP --scale N | stats [--expect accounts=N,conversations=N]
   search TEXT --offline | list --scope BOX [--expect-contains ID] | act archive ID --offline | op show ID [--expect STATE] | undo ID --offline";
@@ -142,13 +143,47 @@ fn print_row(row: &Row) -> Result<()> {
     Ok(())
 }
 fn run(args: &[&str]) -> Result<()> {
-    let ["--profile", path, command @ ..] = args else {
-        return Err(USAGE.into());
-    };
-    if path.is_empty() {
-        return Err("missing profile path".into());
+    if matches!(args, ["help"] | ["help", _] | ["help", _, "--json"]) {
+        return agents::run(Path::new("."), args);
     }
-    let path = Path::new(path);
+    #[cfg(target_os = "linux")]
+    match args {
+        ["service", "check-host", host] => {
+            println!("{}", inbox_server::auth::host_name(host).ok_or("--host needs a DNS hostname, without a scheme or port")?);
+            return Ok(());
+        }
+        ["service", "tailnet-host"] => {
+            if let Ok(status) = std::process::Command::new("tailscale").args(["status", "--json"]).output()
+                && status.status.success() && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&status.stdout)
+                && v["BackendState"] == "Running" && let Some(name) = v["Self"]["DNSName"].as_str()
+                && let Some(name) = inbox_server::auth::host_name(name.trim_end_matches('.')) { println!("{name}"); }
+            return Ok(());
+        }
+        _ => {}
+    }
+    let default;
+    let (path, command) = match args {
+        ["--profile", "", ..] | ["--profile"] | [] => return Err(USAGE.into()),
+        ["--profile", path, rest @ ..] => (Path::new(path), rest),
+        rest => {
+            default = profile::own()?;
+            (default.as_path(), rest)
+        }
+    };
+    #[cfg(target_os = "linux")]
+    match command {
+        ["serve"] => {
+            let mut options = inbox_engine::Options::new(path);
+            options.demo = false;
+            let version = option_env!("CRYPT_RELEASE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")).to_owned();
+            std::process::exit(inbox_server::service::run(inbox_server::service::Config { options, version }));
+        }
+        ["credentials", "backend"] => {
+            println!("{}", if inbox_engine::has_secret_service()? { "keyring" } else { "files" });
+            return Ok(());
+        }
+        _ => {}
+    }
     // Round 11: --this-is-the-profile (anywhere) claims a copy of a profile as the profile.
     let owned: Vec<&str> = command.iter().copied().filter(|a| *a != "--this-is-the-profile").collect();
     let this_is = owned.len() != command.len();
@@ -179,6 +214,16 @@ fn run(args: &[&str]) -> Result<()> {
         }
         c => c,
     };
+    // Legacy owner commands that discard data take the same explicit intent as a named control.
+    let destructive = matches!(command,
+        ["account", "remove", ..] | ["google-client", "remove", ..] | ["label", "delete", ..]
+        | ["mail", "draft-discard" | "discard-send" | "draft-cleanup" | "detach", ..]
+        | ["account", "old-grant", _, "revoke", ..] | ["remote","off", ..]
+        | ["action", _, _, "delete", ..] | ["mail", "act", _, _, _, "trash", ..]
+        | ["service","hosts","remove", ..]) || (command.first() == Some(&"password") && command.contains(&"--new"));
+    let command = if destructive {
+        command.strip_suffix(&["--confirm"]).ok_or("Add --confirm to confirm this destructive command. Nothing was changed.")?
+    } else { command };
     // Round 11: every command says what it may do with the credential store, and this process
     // keeps to it (source_imap::secrets: no call, read, or write). A copy of a profile (last
     // started from another folder) runs only what makes no call and contacts no server.
@@ -189,8 +234,17 @@ fn run(args: &[&str]) -> Result<()> {
     {
         return Err(format!("this is a copy of a profile (last started from {}): this command would use its credentials or a server. Pass --this-is-the-profile if it is the profile itself.", was.display()).into());
     }
+    #[cfg(target_os = "linux")]
+    if command == ["credentials", "file"] {
+        inbox_engine::enable_file_credentials(path)?;
+        println!("Private credential files enabled for this profile when no Secret Service is available.");
+        return Ok(());
+    }
     if service::handles(command) {
         return service::run(path, command);
+    }
+    if let ["mcp", "--client", client] = command {
+        std::process::exit(inbox_server::agents::stdio::run_as(path, Some(client)));
     }
     if agents::handles(command) {
         return agents::run(path, command);
@@ -459,6 +513,7 @@ fn credential_policy(c: &[&str]) -> inbox_engine::CredentialPolicy {
         ["keychain-transition", "--check"] => Read,
         // The service makes its own credential calls; asking it makes none here.
         c if service::handles(c) => None,
+        ["mcp", "--client", _] => None,
         c if agents::handles(c) => None,
         // Round 12: reading Gmail's send-as list now needs the account's sign-in.
         ["mail", "identities", _, "--refresh"] => Read,

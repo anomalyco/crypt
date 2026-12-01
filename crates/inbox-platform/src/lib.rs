@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 mod win_desktop;
 #[cfg(target_os = "windows")]
 mod win_fs;
+#[cfg(windows)]
+pub use win_fs::roaming_app_data;
 #[cfg(target_os = "windows")]
 mod win_proc;
 #[cfg(target_os = "windows")]

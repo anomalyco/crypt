@@ -5,7 +5,9 @@ use std::{
     io::{self, Read, Write},
     path::PathBuf,
 };
-use std::{path::Path, sync::Arc};
+use std::path::Path;
+#[cfg(not(target_os = "linux"))]
+use std::sync::Arc;
 use zeroize::Zeroizing;
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub trait SecretStore {
@@ -16,6 +18,11 @@ pub trait SecretStore {
     fn get(&self) -> Result<Zeroizing<String>>;
     fn remove(&self) -> Result<()>;
 }
+#[cfg(target_os = "linux")]
+mod linux_files;
+#[cfg(target_os = "linux")]
+pub use linux_files::{enable as enable_file_credentials, has_secret_service};
+
 pub const SERVICE: &str = "ly.anoma.inbox.imap";
 /// What this process may do with the credential store (round 11): every inboxctl command
 /// declares it, and the engine lowers it for a copy of a profile. Test profiles' private files
@@ -235,6 +242,18 @@ fn test_failure() -> Option<TestFailure> {
     let v = inbox_source::lab_var!("INBOX_TEST_KEYCHAIN_FAIL").ok()?;
     ["keychainWouldAsk", "keychainDenied", "keychainUnavailable", "keychainError"].into_iter().find(|r| *r == v).map(TestFailure)
 }
+/// An unavailable Linux session can be handled by the person running the server.
+pub fn account_fault(error: Box<dyn std::error::Error>) -> inbox_api::Fault {
+    #[cfg(target_os = "linux")]
+    if error.is::<linux_files::NoService>() {
+        return inbox_api::Fault::Provider(inbox_source::ProviderFailure::local(
+            inbox_source::FailureKind::Unavailable, "noSecretService",
+        ));
+    }
+    drop(error);
+    inbox_api::Fault::Credentials
+}
+
 pub fn open(
     dir: &Path,
     key: &str,
@@ -308,9 +327,8 @@ pub fn open_in(
     #[cfg(target_os = "windows")]
     let backend: Arc<keyring_core::CredentialStore> = windows_native_keyring_store::Store::new()?;
     #[cfg(target_os = "linux")]
-    let backend: Arc<keyring_core::CredentialStore> =
-        zbus_secret_service_keyring_store::Store::new()?;
-    #[cfg(not(target_os = "windows"))]
+    return linux_files::open(_dir, service, key);
+    #[cfg(target_os = "macos")]
     {
         Ok(Box::new(Governed(Box::new(Keychain(keyring_core::Entry::new_in_store(
             &backend, service, key,

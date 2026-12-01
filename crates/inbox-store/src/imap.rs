@@ -38,6 +38,8 @@ pub(crate) fn mailbox_digest(host: &str, port: u16, user: &str) -> [u8; 32] {
 /// imap_accounts.public_only: the mail server, the sending server.
 const PUBLIC_IMAP: i64 = 1;
 const PUBLIC_SMTP: i64 = 2;
+/// And, in the same flags: the person gave the account no outgoing server.
+const RECEIVE_ONLY: i64 = 4;
 impl Store {
     pub fn fixture(&self) -> Result<bool> {
         Ok(self
@@ -71,6 +73,14 @@ impl Store {
             .query_map([],|r|{let public:i64=r.get(12)?;Ok(ImapAccount{name:r.get(0)?,host:r.get(1)?,port:r.get(2)?,tls:r.get(3)?,user:r.get(4)?,ca:r.get(5)?,
                 credential:r.get(6)?,file:r.get(7)?,caps:r.get(8)?,display:r.get(9)?,oauth:r.get(10)?,writes:r.get(11)?,imap_public:public&PUBLIC_IMAP!=0,smtp_public:public&PUBLIC_SMTP!=0})})?.collect::<rusqlite::Result<_>>()?)
     }
+    /// The person gave the account no outgoing server as they added it: none is looked up for it.
+    pub fn set_receive_only(&self, a: &str) -> Result<()> {
+        self.db.execute("UPDATE imap_accounts SET public_only=coalesce(public_only,0)|?2 WHERE a=?1", params![a, RECEIVE_ONLY])?;
+        Ok(())
+    }
+    pub fn receive_only(&self, a: &str) -> Result<bool> {
+        Ok(self.db.query_row("SELECT coalesce(public_only,0)&?2 FROM imap_accounts WHERE a=?1", params![a, RECEIVE_ONLY], |r| r.get::<_, i64>(0)).optional()?.is_some_and(|v| v != 0))
+    }
     /// Whether another device named the account's sending server.
     pub fn set_smtp_public(&self, a: &str, public: bool) -> Result<()> {
         let smtp = if public { PUBLIC_SMTP } else { 0 };
@@ -103,6 +113,10 @@ impl Store {
             }
         }
         Ok(())
+    }
+    /// The IMAP server an account reads from; None for one that isn't IMAP.
+    pub fn imap_host(&self, a: &str) -> Result<Option<String>> {
+        Ok(self.db.query_row("SELECT host FROM imap_accounts WHERE a=?1", [a], |r| r.get(0)).optional()?)
     }
     pub fn imap_signin_needed(&self, a: &str) -> Result<bool> {
         Ok(self.db.query_row(
@@ -519,8 +533,11 @@ impl Store {
             )
             .optional()?)
     }
+    /// An account's folders, those begun and those whole. The app's own reminder folder before
+    /// its first read isn't counted: the first Remind me makes it, empty, and an account whose
+    /// mail was all here read as downloading again until it was read (the tab counts blinked).
     pub fn imap_inventory(&self, a: &str) -> Result<(usize, usize, usize)> {
-        Ok(self.db.query_row("SELECT count(*),count(p.stream),count(CASE WHEN p.checkpoint IS NOT NULL AND p.continuation IS NULL THEN 1 END) FROM collections b LEFT JOIN checkpoints p ON (p.a,p.stream)=(b.a,b.id) WHERE b.a=?1",[a],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?)
+        Ok(self.db.query_row("SELECT count(*),count(p.stream),count(CASE WHEN p.checkpoint IS NOT NULL AND p.continuation IS NULL THEN 1 END) FROM collections b LEFT JOIN checkpoints p ON (p.a,p.stream)=(b.a,b.id) WHERE b.a=?1 AND (p.stream IS NOT NULL OR b.name!=?2)",rusqlite::params![a, inbox_api::SNOOZE_LABEL],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?)
     }
     pub fn sync_times(&self) -> Result<std::collections::BTreeMap<String, i64>> {
         Ok(self
@@ -530,6 +547,12 @@ impl Store {
             .collect::<rusqlite::Result<_>>()?)
     }
 }
+
+/// List previews kept per account, the newest read: those in view as the person scrolls (two
+/// screens at a time) as well as the newest of the place, never one evicting another in view
+/// (at 20, the 21st row in view pushed out the first and they were read again in turn). At
+/// most 220 characters each.
+const SNIPPETS_KEPT: i64 = 1000;
 
 impl Store {
     /// Only the newest message supplies a conversation's list preview. Keep the working set
@@ -542,10 +565,22 @@ impl Store {
     ) -> Result<Vec<(String, String, Option<String>, bool)>> {
         Ok(self.db.prepare("SELECT x.id,e.id,(SELECT p.id FROM parts p WHERE (p.a,p.entry)=(e.a,e.id) AND p.downloadable AND p.filename IS NULL AND p.original IS NULL ORDER BY p.mime='text/plain' DESC,p.id LIMIT 1), (e.preview!='' OR EXISTS(SELECT 1 FROM imap_snippet s WHERE (s.a,s.entry)=(e.a,e.id))) FROM scope_slot x JOIN entries e ON e.row_id=(SELECT row_id FROM entries WHERE a=x.a AND conversation=x.id ORDER BY date_ms DESC,id DESC LIMIT 1) WHERE x.a=?1 AND x.scope=?2 ORDER BY x.date DESC,x.id LIMIT 20")?.query_map([a,scope],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?.collect::<rusqlite::Result<_>>()?)
     }
+    /// The same for named conversations, in the order given (those in view, at most 200).
+    #[allow(clippy::type_complexity, reason = "rows as SQLite returns them, read once")]
+    pub fn snippet_targets_in(&self, a: &str, conversations: &[String]) -> Result<Vec<(String, String, Option<String>, bool)>> {
+        let mut q = self.db.prepare_cached("SELECT e.id,(SELECT p.id FROM parts p WHERE (p.a,p.entry)=(e.a,e.id) AND p.downloadable AND p.filename IS NULL AND p.original IS NULL ORDER BY p.mime='text/plain' DESC,p.id LIMIT 1), (e.preview!='' OR EXISTS(SELECT 1 FROM imap_snippet s WHERE (s.a,s.entry)=(e.a,e.id))) FROM entries e WHERE e.a=?1 AND e.conversation=?2 ORDER BY e.date_ms DESC,e.id DESC LIMIT 1")?;
+        let mut out = Vec::new();
+        for c in conversations.iter().take(200) {
+            if let Some((m, part, ready)) = q.query_row(params![a, c], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, bool>(2)?))).optional()? {
+                out.push((c.clone(), m, part, ready));
+            }
+        }
+        Ok(out)
+    }
     pub fn save_snippet(&mut self, a: &str, m: &str, s: &str) -> Result<()> {
         let tx = self.db.transaction()?;
         tx.execute("INSERT OR REPLACE INTO imap_snippet(a,entry,text) SELECT a,id,?3 FROM entries WHERE a=?1 AND id=?2 AND preview=''",params![a,m,s])?;
-        tx.execute("DELETE FROM imap_snippet WHERE a=?1 AND rowid NOT IN (SELECT rowid FROM imap_snippet WHERE a=?1 ORDER BY rowid DESC LIMIT 20)",[a])?;
+        tx.execute("DELETE FROM imap_snippet WHERE a=?1 AND rowid NOT IN (SELECT rowid FROM imap_snippet WHERE a=?1 ORDER BY rowid DESC LIMIT ?2)",params![a, SNIPPETS_KEPT])?;
         Self::publish(&tx, true)?;
         tx.commit()?;
         Ok(())

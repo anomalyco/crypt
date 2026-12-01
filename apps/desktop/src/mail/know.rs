@@ -3,7 +3,7 @@
 //! the person connected it (Settings › OpenCode); Return asks, nothing goes anywhere before. And
 //! the morning brief over the inbox, from the first look of the day until noon or until put away.
 
-use inbox_api::know::{Asked, Know as Request, KnowAnswer, Morning};
+use inbox_api::know::{Asked, Know as Request, KnowAnswer, Morning, Named};
 use inbox_api::{Answer, Fault, Key, Summary};
 use inbox_core::Group;
 
@@ -56,6 +56,9 @@ pub struct Know {
     morning: Option<Morning>,
     morning_at: Option<(i64, u64)>,
     morning_gone: Option<i64>,
+    /// Conversations done here since, with the list's revision then: the brief stops naming
+    /// them at once, until a reading asked after the engine took them comes.
+    done: Vec<(Key, u64)>,
     /// Search's words being read by the model (and whether the quiet line shows for it), and its
     /// last reading: the words, and the search's own words for them when it found good ones.
     interpreting: Option<(String, bool)>,
@@ -192,11 +195,17 @@ impl Mail {
             if label.to_lowercase().starts_with(&lower) {
                 lead.push(place);
             } else {
-                let at = out.iter().position(|c| c.group == Group::GoTo).unwrap_or(out.len());
+                // After the places whose names start so ("other": the Other tab first).
+                let at = out.iter().position(|c| c.group == Group::GoTo && !c.label.to_lowercase().starts_with(&lower)).or_else(|| out.iter().rposition(|c| c.group == Group::GoTo).map(|i| i + 1)).unwrap_or(out.len());
                 out.insert(at, place);
             }
         }
-        out.splice(0..0, lead);
+        // Leading, with the rest of Go to after them: one heading for the group.
+        if !lead.is_empty() {
+            let places: Vec<Command> = out.iter().filter(|c| c.group == Group::GoTo).cloned().collect();
+            out.retain(|c| c.group != Group::GoTo);
+            out.splice(0..0, lead.into_iter().chain(places));
+        }
     }
 
     /// Ask the mail: the answer comes into the menu, which stays open. Have a search read, or put
@@ -241,11 +250,42 @@ impl Mail {
         fx
     }
 
-    /// The morning brief, while it's the morning, the inbox's first split is on screen and it
-    /// hasn't been put away today; and only when it has something to say.
-    pub fn morning(&self) -> Option<&Morning> {
+    /// The morning brief, while it's the morning, an inbox's split is on screen and it hasn't
+    /// been put away today; and only when it has something to say. It agrees with the list: of
+    /// the place's account alone (an account's inbox), without what was done or read here since
+    /// it was read, and nothing over an emptied list.
+    pub fn morning(&self) -> Option<Morning> {
         let m = self.know.morning.as_ref().filter(|_| self.morning_now())?;
+        if self.ready() && self.list.is_empty() {
+            return None;
+        }
+        let account = match &self.route.scope {
+            inbox_core::MailScope::Mailbox(id) => self.dir.mailbox(id).map(|b| b.account.clone()).filter(|a| !a.is_empty()),
+            _ => None,
+        };
+        let here = |n: &Named| account.as_ref().is_none_or(|a| n.key.account == *a);
+        // Done here since it was read (and not back in the list, as Undo brings it).
+        let taken = |n: &Named| self.list.removed.contains(&n.key) || (self.know.done.iter().any(|(k, _)| *k == n.key) && self.list.position(&Item::Thread(n.key.clone())).is_none());
+        let read = |n: &Named| self.list.summary(&n.key).is_some_and(|s| !s.facts.unread);
+        // What's left of a list and how many in all: the engine's count less those let go, or
+        // under one account, those left of the 50 newest the engine names (every account's: an
+        // account whose mail is all older than those counts short).
+        let left = |v: &[Named], total: usize, keep: &dyn Fn(&Named) -> bool| {
+            let kept: Vec<Named> = v.iter().filter(|n| keep(n)).cloned().collect();
+            let total = if account.is_some() { kept.len() } else { total.saturating_sub(v.len() - kept.len()) };
+            (kept, total)
+        };
+        let (overnight, overnight_total) = left(&m.overnight, m.overnight_total, &|n| here(n) && !taken(n) && !read(n));
+        let (waiting, waiting_total) = left(&m.waiting, m.waiting_total, &|n| here(n) && !taken(n));
+        let m = Morning { overnight, overnight_total, today: m.today.iter().filter(|n| here(n)).cloned().collect(), back: m.back.iter().filter(|n| here(n)).cloned().collect(), waiting, waiting_total };
         (m.overnight_total > 0 || !m.today.is_empty() || !m.back.is_empty() || m.waiting_total > 0).then_some(m)
+    }
+
+    /// A conversation done here (Done, Delete, a move out): the brief stops naming it now.
+    pub(super) fn brief_done(&mut self, key: Key) {
+        self.know.done.push((key, self.list.revision));
+        let over = self.know.done.len().saturating_sub(64);
+        self.know.done.drain(..over);
     }
 
     /// Whether the brief belongs on screen now.
@@ -253,7 +293,7 @@ impl Mail {
         let clock = self.clock();
         let day = clock.start_of_day(clock.now_ms);
         let hour = (clock.now_ms - day) / 3_600_000;
-        (MORNING_FROM..MORNING_UNTIL).contains(&hour) && self.know.morning_gone != Some(day) && self.finder().is_none() && self.browse_place().is_none() && !self.cleaning() && !self.screening() && self.splits_here() && self.splits().first().is_none_or(|s| s.active)
+        (MORNING_FROM..MORNING_UNTIL).contains(&hour) && self.know.morning_gone != Some(day) && self.finder().is_none() && self.browse_place().is_none() && !self.cleaning() && !self.screening() && self.splits_here()
     }
 
     /// The next requests to send: each kind's latest, one of each out at a time; the brief when
@@ -365,6 +405,12 @@ impl Mail {
             }
             Request::Morning { .. } => {
                 self.know.morning_slot.busy = false;
+                // What was done before the list this reading was asked at is in it.
+                if result.is_ok()
+                    && let Some((_, at)) = self.know.morning_at
+                {
+                    self.know.done.retain(|(_, rev)| *rev >= at);
+                }
                 if let Ok(Answer::Know(KnowAnswer::Morning(m))) = result
                     && self.know.morning.as_ref() != Some(&m)
                 {

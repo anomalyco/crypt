@@ -38,6 +38,39 @@ impl Appearance {
     }
 }
 
+/// What the Dock badge counts (Superhuman's choices: high priority unread, unread, off).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Badge {
+    /// Important's unread conversations: the number its tab and the menu bar item show. The default.
+    #[default]
+    Important,
+    /// Every inbox's unread conversations.
+    #[serde(rename = "all_unread")]
+    All,
+    Off,
+}
+
+impl Badge {
+    pub fn from_flags(enabled: bool, all: bool) -> Self {
+        match (enabled, all) {
+            (false, _) => Badge::Off,
+            (true, true) => Badge::All,
+            (true, false) => Badge::Important,
+        }
+    }
+
+    pub const ALL: [Badge; 3] = [Badge::Important, Badge::All, Badge::Off];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Badge::Important => "Important",
+            Badge::All => "All unread",
+            Badge::Off => "Off",
+        }
+    }
+}
+
 /// The colour that marks unread mail, keyboard focus and selected text. Each has its own tuning
 /// for light and dark in the client; `Ink` is the neutral one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -131,7 +164,11 @@ pub struct Settings {
     /// A signature per send-as address (lowercased), put under what's written.
     #[serde(default)]
     pub signatures: BTreeMap<String, Signature>,
-    /// Senders (addresses, lowercased) whose pictures show without asking.
+    /// Load remote images in formatted mail automatically (trackers, Spam and suspicious mail
+    /// stay blocked); on by default.
+    #[serde(default = "on")]
+    pub auto_images: bool,
+    /// Senders (addresses, lowercased) whose pictures show without asking when `auto_images` is off.
     #[serde(default)]
     pub trusted_senders: std::collections::BTreeSet<String>,
     /// Saved replies, put in a message with ";" and their name, or from ⌘K (the app's snippets.rs).
@@ -195,6 +232,7 @@ impl Default for Settings {
             text_size: TextSize::default(),
             spellcheck: true,
             signatures: BTreeMap::new(),
+            auto_images: true,
             trusted_senders: std::collections::BTreeSet::new(),
             snippets: Vec::new(),
         }

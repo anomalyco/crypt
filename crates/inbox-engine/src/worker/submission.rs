@@ -48,15 +48,6 @@ impl Worker {
         d: &Draft,
         check: Option<(&str, bool)>,
     ) -> Result<Outgoing> {
-        self.freeze_held(d, check, 10_000)
-    }
-    /// As freeze_submission, held `hold_ms` (the check Inbox runs by itself: 0).
-    pub(super) fn freeze_held(
-        &mut self,
-        d: &Draft,
-        check: Option<(&str, bool)>,
-        hold_ms: i64,
-    ) -> Result<Outgoing> {
         // No sign-in here: the server that has one checks what it is given.
         let elsewhere = check.is_none() && self.sends_elsewhere(&d.account);
         if self.google_config(&d.account)?.is_some() {
@@ -73,11 +64,6 @@ impl Worker {
                 reason,
             )));
         }
-        // The account's send check hasn't passed yet (it runs by itself as soon as the account can
-        // send, sending.rs): the message is held as ever and waits for it; nothing goes before.
-        if !elsewhere && check.is_none() && !self.store.send_enabled(&d.account)? {
-            self.check_again(&d.account);
-        }
         let sender = self.store.select_from(&d.account, d.from.as_deref(), &[])?;
         let (name, addr) = (sender.name, sender.address);
         // Date in the person's zone now, as every desktop client writes it.
@@ -88,7 +74,7 @@ impl Worker {
         // marker (freeze_at adds none).
         let f = inbox_mail::freeze_at(d, &name, &addr, clock.now_ms, clock.offset_s, &files).ok_or(Fault::Invalid)?;
         self.check_raw(&d.account, f.raw.len())?;
-        let id = self.store.hold(d, f, &name, &addr, now(), check, hold_ms)?;
+        let id = self.store.hold(d, f, &name, &addr, now(), check, 10_000)?;
         self.changed(vec![d.account.clone()], vec![], true, false, false, false)?;
         Ok(self.store.outgoing(id)?)
     }
@@ -97,6 +83,19 @@ impl Worker {
 use inbox_store::submission::{Payload, SmtpSettings};
 use source_gmail::Gmail;
 use zeroize::Zeroizing;
+use inbox_store::submission::SentFiling;
+
+/// Match the actual submission endpoint, including for custom-domain accounts.
+/// An email address alone says nothing about the SMTP server that accepted it.
+pub(super) fn sent_filing(cfg: &SmtpSettings) -> SentFiling {
+    match cfg.host.trim_end_matches('.').to_ascii_lowercase().as_str() {
+        "smtp.gmail.com" | "smtp.googlemail.com" | "smtp.mail.me.com" |
+        "smtp.office365.com" | "smtp-mail.outlook.com" | "smtp.outlook.com" |
+        "smtp.fastmail.com" | "smtp.messagingengine.com" | "smtp.mail.yahoo.com" |
+        "smtp.mail.yahoo.co.jp" => SentFiling::Provider,
+        _ => cfg.filing,
+    }
+}
 pub(super) enum Delivery {
     Accepted {
         remote: Option<String>,
@@ -184,7 +183,29 @@ pub(super) fn own_server(c: &ImapAccount, kept: Option<&SmtpSettings>, host: &st
         || kept.is_some_and(|k| k.credential.is_none() && k.host.eq_ignore_ascii_case(host))
         || c.oauth.is_some() && host.eq_ignore_ascii_case(source_gmail::microsoft::SMTP_HOST)
 }
+/// Why the outgoing server the person chose didn't take the account's sign-in: Provider "smtp…",
+/// told apart from the mail server's own faults.
+pub(super) fn outgoing_fault(f: Fault) -> Fault {
+    use s::FailureKind as K;
+    let (kind, reason) = match f {
+        Fault::AuthRequired => (K::Permission, "smtpSignIn"),
+        Fault::Certificate => (K::Refused, "smtpCertificate"),
+        Fault::Offline => (K::Unavailable, "smtpOffline"),
+        Fault::ServerRefused => (K::Refused, "smtpRefused"),
+        Fault::Provider(p) if p.reason == "serverNotPublic" => (K::Permission, "smtpNotPublic"),
+        _ => (K::Unavailable, "smtpNoAnswer"),
+    };
+    Fault::Provider(s::ProviderFailure::local(kind, reason))
+}
 impl Worker {
+    /// An outgoing server as it may be named: a host or an address, and a port.
+    pub(super) fn outgoing_host(host: &str, port: u16, fixture: bool) -> bool {
+        !host.is_empty()
+            && host.len() <= 253
+            && port != 0
+            && (!host.contains(['/', ':', '@', '\r', '\n']) || host.parse::<std::net::IpAddr>().is_ok())
+            && (!fixture || source_imap::loopback(host))
+    }
     #[allow(clippy::too_many_arguments)]
     pub(super) fn test_smtp(
         &mut self,
@@ -204,20 +225,19 @@ impl Worker {
         let a = c.name.clone();
         self.store.identity(&a)?;
         let kept = self.store.smtp(&a)?;
-        let first = asker == Asker::AnotherDevice;
-        if first && kept.is_some() {
+        let remote = asker == Asker::AnotherDevice;
+        // A remote client can rotate a password for the same login, never redirect
+        // an existing account's outgoing mail to another destination.
+        if remote && kept.as_ref().is_some_and(|s|
+            !s.host.eq_ignore_ascii_case(&host) || s.port != port || s.starttls != matches!(tls, Tls::Starttls)
+                || s.user != user.as_deref().unwrap_or(&c.user) || password.is_none())
+        {
             return Err(refused("smtpAlreadySet"));
         }
         if password.is_none() && !own_server(&c, kept.as_ref(), &host) {
             return Err(refused("smtpPasswordNeeded"));
         }
-        if host.len() > 253
-            || host.is_empty()
-            || port == 0
-            || host.contains(['/', ':', '@', '\r', '\n'])
-                && host.parse::<std::net::IpAddr>().is_err()
-            || self.fixture && !source_imap::loopback(&host)
-        {
+        if !Self::outgoing_host(&host, port, self.fixture) {
             return Err(Fault::Invalid);
         }
         let sent = if let Some(v) = sent {
@@ -239,11 +259,11 @@ impl Worker {
             user: user.unwrap_or_else(|| c.user.clone()),
             credential: password.as_ref().map(|_| uuid::Uuid::new_v4().to_string()),
             sent,
-            append,
+            filing: if append { SentFiling::Append } else { SentFiling::Provider },
         };
         let dir = self.dir.clone();
         let fixture = self.fixture;
-        let public = first && !fixture;
+        let public = remote && !fixture;
         let epoch = self.accounts[&a].epoch;
         self.jobs.spawn(async move {
             let result = async {
@@ -263,7 +283,7 @@ impl Worker {
                 // The SIZE it advertises; a server that won't say is not a failed test.
                 let size = client.size_limit().await.ok().flatten();
                 let imap = connect(c, dir, fixture, vec![], false).await?;
-                imap.validate_sent(&settings.sent, settings.append).await?;
+                imap.validate_sent(&settings.sent, settings.filing == SentFiling::Append).await?;
                 Ok(size)
             }
             .await;
@@ -271,7 +291,7 @@ impl Worker {
                 id,
                 a,
                 epoch,
-                first,
+                expected: remote.then_some(kept),
                 settings,
                 password,
                 result,
@@ -283,7 +303,7 @@ impl Worker {
         &mut self,
         a: &str,
         epoch: u64,
-        first: bool,
+        expected: Option<Option<SmtpSettings>>,
         c: SmtpSettings,
         pw: Option<Zeroizing<String>>,
     ) -> Result<()> {
@@ -294,17 +314,17 @@ impl Worker {
             return Err(Fault::Full);
         }
         let old = self.store.smtp(a)?;
-        if first && old.is_some() {
+        let public = expected.is_some() && !self.fixture;
+        if expected.as_ref().is_some_and(|observed| observed != &old) {
             return Err(Fault::Stale);
         }
         if let (Some(h), Some(p)) = (&c.credential, pw) {
             self.store.reserve_handle(h, &c.host, self.fixture)?;
             secrets::open(&self.dir, h, &c.host, self.fixture, self.fixture)
                 .and_then(|v| v.put(&p))
-                .map_err(|_| Fault::Credentials)?;
+                .map_err(secrets::account_fault)?;
         }
         // The person at this computer decides for themselves where it may be.
-        let public = first && !self.fixture;
         if public {
             self.store.set_smtp_public(a, true)?;
         }
@@ -355,15 +375,11 @@ impl Worker {
                     if (dest == &a && p.status.reply) || p.envelope != [addr] {
                         return Err(Fault::Invalid);
                     }
-                } else if !self.store.send_enabled(&a)? && !(crate::api::sends_for_run(&a) && self.store.transport_ready(&a)?) {
-                    // Its account's check hasn't passed: it waits (sending.rs), never goes before.
-                    return Err(if self.store.transport_ready(&a)? { Fault::Full } else { Fault::ReadOnly });
+                } else if !self.store.transport_ready(&a)? {
+                    return Err(Fault::ReadOnly);
                 }
                 Ok(())
             })();
-            if validate == Err(Fault::Full) {
-                self.check_again(&a);
-            }
             if let Err(f) = validate {
                 if matches!(
                     f,
@@ -384,10 +400,9 @@ impl Worker {
         }
         // An offline or expired sign-in leaves an unsent hold durable.
         let remote = self.remote(&a)?;
-        if p.status.state == "held"
-            && !self.store.claim_submission(op, now())? {
-                return Err(Fault::Stale);
-            }
+        if p.status.state == "held" && !self.store.claim_submission(op, now())? {
+            return Err(Fault::Stale);
+        }
         if p.status.filing == "pending" {
             self.store.filing_state(op, "filing")?;
         }
@@ -447,20 +462,8 @@ impl Worker {
                     self.store
                         .accepted(op, remote.as_deref(), &thread, &sent, filing, now())?;
                     crate::log::ok_or_note("clean_drafts failed", self.clean_drafts(a));
-                    // Round 13: a send went through: whatever blocked sending is lifted.
-                    if self.store.clear_send_blocked(a)? {
-                        self.publish_account(a);
-                        self.notify_account(a);
-                    }
                 }
                 Delivery::Rejected(reason) => {
-                    // Round 13: sending turned off by the organisation is the account's trouble
-                    // too (reading works; an administrator has to allow it), until a send goes.
-                    if reason == s::SendFailure::SubmissionDisabled {
-                        self.store.set_send_blocked(a, now(), "submissionDisabled")?;
-                        self.publish_account(a);
-                        self.notify_account(a);
-                    }
                     self.store.reject_submission(op, &reason)?
                 }
                 Delivery::SentElsewhere(entry) => self.store.refuse_sent_elsewhere(op, entry.as_deref())?,
@@ -490,6 +493,9 @@ impl Worker {
                             )?
                         }
                         self.store.ingest_target(a, h.changes)?;
+                        if st.filing == "deciding" {
+                            self.store.learned_filing(op, SentFiling::Provider)?;
+                        }
                         self.store.filing_state(op, "confirmed")?;
                     } else if st.state == "accepted" {
                         self.store.filing_state(op, "unconfirmed")?
@@ -501,7 +507,12 @@ impl Worker {
                         self.store.send_state(op, "unconfirmed")?
                     }
                 }
-                Delivery::Filed(state) => self.store.filing_state(op, state)?,
+                Delivery::Filed(state) => {
+                    if st.filing == "deciding" && state == "pending" {
+                        self.store.learned_filing(op, SentFiling::Append)?;
+                    }
+                    self.store.filing_state(op, state)?;
+                }
             }
             self.changed(vec![a.into()], vec![], true, true, true, true)?;
             // Sent (or back as a draft): copies nothing names any more go.
@@ -677,56 +688,41 @@ async fn deliver(
                             .thread
                             .clone()
                             .unwrap_or_else(|| inbox_mail::imap_thread(&c.name, &p.status.mid)),
-                        filing: if cfg.append { "pending" } else { "provider" },
+                        filing: match sent_filing(&cfg) { SentFiling::Provider => "provider", SentFiling::Append => "pending", SentFiling::Observe => "deciding" },
                     })
             }
         };
         return Ok(res.unwrap_or_else(|e| undelivered(e, true)));
     }
-    if p.status.filing == "pending" {
-        let google::Remote::Imap(c, _) = remote else {
-            return Err(Fault::Invalid);
-        };
+    if p.status.state == "accepted" && matches!(p.status.filing.as_str(), "deciding" | "pending" | "uncertain") {
+        let google::Remote::Imap(c, _) = remote else { return Err(Fault::Invalid) };
+        if sent.is_empty() { return Ok(Delivery::Filed("unconfirmed")); }
         let src = connect(c, dir, fixture, vec![], false).await?;
-        if let Some(hit) = src.find_mail(&p.status.mid, sent).await? {
-            if !matched_author(&hit, &p.from, None) {
-                return Err(Fault::Stale);
+        // The first real send gives the provider a short opportunity to file. Its
+        // acceptance is already durable: restarting here can never repeat SMTP.
+        let deciding = p.status.filing == "deciding";
+        for delay_ms in if deciding { &[0, 500, 1500, 3000][..] } else { &[0][..] } {
+            if *delay_ms != 0 {
+                tokio::time::sleep(Duration::from_millis(*delay_ms)).await;
             }
-            return Ok(Delivery::Located(Some(hit)));
+            if let Some(hit) = src.find_mail(&p.status.mid, sent).await? {
+                if !matched_author(&hit, &p.from, None) { return Err(Fault::Stale); }
+                return Ok(Delivery::Located(Some(hit)));
+            }
+        }
+        if deciding {
+            // Persist intent before APPEND; recovery must not learn that a copy
+            // made by an interrupted APPEND was filed by the provider.
+            return Ok(Delivery::Filed("pending"));
         }
         return Ok(Delivery::Filed(match src.append_sent(sent, &p.raw).await {
             Ok(()) => "filed",
             Err(s::SourceError::Refused) => "failed",
-            // Over the server's APPENDLIMIT (round 10): the message went; its copy can't be kept.
             Err(s::SourceError::Provider(p)) if p.kind == s::FailureKind::Limit => "failed",
+            Err(_) if p.status.filing == "uncertain" => "unconfirmed",
             Err(_) => "uncertain",
         }));
     }
-    // A Sent copy whose APPEND was cut off (the app quit mid-way): looked for by Message-ID
-    // first, so a copy the server did keep is never made twice, then appended again.
-    let again = p.status.state == "accepted" && p.status.filing == "uncertain" && settings.as_ref().is_some_and(|s| s.append);
-    let remote = match remote {
-        google::Remote::Imap(c, _) if again => Err(c),
-        other => Ok(other),
-    };
-    if let Err(c) = remote {
-        let src = connect(c, dir, fixture, vec![], false).await?;
-        if let Some(hit) = src.find_mail(&p.status.mid, sent).await? {
-            if !matched_author(&hit, &p.from, None) {
-                return Err(Fault::Stale);
-            }
-            return Ok(Delivery::Located(Some(hit)));
-        }
-        return Ok(Delivery::Filed(match src.append_sent(sent, &p.raw).await {
-            Ok(()) => "filed",
-            Err(s::SourceError::Refused) => "failed",
-            // Over the server's APPENDLIMIT (round 10): the message went; its copy can't be kept.
-            Err(s::SourceError::Provider(p)) if p.kind == s::FailureKind::Limit => "failed",
-            // A second failure stops here (no loop); RetrySend asks again.
-            Err(_) => "unconfirmed",
-        }));
-    }
-    let Ok(remote) = remote else { return Err(Fault::Invalid) };
     let (src, _, _) = remote.open_source(&dir, false).await?;
     let hit = src.find_mail(&p.status.mid, sent).await?;
     if hit
@@ -744,14 +740,12 @@ const CHECK_BODY: &str =
     "This is a test message sent by Crypt to verify delivery between your configured accounts.";
 const REPLY_BODY: &str = "This is the Crypt test reply confirming the conversation.";
 impl Worker {
-    /// `auto`: the check Inbox runs by itself (sending.rs): held for no time, and run whatever
-    /// else waits for the account (the person's own messages wait for it).
+    /// Explicit developer diagnostic only.
     pub(super) fn begin_send_check(
         &mut self,
         from: &str,
         to: &str,
         reply: bool,
-        auto: bool,
     ) -> Result<Outgoing> {
         let a = self.account_id(from)?;
         let b = self.account_id(to)?;
@@ -761,7 +755,7 @@ impl Worker {
             return Err(Fault::Invalid);
         }
         for acct in [&a, &b] {
-            if !auto && (self.store.sends_pending(acct)? || self.store.mail_pending(acct)?) {
+            if self.store.sends_pending(acct)? || self.store.mail_pending(acct)? {
                 return Err(Fault::Provider(s::ProviderFailure::local(
                     s::FailureKind::InvalidRequest,
                     "pendingMailActions",
@@ -842,7 +836,7 @@ impl Worker {
         } else {
             draft.fields.body = CHECK_BODY.into();
         }
-        self.freeze_held(&draft, Some((recipient, reply)), if auto { 0 } else { 10_000 })
+        self.freeze_submission(&draft, Some((recipient, reply)))
     }
     pub(super) fn confirm_send_check(&mut self, id: u64, op: i64) -> Result<()> {
         let p = self.store.payload(op)?;
@@ -859,14 +853,6 @@ impl Worker {
         let dir = self.dir.clone();
         let (sent_mid, remote) = (p.status.mid, p.status.remote_entry);
         let epochs = (self.accounts[&a].epoch, self.accounts[&b].epoch);
-        // Round 12: an IMAP account set not to file its own Sent copy (append off): if the
-        // check's message arrives and no Sent copy appears, the server doesn't keep one; Inbox
-        // files the check's copy and keeps filing from now on (decided by what the server did,
-        // not by a list of providers).
-        let fill = match (&ra, self.store.smtp(&a)?) {
-            (google::Remote::Imap(c, _), Some(s)) if !s.append => Some((c.clone(), p.raw.clone(), self.fixture)),
-            _ => None,
-        };
         self.jobs.spawn(async move {
             let result = async {
                 let (src_a, _, _) = ra.open_source(&dir, false).await?;
@@ -878,19 +864,8 @@ impl Worker {
                     Some(e) => src_a.stored_mid(e).await?.unwrap_or_else(|| sent_mid.clone()),
                     None => sent_mid.clone(),
                 };
-                let (mut x, y) = tokio::try_join!(src_a.find_mail(&mid, &sa), src_b.find_mail(&mid, &sb))?;
-                let mut appended = false;
-                if x.is_none()
-                    && y.is_some()
-                    && let Some((c, raw, fixture)) = fill
-                {
-                    let imap = super::connect(c, dir.clone(), fixture, vec![], false).await?;
-                    if imap.append_sent(&sa, &raw).await.is_ok() {
-                        appended = true;
-                        x = src_a.find_mail(&mid, &sa).await?;
-                    }
-                }
-                Ok::<_, Fault>((x, y, mid, appended))
+                let (x, y) = tokio::try_join!(src_a.find_mail(&mid, &sa), src_b.find_mail(&mid, &sb))?;
+                Ok::<_, Fault>((x, y, mid))
             }
             .await;
             Done::CheckMail {
@@ -914,7 +889,6 @@ impl Worker {
         sa: Option<s::FoundMail>,
         sb: Option<s::FoundMail>,
         mid: &str,
-        appended: bool,
     ) -> Result<Answer> {
         if self.accounts.get(a).is_none_or(|w| w.epoch != epochs.0)
             || self.accounts.get(b).is_none_or(|w| w.epoch != epochs.1)
@@ -922,10 +896,6 @@ impl Worker {
             return Err(Fault::Stale);
         }
         let p = self.store.payload(op)?;
-        if appended {
-            self.store.set_smtp_append(a, true)?;
-            crate::log::note("send check", "the server keeps no Sent copy of what it sends: Crypt files one from now on");
-        }
         let receiver = self.store.identity(b)?.1;
         if std::env::var_os("INBOX_LOG").is_some() {
             eprintln!("send check: found sent={} inbox={} (by {mid}); author matches sent={} inbox={}", sa.is_some(), sb.is_some(), sa.as_ref().is_some_and(|h| matched_author(h, &p.from, Some(&receiver))), sb.as_ref().is_some_and(|h| matched_author(h, &p.from, Some(&receiver))));

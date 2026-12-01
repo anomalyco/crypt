@@ -15,8 +15,17 @@ pub struct Tabbed {
 }
 
 impl Mail {
-    /// The tabs in sight, or none where the place isn't an inbox or a pinned label.
+    /// The tabs the band shows: the last place's while its list is still on screen (Mail::held).
+    /// Keys and menus step through live_tabs, the place's own.
     pub fn tabs(&self) -> Vec<Tabbed> {
+        match self.held_band() {
+            Some((_, tabs, _)) => tabs.clone(),
+            None => self.live_tabs(),
+        }
+    }
+
+    /// The tabs in sight, or none where the place isn't an inbox or a pinned label.
+    pub fn live_tabs(&self) -> Vec<Tabbed> {
         let pins = self.pins();
         let here = match &self.route.scope {
             MailScope::Mailbox(id) => Some(id.as_str()),
@@ -28,14 +37,21 @@ impl Mail {
         let mut out: Vec<Tabbed> = if self.splits_here() {
             let splits = self.splits();
             if splits.is_empty() {
-                // An inbox with nothing in it, or not here yet: its own name, where there are
-                // pinned labels to step to.
-                if pins.is_empty() || !self.ready() {
+                // Not here yet: no tabs.
+                if !self.ready() {
                     return Vec::new();
                 }
-                vec![Tabbed { key: "split-inbox".into(), name: self.title(), active: true, unread: 0, event: Event::SetScope(self.route.scope.clone()) }]
+                // An inbox with nothing in it keeps its first split's tab, as it was when its last
+                // conversation left (Superhuman keeps the tabs at zero): the band doesn't change
+                // place under the person.
+                match PresetId::Splits.spec().sections.first() {
+                    Some(first) => vec![Tabbed { key: format!("split-{}", first.id), name: first.name.to_owned(), active: true, unread: 0, event: Event::SetTab(first.id) }],
+                    None if !pins.is_empty() => vec![Tabbed { key: "split-inbox".into(), name: self.title(), active: true, unread: 0, event: Event::SetScope(self.route.scope.clone()) }],
+                    None => return Vec::new(),
+                }
             } else {
-                splits.into_iter().map(|s| Tabbed { key: format!("split-{}", s.id), name: s.name.to_owned(), active: s.active, unread: if counts { s.count.unread } else { 0 }, event: Event::SetTab(s.id) }).collect()
+                let marked = self.marked_tab();
+                splits.into_iter().map(|s| Tabbed { key: format!("split-{}", s.id), name: s.name.to_owned(), active: Some(s.id) == marked, unread: if counts { s.count.unread } else { 0 }, event: Event::SetTab(s.id) }).collect()
             }
         } else if on_pin {
             // The Feed is named where it holds something, and from a label that's unknown.
@@ -50,6 +66,39 @@ impl Mail {
             out.push(Tabbed { key: format!("pin-{}", b.id), name, active: Some(b.id.as_str()) == here, unread: self.dir.shown_unread(&scope), event: Event::SetScope(scope) });
         }
         out
+    }
+
+    /// The split the band marks: the one asked for while its list is on its way, so the marker
+    /// moves on the press and Tab held down steps on from it; otherwise the one on screen.
+    fn marked_tab(&self) -> Option<&'static str> {
+        let waiting = self.tab_due || matches!(self.load, Some(Load { kind: LoadKind::Replace, .. }));
+        if waiting && self.route.tab.is_some() && self.splits_here() { self.route.tab } else { self.list.active_tab }
+    }
+
+    /// What the list on screen is, as a tab's key where it's one ("split-feed", "own-…",
+    /// "pin-…"), else the place: the list's page in the window is kept by it (shell/turn.rs). A
+    /// split of the person's own is its page once its results have answered (they take the
+    /// list's place), as an inbox split's is once its list has landed.
+    pub fn page(&self) -> String {
+        match (self.split_shown(), &self.finder) {
+            (Some(s), Some(f)) if f.answered == f.query => format!("own-{}", s.id),
+            _ => self.page.clone(),
+        }
+    }
+
+    /// The page the route's list is: read as the list lands, so it's the list's and not a route
+    /// still on its way.
+    fn page_here(&self) -> String {
+        match &self.route.scope {
+            _ if self.splits_here() => format!("split-{}", self.list.active_tab.unwrap_or("inbox")),
+            MailScope::Mailbox(id) if self.is_pinned(id.as_str()) => format!("pin-{}", id.as_str()),
+            _ => format!("place-{}-{}", self.scope_id(), self.route.stack.unwrap_or("")),
+        }
+    }
+
+    /// A list landed: the page it is.
+    pub(super) fn turn_page(&mut self) {
+        self.page = self.page_here();
     }
 
     /// The pinned labels that belong to the inbox in view (every account's in All inboxes), in
@@ -85,11 +134,15 @@ impl Mail {
 
     /// Tab and Shift-Tab: the tab before or after, round the ends.
     pub(super) fn step_tab(&mut self, delta: i32, now: f64, fx: &mut Effects) {
-        let tabs = self.tabs();
+        let tabs = self.live_tabs();
         if tabs.len() < 2 {
             return;
         }
         let at = tabs.iter().position(|t| t.active).unwrap_or(0) as i32;
+        // Round the end: the marker jumps rather than sliding back across the tabs (O6).
+        if !(0..tabs.len() as i32).contains(&(at + delta)) {
+            self.tab_wraps += 1;
+        }
         let next = &tabs[(at + delta).rem_euclid(tabs.len() as i32) as usize];
         let event = next.event.clone();
         // A pinned label's tab has no event of its own to show it: the row scrolls to it here

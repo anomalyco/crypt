@@ -34,18 +34,26 @@ pub struct ImapInput {
     pub password: Zeroizing<String>,
     pub test_ca: Option<PathBuf>,
     pub fixture_secret_file: bool,
-    /// The outgoing server the address's discovery named (Discovery.smtp): set up with the same
-    /// sign-in as the account is added, where it is the account's own server. None: the engine
-    /// looks it up itself.
+    /// The outgoing server, as the address's discovery named it (Discovery.smtp) or as the person
+    /// has it: set up with the same sign-in as the account is added. None: the engine looks it up
+    /// itself (`receive_only`: it doesn't).
     #[serde(default)]
     pub smtp: Option<SmtpServer>,
+    /// The person left the outgoing server blank: the account reads mail and never sends.
+    #[serde(default)]
+    pub receive_only: bool,
 }
-/// An outgoing (submission) server, as discovered.
+/// An outgoing (submission) server.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SmtpServer {
     pub host: String,
     pub port: u16,
     pub tls: Tls,
+    /// The person's own choice, theirs to change: it may be on another domain than the mail server,
+    /// and one that can't be signed in to fails the test (Provider "smtp…", its words the
+    /// form's). Otherwise only the account's own server, tried again later if it fails.
+    #[serde(default)]
+    pub chosen: bool,
 }
 /// `oauth_config` naming the Google client this build of Crypt carries (Anomaly's, set when it is
 /// compiled; `google_built_in()` says whether there is one) instead of a configuration file's
@@ -278,11 +286,29 @@ pub struct RepairStatus {
     /// A batch is being read now.
     pub active: bool,
 }
+/// What the historical job itself is doing. Positions are counts in the named stage,
+/// never message IDs, UIDs, folder names or cursors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HistoryState { Running, Waiting, Stopped }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryActivity {
+    pub state: HistoryState,
+    #[serde(with = "inbox_domain::statics")]
+    pub stage: inbox_domain::statics::Text,
+    /// Completed items and total in this stage, when known.
+    pub position: Option<(usize, usize)>,
+    #[serde(default, with = "inbox_domain::statics::opt")]
+    pub reason: Option<inbox_domain::statics::Text>,
+    pub retry_at_ms: Option<i64>,
+}
 /// How much of the mailbox is here: "3,200 of about 41,000". `of_about` is the provider's own
-/// count (Gmail's profile; None for IMAP), never below `messages`. Pair with `backfill`:
+/// count (Gmail's profile; for IMAP, EXISTS in examined folders plus locally known mail elsewhere), never below `messages`. Pair with `backfill`:
 /// once it is `Complete` the mailbox is whole whatever the numbers say.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Inventory {
+    /// None for a complete or local account and for a service predating this diagnostic.
+    #[serde(default)]
+    pub activity: Option<HistoryActivity>,
     pub messages: usize,
     pub of_about: Option<usize>,
     /// Backfill time left, for the first-run wording ("about 2 hours"). None when nothing is
@@ -301,8 +327,7 @@ pub struct Inventory {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackfillEta {
-    /// Seconds until the mailbox is whole at the current pace. Round it in words; it moves as
-    /// the pace changes.
+    /// Seconds remaining in the current IMAP activity stage, or in the Gmail download.
     pub seconds: u64,
     /// Messages still to download, and the provider's quota units they will cost (Gmail: 20 a
     /// message read as metadata; IMAP: 0).
@@ -311,8 +336,7 @@ pub struct BackfillEta {
     /// When this was worked out (UTC ms); refreshed as the directory is read during backfill.
     pub updated_ms: i64,
     /// False until 20 seconds of progress have been seen: the first figure comes from the
-    /// quota alone (Gmail: 95 units a second, so 4.75 messages a second) or, for IMAP, from 25
-    /// messages a second.
+    /// Gmail quota alone. IMAP reports only a measured stage rate.
     pub measured: bool,
 }
 /// Why an account is not syncing, in plain kinds the app can word.
@@ -383,6 +407,10 @@ pub struct Account {
     /// carries); None for other accounts. A Microsoft account's kind is "microsoft" (was
     /// "imap").
     pub microsoft_registration: Option<String>,
+    /// The IMAP server it reads from ("imap.gmail.com"), for saying who its mail is with (a
+    /// Workspace address added with an app password is Google's). None: not an IMAP account.
+    #[serde(default)]
+    pub server: Option<String>,
     /// Round 10: a configuration file's client still becoming a named one (None: not on a
     /// file, or done). The account works through its file meanwhile.
     pub client_adoption: Option<ClientAdoption>,
@@ -397,12 +425,6 @@ pub struct Account {
     /// identities check (inboxctl delivery-check --identities). A gone address is here only.
     pub identity_facts: Vec<IdentityFact>,
     pub write_rights: WriteRights,
-    /// The send check Inbox runs by itself once the account can send (to the account's own
-    /// address, before anything of the person's goes) didn't pass: why, from its last try. It is
-    /// tried again by itself; the person's messages wait for it. None: passed, under way, or not
-    /// needed.
-    #[serde(default)]
-    pub send_check_failed: Option<Fault>,
     pub backfill: BackfillState,
     pub last_checked_ms: Option<i64>,
     pub info: AccountInfo,

@@ -310,3 +310,16 @@ fn win32_code(err: windows::core::Error) -> u32 {
 fn win32_io(err: windows::core::Error) -> io::Error {
     io::Error::from_raw_os_error(win32_code(err) as i32)
 }
+
+pub fn roaming_app_data() -> io::Result<PathBuf> {
+    use windows::Win32::UI::Shell::{FOLDERID_RoamingAppData, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use std::os::windows::ffi::OsStringExt;
+    // SAFETY: the current token supplies the folder; Shell returns a terminated, COM-allocated string.
+    unsafe {
+        let raw = SHGetKnownFolderPath(&FOLDERID_RoamingAppData, KF_FLAG_DEFAULT, None)?;
+        let path = OsString::from_wide(raw.as_wide());
+        CoTaskMemFree(Some(raw.0.cast()));
+        Ok(PathBuf::from(path))
+    }
+}

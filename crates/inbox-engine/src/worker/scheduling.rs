@@ -3,11 +3,27 @@ use source_gmail::{Gmail, LIVE_STREAM, STREAM, history_floor};
 pub(super) const WARM_BYTES: usize = 8 * 1024 * 1024;
 const WARM_MESSAGE: usize = 512 * 1024;
 const WARM_COUNT: usize = 640;
+/// List previews read on one IMAP connection, those in view first.
+const SNIPPET_BATCH: usize = 20;
+
+/// Nothing says an unknown network is expensive (Linux and Windows when the system can't tell,
+/// a test profile): what's fetched ahead on an unmetered one is fetched on it too.
+pub(super) fn unmetered(path: NetworkPath) -> bool {
+    matches!(path, NetworkPath::Unmetered | NetworkPath::Unknown)
+}
+
+/// The network costs (metered) or is asked to be spared (constrained): nothing is fetched in
+/// bulk, list previews only for the rows in view.
+pub(super) fn expensive(path: NetworkPath) -> bool {
+    matches!(path, NetworkPath::Metered | NetworkPath::Constrained)
+}
 
 impl Worker {
     pub(super) fn restore_warm(&self) -> Result<()> {
+        // The path as warm() reads it, so the status doesn't flip between the two.
+        let path = if unmetered(self.path) { NetworkPath::Unmetered } else { self.path };
         for c in self.store.imap_accounts()? {
-            let (st, _) = self.snippet_plan(&c.name, self.path)?;
+            let (st, _) = self.snippet_plan(&c.name, path)?;
             self.meta
                 .warm
                 .write()
@@ -100,7 +116,7 @@ impl Worker {
                     st.capped
                 })
             };
-            if retry && self.path == NetworkPath::Unmetered {
+            if retry && unmetered(self.path) {
                 self.warm(&key.account)?;
             }
             self.changed(vec![key.account.clone()], vec![], true, false, false, false)?;
@@ -151,7 +167,7 @@ impl Worker {
         Ok(())
     }
     pub(super) fn cancel_snippet(&mut self, a: &str) {
-        if let Some((_, _, j)) = self.snippets.remove(a) {
+        if let Some((_, j)) = self.snippets.remove(a) {
             j.abort();
         }
     }
@@ -230,6 +246,7 @@ impl Worker {
         self.meta.told_path.store(super::read::path_code(path), std::sync::atomic::Ordering::Relaxed);
         let path = if self.anyway && matches!(path, NetworkPath::Metered | NetworkPath::Constrained) { NetworkPath::Unmetered } else { path };
         // Another path, another pace: the estimate is measured afresh on it.
+        let became_metered = self.path != path && matches!(path, NetworkPath::Metered | NetworkPath::Constrained);
         if self.path != path {
             self.meta.pace.write().unwrap_or_else(|p| p.into_inner()).clear();
         }
@@ -251,9 +268,26 @@ impl Worker {
             self.down.clear();
         }
         for a in self.accounts.keys().cloned().collect::<Vec<_>>() {
-            if path != NetworkPath::Unmetered {
+            if !unmetered(path) {
                 self.cancel_spec(&a);
+            }
+            if path != NetworkPath::Unmetered {
                 self.cancel_repair(&a);
+            }
+            if became_metered && let Some(w) = self.accounts.get_mut(&a)
+                && !w.writing && w.deep && let Some(job) = w.job.take()
+            {
+                job.abort();
+                w.run = 0;
+                let prior = w.delta.clone();
+                let (request, limit) = (w.request.take(), w.limit);
+                match self.start_sync(&a, request, limit.map(|n| n.saturating_sub(prior.pages))) {
+                    Ok(()) => if let Some(w) = self.accounts.get_mut(&a) { w.delta = prior; w.limit = limit; },
+                    Err(f) => {
+                        if let Some(w) = self.accounts.get_mut(&a) { w.request = request; }
+                        self.sync_end(&a, Err(f));
+                    }
+                }
             }
             if path == NetworkPath::Offline {
                 if let Some(h) = self.heads.remove(&a) {
@@ -312,6 +346,10 @@ impl Worker {
         Ok(())
     }
     pub(super) fn warm(&mut self, a: &str) -> Result<()> {
+        // A one-shot process reads what's stored (Options::prefetch).
+        if !self.prefetch {
+            return Ok(());
+        }
         // Another server's to fetch ahead, or nobody's while this one is alone.
         if self.peers.is_some() && (!self.fetches(a) || self.mesh_rests()) {
             return Ok(());
@@ -319,9 +357,19 @@ impl Worker {
         let imap = !self.google_clients.contains_key(a) && self.google_config(a)?.is_none();
         let path = if self.down.contains(a) {
             NetworkPath::Offline
+        } else if unmetered(self.path) {
+            NetworkPath::Unmetered
         } else {
             self.path
         };
+        // On an expensive or constrained network, a row's preview (one short read) only for the
+        // rows on screen and the next screenful; nothing else. Offline, none.
+        if imap
+            && expensive(path)
+            && !matches!(self.accounts.get(a).map(|w| &w.state), Some(SyncState::SignInNeeded))
+        {
+            return self.warm_imap(a, path);
+        }
         if path != NetworkPath::Unmetered {
             let mut s = self
                 .meta
@@ -431,14 +479,29 @@ impl Worker {
         }
         self.warm_state(a, status)
     }
+    /// The conversations whose list preview is wanted: those in view first (on screen and the
+    /// next screenful), then, unless the network is expensive or constrained, the newest of the
+    /// place in view.
+    #[allow(clippy::type_complexity, reason = "rows as the store gives them, read once")]
+    fn snippet_targets(&self, a: &str, path: NetworkPath) -> Result<Vec<(String, String, Option<String>, bool)>> {
+        let mut targets = self.store.snippet_targets_in(a, self.in_view.get(a).map_or(&[][..], Vec::as_slice))?;
+        if !expensive(path) {
+            let scope = self.scopes.get(a).map(String::as_str).unwrap_or("@inboxes");
+            for t in self.store.snippet_targets(a, scope)? {
+                if !targets.iter().any(|x| x.0 == t.0) {
+                    targets.push(t);
+                }
+            }
+        }
+        Ok(targets)
+    }
     #[allow(clippy::type_complexity, reason = "one result, read once by its caller")]
     fn snippet_plan(
         &self,
         a: &str,
         path: NetworkPath,
     ) -> Result<(PrefetchStatus, Vec<(Key, String, String)>)> {
-        let scope = self.scopes.get(a).map(String::as_str).unwrap_or("@inboxes");
-        let targets = self.store.snippet_targets(a, scope)?;
+        let targets = self.snippet_targets(a, path)?;
         let (messages, bytes) = self.store.snippet_usage(a)?;
         let mut st = PrefetchStatus {
             path,
@@ -460,18 +523,13 @@ impl Worker {
         Ok((st, todo))
     }
     fn warm_imap(&mut self, a: &str, path: NetworkPath) -> Result<()> {
+        // A batch under way runs to its end, in view or not (its reads are kept): one let go
+        // when the rows in view or the list moved under it was read again and again.
         let (mut st, todo) = self.snippet_plan(a, path)?;
-        if self
-            .snippets
-            .get(a)
-            .is_some_and(|(_, m, _)| !todo.iter().any(|(_, msg, _)| m == msg))
-        {
-            self.cancel_snippet(a);
-        }
         if !self.snippets.contains_key(a)
             && !self.hydrating.keys().any(|(k, _)| k.account == a)
             && self.accounts.get(a).is_some_and(|w| w.request.is_none())
-            && let Some((key, msg, part)) = todo.into_iter().next()
+            && !todo.is_empty()
         {
             let c = self.config(a)?;
             let dir = self.dir.clone();
@@ -479,23 +537,31 @@ impl Worker {
             self.epoch += 1;
             let serial = self.epoch;
             let a1 = a.to_owned();
-            let m = msg.clone();
+            // A sign-in and a round trip cost more than the reads: the previews in view on one
+            // connection, a folder's together in one fetch.
+            let batch: Vec<(Key, String, String)> = todo.into_iter().take(SNIPPET_BATCH).collect();
+            // On the background readers' shared clock: after a read the person is waiting for, and
+            // its bytes counted (without holding its answer back), so fetching ahead never fills
+            // the connection.
+            let pace = pacing::Backfill::new(self.link.clone(), false);
             let job = self.jobs.spawn(async move {
                 let result = Lane::new(Priority::Prefetch)
                     .run(async {
+                        s::download::Download::wait(&pace, 0).await;
                         let imap = connect(c, dir, fixture, vec![], true).await?;
-                        Ok(imap.snippet(&m, &part).await?)
+                        let items: Vec<(String, String)> = batch.iter().map(|(_, m, part)| (m.clone(), part.clone())).collect();
+                        let read = imap.snippets(&items).await;
+                        pace.charge(items.len() * 4096);
+                        Ok(batch.into_iter().zip(read).map(|((key, m, _), r)| (key, m, r.map_err(Fault::from))).collect::<Vec<_>>())
                     })
                     .await;
                 Done::Snippet {
                     a: a1,
                     serial,
-                    key,
-                    msg: m,
                     result,
                 }
             });
-            self.snippets.insert(a.into(), (serial, msg, job));
+            self.snippets.insert(a.into(), (serial, job));
         }
         st.active = self.snippets.contains_key(a);
         self.warm_state(a, st)
@@ -504,35 +570,45 @@ impl Worker {
         &mut self,
         a: String,
         serial: u64,
-        key: Key,
-        msg: String,
-        result: Result<String>,
+        result: Result<Vec<(Key, String, Result<String>)>>,
     ) {
-        if !self.snippets.get(&a).is_some_and(|(n, _, _)| *n == serial) {
+        if !self.snippets.get(&a).is_some_and(|(n, _)| *n == serial) {
             return;
         }
         self.snippets.remove(&a);
-        match result.and_then(|t| Ok(self.store.save_snippet(&a, &msg, &t)?)) {
-            Ok(()) => {
-                crate::log::ok_or_note("change not announced", self.changed(vec![a.clone()], vec![key], false, true, true, false));
+        // No connection (or no sign-in) for any of them: the account rests until its next sync
+        // goes through, rather than its rows in view being let be one by one.
+        let Ok(read) = result else {
+            self.pause_warm(&a);
+            return;
+        };
+        let mut saved = vec![];
+        let mut failed = vec![];
+        let mut paused = false;
+        for (key, msg, r) in read {
+            match r.and_then(|t| Ok(self.store.save_snippet(&a, &msg, &t)?)) {
+                Ok(()) => saved.push(key),
+                Err(f) if f.unavailable() || f == Fault::AuthRequired => paused = true,
+                Err(_) => failed.push(msg),
             }
-            Err(f) if f.unavailable() || f == Fault::AuthRequired => {
-                self.pause_warm(&a);
-                return;
-            }
-            Err(_) => {
-                let skips = self.skips.entry(a.clone()).or_default();
-                skips.insert(msg);
-                if skips.len() > 20
-                    && let Ok(targets) = self.store.snippet_targets(
-                        &a,
-                        self.scopes
-                            .get(&a)
-                            .map(String::as_str)
-                            .unwrap_or("@inboxes"),
-                    ) {
-                        skips.retain(|m| targets.iter().any(|(_, id, _, _)| m == id));
-                    }
+        }
+        if !saved.is_empty() {
+            crate::log::ok_or_note("change not announced", self.changed(vec![a.clone()], saved, false, true, true, false));
+        }
+        if paused {
+            self.pause_warm(&a);
+            return;
+        }
+        if !failed.is_empty() {
+            let skips = self.skips.entry(a.clone()).or_default();
+            skips.extend(failed);
+            if skips.len() > 20 {
+                let path = if unmetered(self.path) { NetworkPath::Unmetered } else { self.path };
+                if let Ok(targets) = self.snippet_targets(&a, path)
+                    && let Some(skips) = self.skips.get_mut(&a)
+                {
+                    skips.retain(|m| targets.iter().any(|(_, id, _, _)| m == id));
+                }
             }
         }
         crate::log::ok_or_note("warm failed", self.warm(&a));
@@ -562,6 +638,10 @@ impl Worker {
         if self.peers.is_some() && !self.fetches(a) {
             return self.follow(a, id);
         }
+        if self.accounts.get(a).is_some_and(|w| !w.cooldown.lock().unwrap_or_else(|p| p.into_inner()).remaining().is_zero()) {
+            if let Some(id) = id { self.reply(id, Ok(Answer::Synced(Delta::default()))); }
+            return Ok(());
+        }
         if self.accounts.get(a).is_some_and(|w| w.writing) {
             return Err(Fault::Full);
         }
@@ -575,7 +655,28 @@ impl Worker {
             return Ok(());
         }
         if self.google_config(a)?.is_none() {
-            return self.start_sync(a, id, None);
+            if !self.accounts.get(a).is_some_and(|w| w.job.is_some()) {
+                return self.start_sync(a, id, None);
+            }
+            // A fresh connection checks the snapshot's high UID. It never advances the
+            // historical cursor; a concurrent page can safely observe the same entry.
+            let remote = self.remote(a)?;
+            let dir = self.dir.clone();
+            let account = a.to_owned();
+            let epoch = self.accounts[a].epoch;
+            let abort = self.jobs.spawn(async move {
+                let result = source_imap::INVENTORY_READ.scope(None, async {
+                    let (src, _, discovery, _) = remote.open(&dir, true).await?;
+                    let stream = discovery.collections.iter().find(|c| c.role == s::Role::Inbox).ok_or(Fault::Invalid)?.key.clone();
+                    let progress = Store::open(&dir, false)?.progress(&account, &stream)?;
+                    let page = src.pull(s::PullRequest { new_only: true, stream, progress, page_size: 32 }).await?;
+                    if let s::PageEnd::Deferred(f) = page.end { return Err(Fault::Provider(f)) }
+                    Ok(page)
+                }).await;
+                Done::Head { a: account, epoch, result }
+            });
+            self.heads.insert(a.into(), HeadWatch { behind: true, wait: id.into_iter().collect(), lane: Lane::new(Priority::Fresh), abort });
+            return Ok(());
         }
         self.store
             .mark_check(a, jiff::Timestamp::now().as_millisecond())?;
@@ -650,7 +751,7 @@ impl Worker {
     /// A request for this account just succeeded: if it is waiting out a failure with a send
     /// waiting, its next round (which sends first) is now.
     pub(super) fn reachable(&mut self, a: &str) {
-        let waiting_send = self.store.next_hold(a, !self.awaits_check(a)).ok().flatten().is_some();
+        let waiting_send = self.store.next_hold(a).ok().flatten().is_some();
         if let Some(w) = self.accounts.get_mut(a)
             && waiting_send
             && w.job.is_none()
@@ -725,6 +826,14 @@ impl Worker {
                     s::Change::Placements { .. } => delta.labels += 1,
                     _ => (),
                 }
+            }
+            if !self.google_clients.contains_key(&a) {
+                if !page.changes.is_empty() {
+                    self.store.ingest_target(&a, page.changes)?;
+                    self.changed(vec![a.clone()], vec![], true, true, true, false)?;
+                }
+                delta.complete = true;
+                return Ok(delta);
             }
             let main = self.store.progress(&a, STREAM)?;
             if self.accounts[&a].job.is_none()
