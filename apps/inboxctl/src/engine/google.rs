@@ -25,6 +25,27 @@ fn redirect() -> Result<Zeroizing<String>> {
     s.truncate(keep);
     Ok(s)
 }
+/// Google's own sign-in is off for new accounts unless `CRYPT_GOOGLE_SIGN_IN=1`
+/// (e::google_sign_in_offered): Gmail and Google Workspace are added with IMAP and an app password
+/// instead, and this says how. A name that is an account already signed in with Google signs in
+/// again either way.
+pub(super) fn app_password_instead(cl: &mut Client, args: &[&str]) -> Result<()> {
+    // --access modify (allowing changes) and --move (another client) act on an existing account.
+    if e::google_sign_in_offered() || args.windows(2).any(|w| w == ["--access", "modify"]) || args.contains(&"--move") {
+        return Ok(());
+    }
+    let name = args.iter().position(|a| *a == "--name").and_then(|i| args.get(i + 1)).copied();
+    let e::Answer::Directory(d) = cl.ask(e::Command::Directory)? else { return Err("invalid directory reply".into()) };
+    if name.is_some_and(|n| d.accounts.iter().any(|a| a.info.kind == "google" && (a.info.name == n || a.info.id == n))) {
+        return Ok(());
+    }
+    Err(format!(
+        "Google sign-in is off for new accounts. Add Gmail or Google Workspace with an app password instead: make one at {} (it needs 2-Step Verification; at work or school the admin may have turned app passwords off), then\n  inboxctl account add imap --name NAME --host imap.gmail.com --port 993 --tls implicit --user ADDRESS --address ADDRESS --smtp smtp.gmail.com:465 --read-only\nwith the app password on standard input. {}=1 offers Google sign-in again.",
+        e::GOOGLE_APP_PASSWORDS,
+        e::GOOGLE_SIGN_IN_VAR
+    )
+    .into())
+}
 pub(super) fn auth(cl: &mut Client, add: bool, args: &[&str], cancel: Option<bool>) -> Result<()> {
     let mut values = BTreeMap::new();
     let mut it = args.iter().copied();

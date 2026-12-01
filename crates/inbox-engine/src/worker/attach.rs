@@ -110,13 +110,21 @@ impl Worker {
             self.reply(id, r);
             return Ok(());
         }
-        if !self.accounts.contains_key(&job.key.account) {
+        // The demo's accounts have no server: their files come from the demo's own source, as
+        // their bodies do (hydrate), and only the few it has bytes for can be had.
+        let demo = if self.accounts.contains_key(&job.key.account) || !self.store.synthetic_key(&job.key.account)? {
+            None
+        } else {
+            let d = self.store.demo()?;
+            Some(source_synthetic::account(d.seed, d.epoch_ms, d.offset_s, d.scale, &job.key.account).ok_or_else(|| refusal(s::FailureKind::Permission, "attachmentUnavailable"))?)
+        };
+        if demo.is_none() && !self.accounts.contains_key(&job.key.account) {
             return Err(refusal(s::FailureKind::Permission, "attachmentUnavailable"));
         }
-        if self.path == NetworkPath::Offline {
+        if demo.is_none() && self.path == NetworkPath::Offline {
             return Err(Fault::Offline);
         }
-        let remote = self.remote(&job.key.account)?;
+        let remote = if demo.is_some() { None } else { Some(self.remote(&job.key.account)?) };
         let folder = self.dir.join("attachments");
         std::fs::create_dir_all(&folder).map_err(|_| Fault::Storage)?;
         let file = format!("{}.bin", uuid::Uuid::new_v4());
@@ -129,7 +137,11 @@ impl Worker {
         let handle = self.jobs.spawn(async move {
             let result = Lane::new(Priority::Interactive)
                 .run(async {
-                    let (source, _, _) = remote.open_source(&dir, false).await?;
+                    let source: Box<dyn s::Source> = match (remote, demo) {
+                        (Some(remote), _) => remote.open_source(&dir, false).await?.0,
+                        (None, Some(demo)) => Box::new(demo),
+                        (None, None) => return Err(refusal(s::FailureKind::Permission, "attachmentUnavailable")),
+                    };
                     let mut sink = FileSink {
                         file: std::fs::OpenOptions::new().write(true).create_new(true).open(&partial).map_err(|_| Fault::Storage)?,
                         n: 0,

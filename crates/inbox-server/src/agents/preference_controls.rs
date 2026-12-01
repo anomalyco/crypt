@@ -3,7 +3,8 @@
 //! values live in the profile's desktop choices (`desktop_preferences`), which the app and this
 //! service share, and a set replaces only its own key.
 
-use inbox_core::settings::Badge;
+use inbox_core::settings::{Badge, Theme};
+use inbox_core::themes::{ID_PATTERN, NAME_LIMIT, Token};
 use serde_json::{Value, json};
 
 use super::catalog::{Action, Spec, object};
@@ -134,12 +135,65 @@ pub(super) fn commands() -> Vec<Spec> {
         },
         Spec {
             group: "Appearance",
+            name: "get_theme",
+            description: "The app's colours: the id of a theme of surfaces, greys and an accent, in light and dark. A built-in (\"slate\" or \"opencode\") or one of the person's own themes; list_themes lists them.",
+            tier: Tier::Read,
+            confirm: false,
+            schema: object(json!({}), &[]),
+            action: Action::Preference { key: "theme", default: json!("slate"), write: false },
+        },
+        Spec {
+            group: "Appearance",
+            name: "set_theme",
+            description: "Sets the app's colours. Picking a theme also sets the accent it comes with; set_accent after it changes the accent alone.",
+            tier: Tier::Manage,
+            confirm: false,
+            schema: object(
+                json!({
+                    "value": {
+                        "type": "string",
+                        "pattern": ID_PATTERN,
+                        "examples": Theme::ALL.map(Theme::id),
+                        "description": "A theme's id from list_themes: \"slate\" (the default) or \"opencode\", built in, or a user theme's (its file's name without .json). Picking a theme also sets the accent it comes with; set_accent after it changes the accent alone."
+                    }
+                }),
+                &["value"],
+            ),
+            action: Action::Preference { key: "theme", default: json!("slate"), write: true },
+        },
+        Spec {
+            group: "Appearance",
+            name: "list_themes",
+            description: "The themes to pick from: the built-ins, then the person's own theme files in the themes folder, with the one chosen and what's wrong with any file that isn't listed.",
+            tier: Tier::Read,
+            confirm: false,
+            schema: object(json!({}), &[]),
+            action: Action::Themes { install: false },
+        },
+        Spec {
+            group: "Appearance",
+            name: "install_theme",
+            description: "Saves one of the person's own themes in the themes folder as <id>.json. It doesn't pick it: set_theme does. An existing theme is replaced only with replace true.",
+            tier: Tier::Manage,
+            confirm: false,
+            schema: object(
+                json!({
+                    "id": { "type": "string", "pattern": ID_PATTERN, "description": "The theme's id, its file's name without .json: lowercase letters, digits and dashes, not a built-in's id." },
+                    "theme": theme_file_schema(),
+                    "replace": { "type": "boolean", "default": false, "description": "Replace the theme already saved under this id." }
+                }),
+                &["id", "theme"],
+            ),
+            action: Action::Themes { install: true },
+        },
+        Spec {
+            group: "Appearance",
             name: "get_accent",
             description: "The colour that marks unread mail, keyboard focus and selected text.",
             tier: Tier::Read,
             confirm: false,
             schema: object(json!({}), &[]),
-            action: Action::Preference { key: "accent", default: json!("indigo"), write: false },
+            action: Action::Preference { key: "accent", default: json!("blue"), write: false },
         },
         Spec {
             group: "Appearance",
@@ -156,7 +210,7 @@ pub(super) fn commands() -> Vec<Spec> {
                 }),
                 &["value"],
             ),
-            action: Action::Preference { key: "accent", default: json!("indigo"), write: true },
+            action: Action::Preference { key: "accent", default: json!("blue"), write: true },
         },
         Spec {
             group: "Appearance",
@@ -220,6 +274,60 @@ pub(super) fn commands() -> Vec<Spec> {
             confirm: false,
             schema: object(json!({"value": {"type": "boolean"}}), &["value"]),
             action: Action::Preference { key: "morning_brief", default: json!(false), write: true },
+        },
+        Spec {
+            group: "Views",
+            name: "get_reader",
+            description: "How a conversation between people reads: \"turns\" (each person's own words under their face and name, the default) or \"classic\" (every message with its header). Campaigns, newsletters and single messages read the same either way.",
+            tier: Tier::Read,
+            confirm: false,
+            schema: object(json!({}), &[]),
+            action: Action::Preference { key: "reader", default: json!("turns"), write: false },
+        },
+        Spec {
+            group: "Views",
+            name: "set_reader",
+            description: "Sets how a conversation between people reads.",
+            tier: Tier::Manage,
+            confirm: false,
+            schema: object(json!({"value": {"type": "string", "enum": ["turns", "classic"], "description": "\"turns\": each person's own words under their face and name; \"classic\": every message with its header."}}), &["value"]),
+            action: Action::Preference { key: "reader", default: json!("turns"), write: true },
+        },
+        Spec {
+            group: "Views",
+            name: "get_contact_pictures",
+            description: "Whether people's pictures from the Mac's Contacts show beside their names. Off unless turned on.",
+            tier: Tier::Read,
+            confirm: false,
+            schema: object(json!({}), &[]),
+            action: Action::Preference { key: "contact_pictures", default: json!(false), write: false },
+        },
+        Spec {
+            group: "Views",
+            name: "set_contact_pictures",
+            description: "Sets whether people's pictures from the Mac's Contacts show beside their names. Turning it on makes macOS ask the person once for access to Contacts.",
+            tier: Tier::Manage,
+            confirm: false,
+            schema: object(json!({"value": {"type": "boolean"}}), &["value"]),
+            action: Action::Preference { key: "contact_pictures", default: json!(false), write: true },
+        },
+        Spec {
+            group: "Views",
+            name: "get_gravatar",
+            description: "Whether people's pictures are looked up on Gravatar (which tells Gravatar whose mail is read). Off unless turned on.",
+            tier: Tier::Read,
+            confirm: false,
+            schema: object(json!({}), &[]),
+            action: Action::Preference { key: "gravatar", default: json!(false), write: false },
+        },
+        Spec {
+            group: "Views",
+            name: "set_gravatar",
+            description: "Sets whether people's pictures are looked up on Gravatar, which tells Gravatar whose mail is read.",
+            tier: Tier::Manage,
+            confirm: false,
+            schema: object(json!({"value": {"type": "boolean"}}), &["value"]),
+            action: Action::Preference { key: "gravatar", default: json!(false), write: true },
         },
         Spec {
             group: "Views",
@@ -357,6 +465,30 @@ pub(super) fn commands() -> Vec<Spec> {
             action: Action::Preference { key: "snippets", default: json!([]), write: true },
         },
     ]
+}
+
+/// A theme exactly as its file holds it (docs/themes.md lists the tokens).
+fn theme_file_schema() -> Value {
+    let colours = |mode: &str| {
+        json!({
+            "type": "object",
+            "maxProperties": Token::ALL.len(),
+            "description": format!("Tokens to set in {mode} mode, each a colour: #rrggbb, #rrggbbaa or oklch(L C H)."),
+            "additionalProperties": { "type": "string", "minLength": 1, "maxLength": 64 }
+        })
+    };
+    json!({
+        "type": "object",
+        "properties": {
+            "name": { "type": "string", "minLength": 1, "maxLength": NAME_LIMIT, "description": "The name Settings shows." },
+            "extends": { "type": "string", "examples": Theme::ALL.map(Theme::id), "description": "The built-in it starts from; \"slate\" when left out." },
+            "accent": { "type": "string", "description": "The accent it comes with, such as \"blue\"; the built-in's when left out." },
+            "light": colours("light"),
+            "dark": colours("dark")
+        },
+        "required": ["name"],
+        "additionalProperties": false
+    })
 }
 
 /// The signatures one profile keeps, keyed by the address lowercased.

@@ -16,6 +16,48 @@ use windows_registry::CURRENT_USER;
 
 use crate::LoginState;
 
+/// Backport Rune #1767 through its per-window hook. The pinned custom frame keeps one
+/// non-client pixel above a restored Windows 10 client; that makes DWM draw a whole
+/// caption. Keep Rune's resize borders, maximize handling and non-client button hits.
+pub fn extend_caption(window: std::num::NonZeroIsize) -> Result<(), String> {
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IsZoomed, NCCALCSIZE_PARAMS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_NOZORDER, SetWindowPos, WM_NCCALCSIZE, WM_NCDESTROY,
+    };
+
+    unsafe extern "system" fn frame(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM, id: usize, _: usize) -> LRESULT {
+        // SAFETY: Windows supplies NCCALCSIZE_PARAMS for this message with nonzero wParam.
+        // The default chain computes all borders first; only Rune's 1 px top inset changes.
+        unsafe {
+            if msg == WM_NCCALCSIZE && w.0 != 0 && !IsZoomed(hwnd).as_bool() {
+                let params = l.0 as *mut NCCALCSIZE_PARAMS;
+                let top = (*params).rgrc[0].top;
+                let result = DefSubclassProc(hwnd, msg, w, l);
+                if (*params).rgrc[0].top == top + 1 {
+                    (*params).rgrc[0].top = top;
+                }
+                return result;
+            }
+            if msg == WM_NCDESTROY {
+                let _removed = RemoveWindowSubclass(hwnd, Some(frame), id);
+            }
+            DefSubclassProc(hwnd, msg, w, l)
+        }
+    }
+
+    let hwnd = HWND(window.get() as *mut _);
+    // SAFETY: called on Rune's window thread for the HWND it just created. The subclass
+    // keeps no pointer or Rust state, and removes itself when that window is destroyed.
+    unsafe {
+        if !SetWindowSubclass(hwnd, Some(frame), 1, 0).as_bool() {
+            return Err("could not extend the caption into the client area".into());
+        }
+        SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER).map_err(|e| e.to_string())
+    }
+}
+
 /// The key login items live under for this user. A lab build whose `INBOX_TEST_REG_ROOT` is set
 /// (`Software\Inbox-test`) reads and writes `<root>\Run` instead, so checks never touch the
 /// machine's real startup list.

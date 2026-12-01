@@ -9,6 +9,7 @@ pub struct Synthetic {
     threads: Vec<m::Thread>,
 }
 
+
 pub fn accounts(seed: u32, epoch_ms: i64, offset_seconds: i32, scale: usize) -> Vec<Synthetic> {
     let data = data::generate(LocalClock::new(epoch_ms, offset_seconds), seed, scale);
     let mut sources: Vec<_> = data
@@ -31,6 +32,24 @@ pub fn accounts(seed: u32, epoch_ms: i64, offset_seconds: i32, scale: usize) -> 
         }
     }
     sources
+}
+
+/// The demo's photos that have pixels behind them (invented, made for the demo): a file's name,
+/// its type and its bytes. Every other demo file is a name and a size only.
+const PHOTOS: [(&str, &str, &[u8]); 4] = [
+    ("IMG_2041.jpeg", "image/jpeg", include_bytes!("../photos/shopfront.jpg")),
+    ("IMG_2042.jpeg", "image/jpeg", include_bytes!("../photos/bracket.jpg")),
+    ("IMG_2043.jpeg", "image/jpeg", include_bytes!("../photos/oldsign.jpg")),
+    ("IMG_2047.jpeg", "image/jpeg", include_bytes!("../photos/dusk.jpg")),
+];
+
+fn photo(name: &str) -> Option<(&'static str, &'static [u8])> {
+    PHOTOS.iter().find(|(n, ..)| *n == name).map(|(_, mime, bytes)| (*mime, *bytes))
+}
+
+/// The demo mailbox's source for one account, by its id.
+pub fn account(seed: u32, epoch_ms: i64, offset_seconds: i32, scale: usize, id: &str) -> Option<Synthetic> {
+    accounts(seed, epoch_ms, offset_seconds, scale).into_iter().find(|s| s.account.id.as_str() == id)
 }
 
 fn actor(a: &m::Address) -> s::Actor {
@@ -56,14 +75,18 @@ fn entry(t: &m::Thread, m: &m::Message, newest: bool) -> s::Entry {
         size_estimated: false,
         downloadable: true,
     }];
-    parts.extend(m.attachments.iter().map(|p| s::Part {
-                   charset:None,cid:None,
-        key: p.id.clone(),
-        media_type: "application/octet-stream".into(),
-        filename: Some(p.name.clone()),
-        bytes: p.size,
-        size_estimated: false,
-        downloadable: false,
+    parts.extend(m.attachments.iter().map(|p| {
+        let real = photo(&p.name);
+        s::Part {
+            charset: None,
+            cid: None,
+            key: p.id.clone(),
+            media_type: real.map_or("application/octet-stream", |(mime, _)| mime).into(),
+            filename: Some(p.name.clone()),
+            bytes: real.map_or(p.size, |(_, b)| b.len() as u64),
+            size_estimated: false,
+            downloadable: real.is_some(),
+        }
     }));
     s::Entry {
         size_estimate: None,
@@ -212,6 +235,19 @@ impl Source for Synthetic {
                 readable_text: Some(m.text.clone()),
                 truncated: false,
             })
+        })
+    }
+    /// A demo file with pixels behind it (`PHOTOS`); the rest have none.
+    fn fetch_part<'a>(&'a self, r: s::PartRequest, sink: &'a mut dyn s::PartSink) -> Call<'a, s::PartReceipt> {
+        Box::pin(async move {
+            let m = self.threads.iter().flat_map(|t| t.messages.iter()).find(|m| m.id.as_str() == r.entry).ok_or(SourceError::Gone)?;
+            let a = m.attachments.iter().find(|a| a.id == r.part).ok_or(SourceError::Unsupported)?;
+            let (_, bytes) = photo(&a.name).ok_or(SourceError::Unsupported)?;
+            if bytes.len() > r.max_bytes {
+                return Err(SourceError::Limit);
+            }
+            sink.write(bytes).await?;
+            Ok(s::PartReceipt { bytes: bytes.len(), readable_text: None, truncated: false })
         })
     }
     fn apply(&self, op: s::BoundOperation) -> Call<'_, s::ApplyReport> {

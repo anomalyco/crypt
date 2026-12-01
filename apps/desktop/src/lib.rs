@@ -71,6 +71,7 @@ mod servers;
 mod shell;
 mod store;
 pub mod theme;
+pub mod themes;
 #[cfg(target_arch = "wasm32")]
 mod web;
 pub mod words;

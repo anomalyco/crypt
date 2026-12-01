@@ -56,6 +56,7 @@ impl Store {
             let entries: Vec<String> = self.db.prepare("SELECT id FROM entries WHERE a=?1 AND substr(id,1,length(?2)+1)=?2||':'")?.query_map(params![a, b], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
             self.ingest_target(a, entries.into_iter().map(inbox_source::Change::RemoveEntry).collect())?;
             let tx = self.db.transaction()?;
+            tx.execute("DELETE FROM imap_location WHERE a=?1 AND folder=?2", params![a,b])?;
             tx.execute("DELETE FROM memberships WHERE a=?1 AND box=?2", params![a, b])?;
             tx.execute("DELETE FROM checkpoints WHERE a=?1 AND stream=?2", params![a, b])?;
             tx.execute("DELETE FROM collections WHERE a=?1 AND id=?2", params![a, b])?;
@@ -208,8 +209,8 @@ impl Store {
         });
         if !attach {
             tx.execute(
-                "INSERT INTO accounts VALUES(?1,?3,'imap',?2,?4,180,'folders',0)",
-                params![c.name, d.identity.name, c.display, d.identity.endpoint],
+                "INSERT INTO accounts VALUES(?1,?3,'imap',?2,?4,180,?5,0)",
+                params![c.name, d.identity.name, c.display, d.identity.endpoint, if d.filing == inbox_source::Filing::Labels { "labels" } else { "folders" }],
             )?;
         }
         tx.execute(
@@ -273,15 +274,22 @@ impl Store {
         tx.commit()?;
         Ok(changed)
     }
-    pub fn known(&self, a: &str) -> Result<Vec<(String, String, bool, bool)>> {
+    pub fn known(&self, a: &str) -> Result<Vec<inbox_source::ImapKnown>> {
         let base = "SELECT m.box,e.id,e.unread,e.starred FROM entries e JOIN memberships m ON(m.a,m.entry)=(e.a,e.id) WHERE e.a=?1 AND e.id NOT LIKE '%:out:%'";
         let ordered;
         let query = if self.has_imports()? {
             ordered = format!("{base} ORDER BY coalesce((SELECT ordinal FROM peer_entry_order WHERE (a,entry)=(e.a,e.id)),e.row_id),m.box");
             &ordered
         } else { base };
-        Ok(self.db.prepare(query)?
-            .query_map([a],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?.collect::<rusqlite::Result<_>>()?)
+        let gmail = self.db.query_row("SELECT instr(' '||upper(server_caps)||' ', ' X-GM-EXT-1 ')>0 FROM imap_accounts WHERE a=?1", [a], |r|r.get::<_,bool>(0)).optional()?.unwrap_or(false);
+        let legacy = format!("SELECT * FROM ({query}) WHERE id NOT LIKE '%:gm:%'");
+        let mut known = self.db.prepare(if gmail { &legacy } else { query })?
+            .query_map([a], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,None)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        if gmail {
+            known.extend(self.db.prepare("SELECT l.folder,l.location,e.unread,e.starred,l.entry FROM imap_location l JOIN entries e ON (e.a,e.id)=(l.a,l.entry) WHERE l.a=?1")?
+                .query_map([a], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?.collect::<rusqlite::Result<Vec<_>>>()?);
+        }
+        Ok(known)
     }
     pub fn folder(&self, a: &str, id: &str) -> Result<String> {
         self.db.query_row(
@@ -298,6 +306,33 @@ impl Store {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?)
     }
+}
+
+/// v23 had no Gmail identity on disk. Replace a legacy row only after that exact
+/// UIDVALIDITY/UID has supplied one. Preserve cached bytes, local drafts and queued
+/// changes before the folder copy (and possibly its last conversation row) goes.
+pub(super) fn fold_legacy_location(tx: &Transaction<'_>, a: &str, old: &str, new: &str) -> Result<()> {
+    let legacy: Option<String> = tx.prepare_cached("SELECT conversation FROM entries WHERE a=?1 AND id=?2")?
+        .query_row([a,old], |r| r.get(0)).optional()?;
+    let Some(thread) = legacy else { return Ok(()) };
+    let canonical: String = tx.query_row("SELECT conversation FROM entries WHERE a=?1 AND id=?2", [a,new], |r| r.get(0))?;
+    tx.execute("UPDATE parts AS p SET (original,readable)=(SELECT original,readable FROM parts o WHERE (o.a,o.entry,o.id)=(p.a,?2,p.id))
+        WHERE a=?1 AND entry=?3 AND original IS NULL AND EXISTS(SELECT 1 FROM parts o WHERE (o.a,o.entry,o.id)=(p.a,?2,p.id) AND o.original IS NOT NULL)", [a,old,new])?;
+    for table in ["attachment_cache","imap_snippet","part_cut","draft_cleanup","local_fields","patches","server_attachment"] {
+        tx.execute(&format!("UPDATE OR IGNORE {table} SET entry=?3 WHERE a=?1 AND entry=?2"), [a,old,new])?;
+    }
+    tx.execute("UPDATE draft_continues SET entry=?3 WHERE a=?1 AND entry=?2", [a,old,new])?;
+    tx.execute("UPDATE draft_remote SET entry=?3,server=CASE WHEN server=?2 THEN ?3 ELSE server END WHERE a=?1 AND entry=?2", [a,old,new])?;
+    tx.execute("UPDATE submission SET remote_entry=?3,thread=?4 WHERE a=?1 AND remote_entry=?2", [a,old,new,&canonical])?;
+    tx.execute("UPDATE write_job SET entry=?3,thread=?4,verb=CASE WHEN verb='move' THEN 'labels' ELSE verb END
+        WHERE entry=?2 AND op IN (SELECT id FROM write_group WHERE a=?1)", [a,old,new,&canonical])?;
+    for table in ["snoozes","followups","muted_conversation"] {
+        tx.execute(&format!("UPDATE OR IGNORE {table} SET conversation=?3 WHERE a=?1 AND conversation=?2"), [a,&thread,&canonical])?;
+    }
+    tx.execute("INSERT OR IGNORE INTO filing SELECT a,?3,bundle,basis FROM filing WHERE a=?1 AND id=?2", [a,&thread,&canonical])?;
+    tx.execute("UPDATE ops SET conversation=?3 WHERE a=?1 AND conversation=?2",[a,&thread,&canonical])?;
+    tx.execute("DELETE FROM entries WHERE a=?1 AND id=?2", [a,old])?;
+    refresh_group(tx,a,&thread)
 }
 
 /// A day in milliseconds: how far either side of a message its subject hint reaches.

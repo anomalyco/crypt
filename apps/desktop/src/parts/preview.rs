@@ -6,6 +6,7 @@ use rune::{Align, El, Key, KeyEvent, Tx, col, el, icon, row, text};
 use rune_kit::Kit;
 
 use crate::app::App;
+use crate::mail::files;
 use crate::preview::{File, Shows};
 use crate::theme::{self, ty};
 
@@ -151,16 +152,21 @@ fn keys(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Escape | Key::Text(_) if tx.key_repeat() => {}
         Key::Escape => s.preview = None,
         Key::Text(t) if t == " " => s.preview = None,
-        // A held Return opens it once.
+        // A held Return opens it once, and only when the reader's decision for it is Open:
+        // never a page, a shortcut or Outlook's wrapper.
         Key::Enter if !tx.key_repeat() => {
-            if let Some(path) = p.current().map(|f| f.path.clone()) {
-                if s.headless {
-                    eprintln!("inbox: open attachment {}", path.display());
-                } else {
-                    crate::app::open_file(&path);
+            if let Some(f) = p.current() {
+                let open = files::hand(&f.name, f.mime.as_deref().unwrap_or(""), f.mime.as_deref(), Some(&f.path), false, false) == files::Hand::Open;
+                let path = f.path.clone();
+                if open {
+                    if s.headless {
+                        eprintln!("inbox: open attachment {}", path.display());
+                    } else {
+                        crate::app::open_file(&path);
+                    }
+                    s.preview = None;
                 }
             }
-            s.preview = None;
         }
         _ => {}
     }

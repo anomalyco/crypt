@@ -134,10 +134,33 @@ pub fn register(profile: &Path, version: &str, url: &str) -> io::Result<Registra
 /// not trusted (another program may be listening at that port by now), not even while the next
 /// service has taken the lock and not yet removed it.
 pub fn read(profile: &Path) -> Option<Registration> {
-    if !held(profile) {
+    if !matches!(held(profile), Lock::Held) {
         return None;
     }
     read_file(profile).ok().flatten().filter(|registration| process(registration).is_some())
+}
+
+/// What a profile's registration file names when nothing has answered: the process of a service
+/// whose lock is held, a process a lock that can't be read leaves unknown, or none. The secret and
+/// URL are not given, so neither can leave here.
+pub enum Unanswered {
+    /// The lock is held and the file names this living process.
+    NotAnswering(u32),
+    /// The lock can't be read, and the file names this living process.
+    Unknown(u32),
+    /// No registration, or no living process named.
+    None,
+}
+
+/// What the profile's registration file names, and what its lock says of it.
+pub fn unanswered(profile: &Path) -> Unanswered {
+    let lock = held(profile);
+    let named = read_file(profile).ok().flatten().filter(|registration| process(registration).is_some()).map(|registration| registration.pid);
+    match (lock, named) {
+        (Lock::Held, Some(pid)) => Unanswered::NotAnswering(pid),
+        (Lock::Unknown, Some(pid)) => Unanswered::Unknown(pid),
+        _ => Unanswered::None,
+    }
 }
 
 /// The process a registration names, while there is one of this user's.
@@ -182,11 +205,24 @@ fn read_file(profile: &Path) -> io::Result<Option<Registration>> {
     }
 }
 
-/// Whether a service holds the profile's lock now. Asked by trying for it and letting it go: a
-/// service starting in that moment tries again (service_lock).
-fn held(profile: &Path) -> bool {
-    let Ok(file) = fs::File::open(profile.join(crate::service::LOCK)) else { return false };
-    matches!(file.try_lock_shared(), Err(fs::TryLockError::WouldBlock))
+/// Whether a service holds the profile's lock now: it does, it doesn't, or the file can't be
+/// opened, which says neither.
+enum Lock {
+    Held,
+    Free,
+    Unknown,
+}
+
+/// What the profile's lock file says now. Asked by trying for it and letting it go: a service
+/// starting in that moment tries again (service_lock). A file that can't be opened is free only
+/// when it isn't there.
+fn held(profile: &Path) -> Lock {
+    match fs::File::open(profile.join(crate::service::LOCK)) {
+        Ok(file) if matches!(file.try_lock_shared(), Err(fs::TryLockError::WouldBlock)) => Lock::Held,
+        Ok(_) => Lock::Free,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Lock::Free,
+        Err(_) => Lock::Unknown,
+    }
 }
 
 /// Whether a profile's registration file still names this registration. A file that can't be read
@@ -240,7 +276,9 @@ pub fn find(profile: &Path, version: &str, protocol: u32) -> Found {
 /// hear that it should, is ended when it runs `exe` (the program whose service it is).
 pub fn stop(profile: &Path, registration: &Registration, exe: Option<&Path>) -> io::Result<()> {
     let address = address(&registration.url).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "the registration's URL is not loopback"))?;
-    if let Some((status, _)) = request(address, &registration.secret, "POST", "/api/service/stop")
+    let asked = request(address, &registration.secret, "POST", "/api/service/stop");
+    let sent = !matches!(&asked, Sent::Unsent);
+    if let Sent::Answered(status, _) = asked
         && status != 200
     {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "the service refused to stop"));
@@ -249,7 +287,7 @@ pub fn stop(profile: &Path, registration: &Registration, exe: Option<&Path>) -> 
     while Instant::now() < deadline {
         // Windows takes about 2 s to refuse a connection to a closed local port, longer than each
         // try below waits, so there a service whose process is gone has stopped. (Not its lock: one
-        // that can't be opened reads as free.)
+        // that can't be opened isn't known to be free.)
         #[cfg(windows)]
         if process(registration).is_none() {
             return Ok(());
@@ -262,7 +300,8 @@ pub fn stop(profile: &Path, registration: &Registration, exe: Option<&Path>) -> 
     if exe.is_some_and(|exe| end(profile, registration, exe)) {
         return Ok(());
     }
-    Err(io::Error::new(io::ErrorKind::TimedOut, "the service did not stop"))
+    let reason = if sent { "the service did not stop; it has been asked to and may stop if it resumes" } else { "the service did not stop" };
+    Err(io::Error::new(io::ErrorKind::TimedOut, reason))
 }
 
 /// Ends a service that didn't stop when asked: told to, then made to. Only while it holds the
@@ -270,13 +309,19 @@ pub fn stop(profile: &Path, registration: &Registration, exe: Option<&Path>) -> 
 /// one of these isn't so, or can't be told, nothing is signalled. True: it is gone.
 fn end(profile: &Path, registration: &Registration, exe: &Path) -> bool {
     // Its successor may be waiting for the lock: it needn't be seen free.
-    let gone = || !held(profile) || process(registration).is_none();
+    let gone = || matches!(held(profile), Lock::Free) || process(registration).is_none();
+    // A service is ended only while its lock is surely held: a lock file that can't be opened is
+    // not known to be, and nothing is signalled then.
+    let surely_held = || matches!(held(profile), Lock::Held);
     #[cfg(unix)]
     {
         use rustix::process::{Signal, kill_process};
         for signal in [Signal::TERM, Signal::KILL] {
             if gone() {
                 return true;
+            }
+            if !surely_held() {
+                return false;
             }
             // One that heard the first may have taken its registration away already.
             let its_own = read_file(profile).is_ok_and(|current| current.is_none_or(|current| current.id == registration.id));
@@ -300,6 +345,9 @@ fn end(profile: &Path, registration: &Registration, exe: &Path) -> bool {
         // Windows has one way to end a process, so there is one try.
         if gone() {
             return true;
+        }
+        if !surely_held() {
+            return false;
         }
         let its_own = read_file(profile).is_ok_and(|current| current.is_none_or(|current| current.id == registration.id));
         if !(its_own && runs(registration.pid, exe)) {
@@ -477,25 +525,35 @@ pub(crate) fn address(url: &str) -> Option<SocketAddr> {
     Some(SocketAddr::from(([127, 0, 0, 1], port.parse().ok()?)))
 }
 
+/// What came of one request to the service: it answered, it was sent and didn't, or it was never
+/// sent (it could not connect, or the write failed).
+enum Sent {
+    Answered(u16, Vec<u8>),
+    Unanswered,
+    Unsent,
+}
+
 /// One hand-written HTTP/1.1 request to the service: it is on this computer, so a client
-/// dependency buys nothing. None unless the service answered, at most 64 KiB.
-fn request(address: SocketAddr, secret: &str, method: &str, path: &str) -> Option<(u16, Vec<u8>)> {
-    let mut stream = TcpStream::connect_timeout(&address, Duration::from_millis(300)).ok()?;
-    stream.set_read_timeout(Some(Duration::from_secs(1))).ok()?;
-    stream.set_write_timeout(Some(Duration::from_secs(1))).ok()?;
+/// dependency buys nothing. Answered at most 64 KiB.
+fn request(address: SocketAddr, secret: &str, method: &str, path: &str) -> Sent {
+    let Ok(mut stream) = TcpStream::connect_timeout(&address, Duration::from_millis(300)) else { return Sent::Unsent };
+    if stream.set_read_timeout(Some(Duration::from_secs(1))).is_err() || stream.set_write_timeout(Some(Duration::from_secs(1))).is_err() {
+        return Sent::Unsent;
+    }
     let head = format!(
         "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {secret}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         address.port()
     );
-    stream.write_all(head.as_bytes()).ok()?;
-    let mut response = Vec::new();
-    stream.take(65537).read_to_end(&mut response).ok()?;
-    if response.len() > 65536 {
-        return None;
+    if stream.write_all(head.as_bytes()).is_err() {
+        return Sent::Unsent;
     }
-    let split = response.windows(4).position(|w| w == b"\r\n\r\n")?;
-    let status = std::str::from_utf8(&response[..split]).ok()?.lines().next()?.split(' ').nth(1)?.parse().ok()?;
-    Some((status, response[split + 4..].to_vec()))
+    let mut response = Vec::new();
+    if stream.take(65537).read_to_end(&mut response).is_err() || response.len() > 65536 {
+        return Sent::Unanswered;
+    }
+    let Some(split) = response.windows(4).position(|w| w == b"\r\n\r\n") else { return Sent::Unanswered };
+    let status = std::str::from_utf8(&response[..split]).ok().and_then(|head| head.lines().next()).and_then(|line| line.split(' ').nth(1)).and_then(|status| status.parse().ok());
+    status.map_or(Sent::Unanswered, |status| Sent::Answered(status, response[split + 4..].to_vec()))
 }
 
 /// The three fields of /api/info this module reads; the rest of its answer is not its business.
@@ -509,7 +567,7 @@ struct Info {
 /// /api/info's answer for a registration, authenticated with its secret.
 fn info(registration: &Registration) -> Option<Info> {
     let address = address(&registration.url)?;
-    let (status, body) = request(address, &registration.secret, "GET", "/api/info")?;
+    let Sent::Answered(status, body) = request(address, &registration.secret, "GET", "/api/info") else { return None };
     if status != 200 {
         return None;
     }

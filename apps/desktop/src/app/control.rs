@@ -11,8 +11,8 @@ use super::*;
 use crate::host::Host;
 
 /// The choices the service keeps, by name. One the person never set is absent.
-const KEYS: [&str; 17] = [
-    "appearance", "accent", "text_size", "density", "bundles", "done_after_copy", "notify", "badge", "keep_running", "spellcheck", "signatures", "snippets", "splits", "pinned_labels", "tab", "nav_hidden", "morning_brief",
+const KEYS: [&str; 21] = [
+    "appearance", "theme", "accent", "text_size", "density", "bundles", "done_after_copy", "notify", "badge", "keep_running", "spellcheck", "signatures", "snippets", "splits", "pinned_labels", "tab", "nav_hidden", "morning_brief", "reader", "contact_pictures", "gravatar",
 ];
 /// The built-in inbox tabs a choice can name (a split's tab isn't one of them).
 const TABS: [&str; 3] = ["important", "feed", "other"];
@@ -46,6 +46,7 @@ impl Known {
         let settings = s.mail.settings();
         let mut values = BTreeMap::new();
         values.insert("appearance".to_owned(), json(settings.appearance));
+        values.insert("theme".to_owned(), json(&settings.theme));
         values.insert("accent".to_owned(), json(settings.accent));
         values.insert("text_size".to_owned(), json(settings.text_size));
         values.insert("density".to_owned(), json(s.mail.view().density));
@@ -62,6 +63,9 @@ impl Known {
         values.insert("tab".to_owned(), json(tab(s)));
         values.insert("nav_hidden".to_owned(), json(s.mail.nav_hidden()));
         values.insert("morning_brief".to_owned(), json(settings.morning_brief));
+        values.insert("reader".to_owned(), json(settings.reader));
+        values.insert("contact_pictures".to_owned(), json(settings.contact_pictures));
+        values.insert("gravatar".to_owned(), json(settings.gravatar));
         Known {
             values,
             settings: s.mail.revisions().settings,
@@ -126,7 +130,22 @@ fn apply(s: &mut App, tx: &mut rune::Tx, values: &BTreeMap<String, Value>, held:
         s.send(Event::SetAppearance(v), tx);
         changed = true;
     }
+    // Before the accent: a theme brings its own accent. An accent the service changed too (since
+    // the app last saw it) wins; one it didn't change gives way, and the theme's goes back to it.
+    let mut theme_brought_accent = false;
+    if !holds("theme")
+        && let Some(v) = values.get("theme").and_then(|v| serde_json::from_value::<inbox_core::ThemeId>(v.clone()).ok())
+        && s.mail.settings().theme != v
+    {
+        s.send(Event::SetTheme(v), tx);
+        theme_brought_accent = values.get("accent") == s.control.known.values.get("accent");
+        if theme_brought_accent {
+            s.control.pending.insert("accent".to_owned(), json(s.mail.settings().accent));
+        }
+        changed = true;
+    }
     if !holds("accent")
+        && !theme_brought_accent
         && let Some(v) = values.get("accent").and_then(|v| serde_json::from_value::<inbox_core::Accent>(v.clone()).ok())
         && s.mail.settings().accent != v
     {
@@ -159,6 +178,27 @@ fn apply(s: &mut App, tx: &mut rune::Tx, values: &BTreeMap<String, Value>, held:
         && s.mail.settings().morning_brief != v
     {
         s.send(Event::SetMorningBrief(v), tx);
+        changed = true;
+    }
+    if !holds("reader")
+        && let Some(v) = values.get("reader").and_then(|v| serde_json::from_value::<inbox_core::settings::ReaderStyle>(v.clone()).ok())
+        && s.mail.settings().reader != v
+    {
+        s.send(Event::SetReaderStyle(v), tx);
+        changed = true;
+    }
+    if !holds("contact_pictures")
+        && let Some(v) = values.get("contact_pictures").and_then(Value::as_bool)
+        && s.mail.settings().contact_pictures != v
+    {
+        s.send(Event::SetContactPictures(v), tx);
+        changed = true;
+    }
+    if !holds("gravatar")
+        && let Some(v) = values.get("gravatar").and_then(Value::as_bool)
+        && s.mail.settings().gravatar != v
+    {
+        s.send(Event::SetGravatar(v), tx);
         changed = true;
     }
     if !holds("bundles")

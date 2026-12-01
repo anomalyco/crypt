@@ -33,6 +33,7 @@ pub mod browse;
 pub mod unsub;
 pub mod clean;
 pub mod screen;
+pub mod faces;
 
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
@@ -40,7 +41,7 @@ use std::sync::Arc;
 
 use inbox_core::model as m;
 use inbox_core::views::{Presentation, SectionKind};
-use inbox_core::{Accent, Appearance, Density, LocalClock, MailScope, PresetId, ReaderPosition, Route, Settings, Tab, TextSize, View};
+use inbox_core::{Accent, Appearance, Density, LocalClock, MailScope, PresetId, ReaderPosition, Route, Settings, Tab, TextSize, ThemeId, View};
 use inbox_api::{Answer, ContentState, FailureKind, MailAction, MailReceipt, Count, Delta, Edit, Fault, Key, ListPage, ReaderMessage, ReaderPage, Row, Section, Summary, SyncState, Target, ViewQuery};
 
 use self::commands::Command;
@@ -63,10 +64,17 @@ const WAIT_SAYS: f64 = 0.5;
 /// Rows the first page of a list asks for, then each later page.
 const FIRST_PAGE: usize = 64;
 const PAGE: usize = 100;
-/// Rows kept loaded past the end of what's visible, so scrolling rarely meets an empty row.
+/// Rows kept loaded past the end of what's visible at rest, so scrolling rarely meets an empty row.
 const AHEAD: usize = 64;
-/// Rows held beyond the view on either side before they're let go (scale).
-const KEEP: usize = 160;
+/// Read-ahead once the list has scrolled past its top: far enough ahead of Rune's 2-viewport
+/// overscan that fast wheeling stays off placeholder rows, buffered in batches before bumping
+/// `version` so Rune doesn't rebuild every virtual row key on every 100-row page.
+const SCROLL_AHEAD: usize = 600;
+const PUBLISH_AHEAD: usize = 100;
+const PUBLISH_BATCH: usize = 600;
+/// Rows held beyond the view on either side before they're let go (scale): wide enough to hold
+/// `SCROLL_AHEAD` plus incoming pages without evicting rows just fetched.
+const KEEP: usize = 900;
 /// Reloads for changes during a sync come at most this often (the engine's ask).
 const RELOAD_GAP: f64 = 0.5;
 /// How long an empty list gathers a first download's first rows before it reads them (first_gather),
@@ -479,6 +487,10 @@ pub enum FocusTarget {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
     Save,
+    /// The themes folder in the Finder (themes.rs).
+    ThemesFolder,
+    /// A new theme file from the starter, then picked (themes.rs).
+    NewTheme,
     /// The store repair's notice was read (or there was nothing to say): DismissRepair.
     DismissRepair,
     /// Older mail on a metered or Low Data Mode path anyway, this session, or not.
@@ -612,11 +624,26 @@ pub enum Event {
     SetReader(ReaderPosition),
     SetNavigator(bool),
     SetAppearance(Appearance),
+    /// A theme (a built-in or a person's file), and the accent it comes with.
+    SetTheme(ThemeId),
+    /// Settings › Appearance: the themes folder in the Finder.
+    ThemesFolder,
+    /// Settings › Appearance: a new theme file extending Slate, picked.
+    NewTheme,
     SetAccent(Accent),
     SetTextSize(TextSize),
     SetSpellcheck(bool),
     /// Settings › Inbox: the morning brief's line over the inbox, on or off (off by default).
     SetMorningBrief(bool),
+    /// Settings › Inbox › Conversations: turns or classic.
+    SetReaderStyle(inbox_core::settings::ReaderStyle),
+    /// Settings › Pictures: from Contacts (macOS asks once), from Gravatar.
+    SetContactPictures(bool),
+    SetGravatar(bool),
+    /// Turns: a message as it came, or back to its turn (O, "Show original").
+    TurnOriginal(String),
+    /// Turns: a long turn whole ("Show more").
+    TurnMore(String),
     /// Load remote images in formatted mail automatically (trackers, Spam and suspicious mail
     /// stay blocked).
     SetAutoImages(bool),
@@ -1199,6 +1226,10 @@ pub struct List {
     base: Option<u32>,
     /// The held rows' keys in the virtual list; gaps borrow "pending:N" from a shared table.
     vkeys: Vec<String>,
+    /// One past the last row whose key has been published via `version` to the virtual list.
+    published_end: usize,
+    /// Whether two held slots ever shared a conversation key (forces full `reindex` on `evict`).
+    has_dups: bool,
     /// Headings whose first row the person took out here, by the row now under each: the key the
     /// heading keeps over it, and its words (row -> (key, label)). A heading named by its first
     /// row (or by its newest day, which the engine moves when that row goes) would otherwise come
@@ -1305,6 +1336,8 @@ impl List {
             ordinals: Vec::new(),
             base: Some(p.first_conversation as u32),
             vkeys: Vec::new(),
+            published_end: 0,
+            has_dups: false,
             kept_headings: HashMap::new(),
             aired: Default::default(),
             taken: HashMap::new(),
@@ -1439,10 +1472,47 @@ impl List {
     }
 
     /// Puts a page's rows at row `start`: after the held ones, before them, over them, or, away
-    /// from them, in their place (a jump: the old ones go).
-    fn place(&mut self, start: usize, rows: Vec<Row>, next: Option<String>) {
+    /// from them, in their place (a jump: the old ones go). Returns whether it took the fast
+    /// incremental append path (keys not yet published via `version`).
+    fn place(&mut self, start: usize, rows: Vec<Row>, next: Option<String>) -> bool {
         let n = rows.len();
         let end = self.end();
+        if start == end && self.removed.is_empty() && self.kept_headings.is_empty() {
+            // Appending a page after the held rows only adds new keys and ordinals at the tail
+            // (and refreshes a trailing heading's key); the caller publishes `version` in batches.
+            let old_len = self.held.len();
+            self.held.extend(rows);
+            self.next = next;
+            let room = self.total - self.lo.min(self.total);
+            self.held.truncate(room);
+            let mut can_buffer = true;
+            if old_len > 0 && old_len < self.held.len() && matches!(self.held[old_len - 1], Row::Heading { .. }) {
+                let updated = vkey(&self.held, old_len - 1, &self.kept_headings);
+                if self.vkeys[old_len - 1] != updated {
+                    self.vkeys[old_len - 1] = updated;
+                    if self.lo + old_len - 1 < self.published_end {
+                        can_buffer = false;
+                    }
+                }
+            }
+            let mut ord = self.ordinals.iter().rev().copied().find(|&x| x > 0).unwrap_or_else(|| self.base.unwrap_or(0));
+            let added = self.held.len().saturating_sub(old_len);
+            self.vkeys.reserve(added);
+            self.ordinals.reserve(added);
+            for j in old_len..self.held.len() {
+                self.vkeys.push(vkey(&self.held, j, &self.kept_headings));
+                if let Row::Thread(s) | Row::Member { row: s, .. } = &self.held[j] {
+                    if self.index.insert(s.key.clone(), self.lo + j).is_some() {
+                        self.has_dups = true;
+                    }
+                    ord += 1;
+                    self.ordinals.push(ord);
+                } else {
+                    self.ordinals.push(0);
+                }
+            }
+            return can_buffer;
+        }
         if start == end {
             self.held.extend(rows);
             self.next = next;
@@ -1473,10 +1543,12 @@ impl List {
         let room = self.total - self.lo.min(self.total);
         self.held.truncate(room);
         self.reindex();
+        false
     }
 
     /// Lets go of held rows outside `keep` (the view, its read-ahead and the cursor's
     /// neighbours), so what's held stays the same size whatever the mailbox (scale).
+    /// The caller calls `publish_keys` immediately after.
     fn evict(&mut self, keep: Range<usize>) {
         let end = self.end();
         // Clamped to what's held: a keep range wholly beyond the held rows lets them all go.
@@ -1485,19 +1557,77 @@ impl List {
         if lo == self.lo && hi == end {
             return;
         }
+        if self.has_dups || !self.removed.is_empty() || !self.kept_headings.is_empty() {
+            if lo > self.lo {
+                let gone = lo - self.lo;
+                if let Some(b) = &mut self.base {
+                    *b += self.held[..gone].iter().filter(|r| matches!(r, Row::Thread(_) | Row::Member { .. })).count() as u32;
+                }
+                self.held.drain(..gone);
+                self.lo = lo;
+            }
+            if hi < self.end() {
+                self.held.truncate(hi - self.lo);
+                self.next = None;
+            }
+            self.reindex();
+            return;
+        }
+        // Every held thread key is proven unique in `index`, so drop only the evicted ends rather
+        // than rebuilding every remaining held row's key string and map entry.
         if lo > self.lo {
             let gone = lo - self.lo;
+            let mut threads = 0u32;
+            for (j, r) in self.held[..gone].iter().enumerate() {
+                if let Row::Thread(s) | Row::Member { row: s, .. } = r {
+                    threads += 1;
+                    if self.index.get(&s.key) == Some(&(self.lo + j)) {
+                        self.index.remove(&s.key);
+                    }
+                }
+            }
             if let Some(b) = &mut self.base {
-                *b += self.held[..gone].iter().filter(|r| matches!(r, Row::Thread(_) | Row::Member { .. })).count() as u32;
+                *b += threads;
             }
             self.held.drain(..gone);
+            self.vkeys.drain(..gone);
+            self.ordinals.drain(..gone);
             self.lo = lo;
         }
         if hi < self.end() {
-            self.held.truncate(hi - self.lo);
+            let keep_len = hi - self.lo;
+            for (j, r) in self.held[keep_len..].iter().enumerate() {
+                if let Row::Thread(s) | Row::Member { row: s, .. } = r
+                    && self.index.get(&s.key) == Some(&(self.lo + keep_len + j))
+                {
+                    self.index.remove(&s.key);
+                }
+            }
+            self.held.truncate(keep_len);
+            self.vkeys.truncate(keep_len);
+            self.ordinals.truncate(keep_len);
+            if keep_len > 0 && matches!(self.held[keep_len - 1], Row::Heading { .. }) {
+                self.vkeys[keep_len - 1] = vkey(&self.held, keep_len - 1, &self.kept_headings);
+            }
             self.next = None;
         }
-        self.reindex();
+        self.published_end = self.published_end.clamp(self.lo, self.end());
+    }
+
+    /// One past the last row whose key has been published to the virtual list.
+    pub fn published_end(&self) -> usize {
+        self.published_end
+    }
+
+    /// Publishes buffered appended rows so the virtual list picks up their keys in one pass.
+    fn publish_keys(&mut self) {
+        self.published_end = self.end();
+        self.version = self.version.wrapping_add(1);
+    }
+
+    /// Whether appended pages are held past what `version` last published to the virtual list.
+    fn has_unpublished(&self) -> bool {
+        self.end() > self.published_end
     }
 
     /// Whether the heading with key `key` keeps the air above it at the top of the list.
@@ -1507,6 +1637,9 @@ impl List {
 
     /// Row `i`'s key in the virtual list.
     pub fn vkey(&self, i: usize) -> &str {
+        if i >= self.published_end {
+            return pending_key(i);
+        }
         match i.checked_sub(self.lo).and_then(|j| self.vkeys.get(j)) {
             Some(k) => k.as_str(),
             None => pending_key(i),
@@ -1516,6 +1649,7 @@ impl List {
     fn reindex(&mut self) {
         self.index.clear();
         self.ordinals.clear();
+        self.has_dups = false;
         self.vkeys = (0..self.held.len()).map(|j| vkey(&self.held, j, &self.kept_headings)).collect();
         // A heading left with nothing under it (bare_heading) is drawn as nothing under a key of
         // its own: the heading goes as its last row does, its room held and closed with the row's,
@@ -1531,13 +1665,16 @@ impl List {
         let mut n = self.base.unwrap_or(0);
         for (j, r) in self.held.iter().enumerate() {
             if let Row::Thread(s) | Row::Member { row: s, .. } = r {
-                self.index.insert(s.key.clone(), self.lo + j);
+                if self.index.insert(s.key.clone(), self.lo + j).is_some() {
+                    self.has_dups = true;
+                }
                 n += 1;
                 self.ordinals.push(n);
             } else {
                 self.ordinals.push(0);
             }
         }
+        self.published_end = self.end();
         self.version = self.version.wrapping_add(1);
     }
 
@@ -2364,6 +2501,12 @@ pub struct Mail {
     /// Messages the person folded by key (Enter or O on an open one).
     folded: Vec<String>,
     quoted: Vec<String>,
+    /// Turns: messages shown as they came (O, "Show original"), not as their turn.
+    turn_originals: Vec<String>,
+    /// Turns: long turns shown whole ("Show more").
+    turn_more: Vec<String>,
+    /// Turns: the whole conversation, nothing gathered under "So far" or cut (Shift O).
+    turns_whole: bool,
     /// Messages whose long code the person unfolded ("Show all N lines").
     code_open: Vec<String>,
     /// `quote_holds`'s answers, by message, with what the earlier messages held when asked.
@@ -2797,6 +2940,9 @@ impl Mail {
             expanded: Vec::new(),
             folded: Vec::new(),
             quoted: Vec::new(),
+            turn_originals: Vec::new(),
+            turn_more: Vec::new(),
+            turns_whole: false,
             code_open: Vec::new(),
             quote_checked: std::cell::RefCell::new(HashMap::new()),
             originals: Vec::new(),
@@ -4039,13 +4185,22 @@ impl Mail {
         let m = page.messages.iter().find(|m| m.header.id == message)?;
         let mut parts: Vec<_> = m.header.attachments.iter().filter(|a| !a.inline).collect();
         parts.sort_by_cached_key(|a| files::part_order(&a.id));
+        // What the pressed file's panel is: the system's, which draws the kinds it draws, or
+        // Inbox's own for the rest (files::hand).
+        let panel = m.header.attachments.iter().filter(|a| a.id == part).any(|a| match self.files.state(message, &a.id) {
+            Some(files::State::Ready { path, detected, .. }) => files::hand(&a.name, &a.mime, detected.as_deref(), Some(path), true, false) == files::Hand::Look,
+            _ => false,
+        });
         let mut out = Vec::new();
         let mut at = None;
         for a in parts {
             if let Some(files::State::Ready { path, detected, .. }) = self.files.state(message, &a.id) {
-                // Only what Quick Look draws without loading anything (never web content).
-                if !files::quick_look_ok(&a.name, &a.mime, detected.as_deref(), Some(path)) {
-                    continue;
+                // Only what Quick Look may hold (files::hand): never web content, a shortcut or
+                // Outlook's wrapper; the panel draws what it can, Inbox's own the rest.
+                match files::hand(&a.name, &a.mime, detected.as_deref(), Some(path), true, false) {
+                    files::Hand::Look => {}
+                    files::Hand::Show if !panel => {}
+                    _ => continue,
                 }
                 if a.id == part {
                     at = Some(out.len());
@@ -4330,32 +4485,6 @@ impl Mail {
         let (m, p) = self.file_ask.clone()?;
         let name = self.file_info(&m, &p).map(|(_, f)| f.name).unwrap_or_default();
         Some((m, p, name))
-    }
-    /// An attachment that's web content (HTML, SVG, XML, a web archive, a saved message), by
-    /// its type, name, sniffed type and, when it's here, its first bytes; not a shortcut (those
-    /// save).
-    fn web_file(&self, message: &str, part: &str) -> bool {
-        let Some((_, f)) = self.file_info(message, part) else { return false };
-        if files::shortcut(&f.name, &f.mime) {
-            return false;
-        }
-        let here = match self.files.state(message, part) {
-            Some(files::State::Ready { path, detected, .. }) => Some((path.clone(), detected.clone())),
-            _ => None,
-        };
-        let detected = here.as_ref().and_then(|h| h.1.as_deref());
-        // The name the copy will have too (cleaned: "page.html." is page.html to the system).
-        files::web_like(&f.mime, &f.name, detected, here.as_ref().map(|h| h.0.as_path())) || files::web_like("", &files::copy_name(&f.name, detected), None, None)
-    }
-    /// An attachment that's a page a browser would show (HTML, XHTML, SVG): opening it asks.
-    fn page_file(&self, message: &str, part: &str) -> bool {
-        let Some((_, f)) = self.file_info(message, part) else { return false };
-        let here = match self.files.state(message, part) {
-            Some(files::State::Ready { path, detected, .. }) => Some((path.clone(), detected.clone())),
-            _ => None,
-        };
-        let detected = here.as_ref().and_then(|h| h.1.as_deref());
-        files::page_like(&f.mime, &f.name, detected, here.as_ref().map(|h| h.0.as_path())) || files::page_like("", &files::copy_name(&f.name, detected), None, None)
     }
     /// Message `id`'s long code shows whole: the person chose "Show all N lines", or a find is
     /// open (its matches may be in what folds).
@@ -4899,6 +5028,31 @@ impl Mail {
     pub fn run_shown(&self, first: &str) -> bool {
         self.runs.iter().any(|x| x == first)
     }
+    /// Whether the open conversation reads as turns (parts/thread/turns.rs): Settings ›
+    /// Conversations is Turns, it has two messages or more besides drafts, and every one is from a
+    /// person (no list, bulk or automated mail, nothing filed as a program's). Campaigns,
+    /// newsletters, notifications and single messages read as they always have.
+    pub fn turns(&self) -> bool {
+        if self.settings.reader != inbox_core::settings::ReaderStyle::Turns {
+            return false;
+        }
+        let Some(page) = self.reader.page.as_ref() else { return false };
+        let category = self.summary(&page.key).map(|s| s.facts.category.clone()).unwrap_or_default();
+        let msgs: Vec<&ReaderMessage> = page.messages.iter().filter(|m| !crate::parts::thread::is_draft(self, m)).collect();
+        msgs.len() >= 2 && msgs.iter().all(|m| m.header.automated.is_none() && !machine::automated(&category, m.header.from.address.as_deref()))
+    }
+    /// Turns: whether a message shows as it came (O, "Show original").
+    pub fn turn_original(&self, id: &str) -> bool {
+        self.turn_originals.iter().any(|x| x == id)
+    }
+    /// Turns: whether a long turn shows whole.
+    pub fn turn_more(&self, id: &str) -> bool {
+        self.turn_more.iter().any(|x| x == id)
+    }
+    /// Turns: the whole conversation shown (Shift O).
+    pub fn turns_whole(&self) -> bool {
+        self.turns_whole
+    }
     /// The message the reply being started answers, when the person picked one.
     pub fn reply_parent(&self) -> Option<&str> {
         self.reply_to.as_deref()
@@ -5198,6 +5352,10 @@ impl Mail {
     pub fn middle_in_sight(&self) -> Option<Item> {
         (usize::midpoint(self.visible.start, self.visible.end)..self.visible.end).find_map(|i| self.list.row(i).and_then(row_item))
     }
+    pub fn hover_at(&self) -> Option<[f32; 2]> {
+        self.hover_at
+    }
+
     pub fn set_visible(&mut self, range: Range<usize>) {
         // A jump of more than two screens at once (the scroll bar dragged, a fling, End): the
         // date bubble shows while it goes on, and a second after.
@@ -5206,6 +5364,9 @@ impl Mail {
             self.bubble_until = self.last_now + 1.0;
         }
         self.visible = range;
+        if self.list.has_unpublished() && self.list.published_end() < self.visible.end + PUBLISH_AHEAD {
+            self.evict_and_publish();
+        }
         if self.missing().is_some() {
             self.want_more = true;
         }
@@ -5225,7 +5386,8 @@ impl Mail {
         if total == 0 {
             return None;
         }
-        let need = self.visible.start.saturating_sub(AHEAD)..(self.visible.end + AHEAD).min(total);
+        let ahead = if self.visible.start > 0 { SCROLL_AHEAD } else { AHEAD };
+        let need = self.visible.start.saturating_sub(ahead)..(self.visible.end + ahead).min(total);
         if need.start >= need.end {
             return None;
         }
@@ -5243,22 +5405,24 @@ impl Mail {
         Some((need.start, (need.end - need.start).clamp(1, 2 * PAGE)))
     }
 
-    /// Lets go of rows far from the view (not while every page is being picked).
-    fn evict(&mut self) {
-        if (self.pick_all && !self.one_action()) || self.hold_all || self.list.total() == 0 {
-            return;
+    /// Lets go of rows far from the view (not while every page is being picked) and publishes
+    /// the current held rows to the virtual list in a single `version` bump.
+    fn evict_and_publish(&mut self) {
+        if !((self.pick_all && !self.one_action()) || self.hold_all || self.list.total() == 0) {
+            let mut keep = self.visible.start.saturating_sub(KEEP)..self.visible.end + KEEP;
+            if let Some(at) = self.cursor().and_then(|c| self.list.position(&c)) {
+                keep = keep.start.min(at.saturating_sub(32))..keep.end.max(at + 32);
+            }
+            let had = (self.list.lo(), self.list.end());
+            self.list.evict(keep);
+            // Rows taken out here and not yet answered are counted against the held range; once
+            // that range moves they'd skew the offsets, so the window is read again (review 11).
+            if had != (self.list.lo(), self.list.end()) && !self.list.removed.is_empty() {
+                self.schedule_reload();
+            }
         }
-        let mut keep = self.visible.start.saturating_sub(KEEP)..self.visible.end + KEEP;
-        if let Some(at) = self.cursor().and_then(|c| self.list.position(&c)) {
-            keep = keep.start.min(at.saturating_sub(32))..keep.end.max(at + 32);
-        }
-        let had = (self.list.lo(), self.list.end());
-        self.list.evict(keep);
-        // Rows taken out here and not yet answered are counted against the held range; once
-        // that range moves they'd skew the offsets, so the window is read again (review 11).
-        if had != (self.list.lo(), self.list.end()) && !self.list.removed.is_empty() {
-            self.schedule_reload();
-        }
+        self.list.publish_keys();
+        self.revs.list += 1;
     }
 
     /// Whether "everything in this mailbox" can be one engine action: an account's (not the
@@ -5581,10 +5745,18 @@ impl Mail {
         if let Some(page) = self.reader.page.as_ref() {
             let mut peeks = Vec::new();
             let online = !self.unreachable(&page.key.account) && !self.is_demo(&page.key.account);
+            // Turns show the photos people send as photos: fetched by themselves where the app
+            // already fetches ahead (not on a metered connection), and the demo's from its own
+            // source.
+            let turns = self.turns();
+            let photos = turns && (self.is_demo(&page.key.account) || (online && self.fetch_ahead(&page.key.account)));
             for (n, m) in page.messages.iter().enumerate() {
                 if self.shows_in_full(page, n) {
                     let worth = |a: &inbox_api::Header| a.attachments.iter().filter(|a| !a.inline && (a.cached || (online && a.downloadable && a.size <= files::FACTS_MAX && files::special(&a.mime, &a.name) != files::Special::Other))).map(|a| (m.header.id.clone(), a.id.clone())).collect::<Vec<_>>();
                     peeks.extend(worth(&m.header));
+                }
+                if turns {
+                    peeks.extend(crate::parts::thread::turns::photos(m).into_iter().filter(|a| a.cached || (photos && a.downloadable && a.size <= files::PHOTO_MAX)).map(|a| (m.header.id.clone(), a.id.clone())));
                 }
             }
             let key = page.key.clone();
@@ -5757,6 +5929,7 @@ impl Mail {
         let mut now: HashMap<String, Vec<String>> = HashMap::new();
         for i in self.rows_window.clone() {
             if let Some(Row::Thread(s) | Row::Member { row: s, .. }) = self.list.row(i)
+                && s.facts.preview.is_empty()
                 && self.dir.account(&s.key.account).is_some_and(|a| !matches!(a.info.kind.as_str(), "google" | "synthetic"))
             {
                 let ids = now.entry(s.key.account.clone()).or_default();
@@ -6738,33 +6911,39 @@ impl Mail {
                 if let Some((path, detected, look)) = self.files.answer(a, result) {
                     // The whole text of a message shown only in part has no file name of its own.
                     let name = self.file_info(&at.message, &at.part).map(|(_, f)| f.name).unwrap_or_else(|| "message.txt".to_owned());
-                    // Downloaded, its bytes known: web content opens nothing from Space (the row
-                    // says where it would open) and asks before it opens.
-                    // Judged on the answer's own facts too (its bytes, the name its copy gets),
-                    // so it holds when the person has gone on to another conversation; and a
-                    // file whose conversation isn't open any more opens nothing at all.
+                    // The reader's one decision (files::hand), judged on the answer's own facts
+                    // too (its bytes, the name its copy gets), so it holds when the person has
+                    // gone on to another conversation; and a file whose conversation isn't open
+                    // any more opens nothing at all.
                     let info = self.file_info(&at.message, &at.part).map(|(_, f)| f);
-                    let copy = files::copy_name(&name, detected.as_deref());
-                    let web = self.web_file(&at.message, &at.part) || files::web_like("", &copy, detected.as_deref(), Some(&path));
-                    let page = self.page_file(&at.message, &at.part) || files::page_like("", &copy, detected.as_deref(), Some(&path));
                     let trusted = self.file_trusted.contains(&(at.message.clone(), at.part.clone()));
-                    let shortcut = info.as_ref().is_some_and(|f| files::shortcut(&f.name, &f.mime));
+                    let hand = info.as_ref().map(|f| files::hand(&f.name, &f.mime, detected.as_deref(), Some(&path), look, trusted));
                     // Gone on (the file's conversation isn't the reader's any more): nothing opens
                     // behind the person's back. The whole text of a message is no attachment.
                     let here = self.reader.page.as_ref().is_some_and(|p| p.messages.iter().any(|m| m.header.id == at.message));
                     if !here {
                         // One the attachment browser asked for (browse.rs).
-                        fx.extend(self.browse_landed(&at, path, detected, look));
+                        fx.extend(self.browse_landed(&at, path, detected, look, now));
                     } else if cfg!(target_arch = "wasm32") {
                         fx.push(Effect::OpenFile { path, name, detected });
-                    } else if look && (web || shortcut) {
-                        self.file_note = Some((at.message.clone(), at.part.clone()));
-                    } else if look {
-                        fx.push(self.quick_look(&at.message, &at.part).unwrap_or(Effect::OpenFile { path, name, detected }));
-                    } else if page && !trusted {
-                        self.file_ask = Some((at.message.clone(), at.part.clone()));
                     } else {
-                        fx.push(Effect::OpenFile { path, name, detected });
+                        match hand {
+                            // Web content and shortcuts open nothing from Space (the row says
+                            // where it would open).
+                            Some(files::Hand::Nothing) => self.file_note = Some((at.message.clone(), at.part.clone())),
+                            // Quick Look: the panel's, or Inbox's own preview for a kind it
+                            // wouldn't draw.
+                            Some(files::Hand::Look) | Some(files::Hand::Show) => {
+                                if let Some(e) = self.quick_look(&at.message, &at.part) {
+                                    fx.push(e);
+                                }
+                            }
+                            // A shortcut (or Outlook's wrapper) is saved, never opened.
+                            Some(files::Hand::Save) => fx.push(Effect::SaveDialog { message: at.message.clone(), part: at.part.clone(), name: files::safe_file_name(&name) }),
+                            // A page asks first, once per file.
+                            Some(files::Hand::Ask) => self.file_ask = Some((at.message.clone(), at.part.clone())),
+                            _ => fx.push(Effect::OpenFile { path, name, detected }),
+                        }
                     }
                 }
                 self.revs.reader += 1;
@@ -7503,7 +7682,7 @@ impl Mail {
                     return;
                 }
                 let start = self.list.local_index(at);
-                self.list.place(start, page.rows, page.next);
+                let buffered = self.list.place(start, page.rows, page.next);
                 // What the person changed here and the engine hasn't answered yet holds on the
                 // new rows too.
                 for e in &self.local {
@@ -7511,8 +7690,17 @@ impl Mail {
                 }
                 // So does a read an Open made in the engine, from a page read before it.
                 mark_open_reads(&mut self.list, page.revision, &self.open_reads, &self.local);
-                self.evict();
-                self.revs.list += 1;
+                // Buffer appended pages fetched well ahead of the viewport so Rune doesn't rebuild
+                // every virtual row key on each 100-row page; flush before overscan reaches them.
+                let flush = !buffered
+                    || self.pick_all
+                    || self.hold_all
+                    || self.list.published_end() < self.visible.end + PUBLISH_AHEAD
+                    || self.list.end() >= self.list.total()
+                    || self.list.end().saturating_sub(self.list.published_end()) >= PUBLISH_BATCH;
+                if flush {
+                    self.evict_and_publish();
+                }
                 if self.missing().is_some() {
                     self.want_more = true;
                 }
@@ -7640,6 +7828,7 @@ impl Mail {
             let above = old_items.iter().position(|i| i == c).and_then(|i| i.checked_sub(1)).map(|i| &old_items[i]);
             matches!((above.and_then(|a| list.position(a)), list.position(c)), (Some(a), Some(c)) if c < a)
         });
+        list.published_end = list.end();
         list.version = self.list.version.wrapping_add(1);
         self.list = list;
         self.turn_page();
@@ -8065,8 +8254,10 @@ impl Mail {
     /// newest, and any the person unfolded.
     fn want_bodies(&mut self) {
         let Some(page) = &self.reader.page else { return };
+        // Turns show every message's own words: the last thirty's text comes.
+        let every = self.turns();
         let wanted: Vec<(Key, String)> = (0..page.messages.len())
-            .filter(|&i| self.shows_in_full(page, i))
+            .filter(|&i| self.shows_in_full(page, i) || (every && i + 30 >= page.messages.len()))
             .map(|i| &page.messages[i])
             .filter(|m| m.content == ContentState::NotLoaded && m.header.fetchable && !self.hydrate_failed.contains_key(&m.header.id))
             .map(|m| (page.key.clone(), m.header.id.clone()))
@@ -8786,6 +8977,13 @@ impl Mail {
                 self.settings.appearance = a;
                 self.look_changed(&mut fx);
             }
+            Event::SetTheme(t) => {
+                let accent = crate::themes::accent_of(&t);
+                self.settings.set_theme(t, accent);
+                self.look_changed(&mut fx);
+            }
+            Event::ThemesFolder => fx.push(Effect::ThemesFolder),
+            Event::NewTheme => fx.push(Effect::NewTheme),
             Event::SetAccent(a) => {
                 self.settings.accent = a;
                 self.look_changed(&mut fx);
@@ -8797,6 +8995,37 @@ impl Mail {
             Event::SetSpellcheck(on) => {
                 self.settings.spellcheck = on;
                 self.look_changed(&mut fx);
+            }
+            Event::SetReaderStyle(style) => {
+                self.settings.reader = style;
+                self.revs.reader += 1;
+                self.want_bodies();
+                self.look_changed(&mut fx);
+            }
+            Event::SetContactPictures(on) => {
+                self.settings.contact_pictures = on;
+                if on {
+                    faces::ask_contacts();
+                }
+                self.revs.reader += 1;
+                self.look_changed(&mut fx);
+            }
+            Event::SetGravatar(on) => {
+                self.settings.gravatar = on;
+                self.revs.reader += 1;
+                self.look_changed(&mut fx);
+            }
+            Event::TurnOriginal(id) => {
+                toggle(&mut self.turn_originals, id.clone());
+                self.revs.reader += 1;
+                self.want_bodies();
+                fx.push(Effect::FocusMessage(id));
+            }
+            Event::TurnMore(id) => {
+                if !self.turn_more.contains(&id) {
+                    self.turn_more.push(id);
+                    self.revs.reader += 1;
+                }
             }
             Event::SetMorningBrief(on) => {
                 self.settings.morning_brief = on;
@@ -9456,6 +9685,22 @@ impl Mail {
                     self.reader.at = Some(id);
                 }
             }
+            // Turns: O shows the message the keys are on as it came, or back as its turn.
+            Event::ToggleAt if self.turns() => {
+                if let Some(id) = self.message_at().map(|m| m.header.id.clone()) {
+                    toggle(&mut self.turn_originals, id.clone());
+                    self.revs.reader += 1;
+                    self.want_bodies();
+                    fx.push(Effect::FocusMessage(id));
+                }
+            }
+            // Turns: Shift O shows the whole conversation, nothing under "So far" or cut.
+            Event::ToggleAll if self.turns() => {
+                self.set_overlay(Overlay::None);
+                self.turns_whole = !self.turns_whole;
+                self.revs.reader += 1;
+                self.want_bodies();
+            }
             Event::ToggleAt => {
                 if let Some(id) = self.message_at().map(|m| m.header.id.clone()) {
                     // An open message folds (even the newest or an unread one); a folded one opens.
@@ -9736,57 +9981,62 @@ impl Mail {
             Event::OpenFile(message, part) | Event::QuickLook(message, part) if cfg!(target_arch = "wasm32") => {
                 fx.extend(self.step(Event::SaveFile(message, part), now));
             }
-            Event::OpenFile(message, part) if self.page_file(&message, &part) && !self.file_trusted.contains(&(message.clone(), part.clone())) => {
-                // An attached web page or drawing asks first, once per file.
-                self.file_note = None;
-                self.file_ask = Some((message, part));
-                self.revs.reader += 1;
-            }
             Event::OpenFile(message, part) => {
                 self.file_note = None;
-                // An internet shortcut follows its address in any scheme when opened, and Outlook's
-                // winmail.dat opens in nothing: Save instead.
-                if let Some((_, f)) = self.file_info(&message, &part).filter(|(_, f)| f.downloadable && (files::shortcut(&f.name, &f.mime) || files::outlook_wrapper(&f.name, &f.mime))) {
-                    fx.push(Effect::SaveDialog { message, part, name: files::safe_file_name(&f.name) });
-                    return fx;
-                }
-                if let Some((key, f)) = self.file_info(&message, &part).filter(|(_, f)| f.downloadable) {
-                    match self.files.state(&message, &part) {
-                        Some(files::State::Ready { path, detected, .. }) => fx.push(Effect::OpenFile { path: path.clone(), name: f.name, detected: detected.clone().or(Some(f.mime)) }),
-                        _ => self.files.want(&key, files::Part { message, part }, files::Want::Open),
+                if let Some((key, f)) = self.file_info(&message, &part) {
+                    let ready = match self.files.state(&message, &part) {
+                        Some(files::State::Ready { path, detected, .. }) => Some((path.clone(), detected.clone().or(Some(f.mime.clone())))),
+                        _ => None,
+                    };
+                    // The one decision, with the file's bytes when they're here (files::hand).
+                    let hand = files::hand(&f.name, &f.mime, ready.as_ref().and_then(|(_, d)| d.as_deref()), ready.as_ref().map(|(p, _)| p.as_path()), false, self.file_trusted.contains(&(message.clone(), part.clone())));
+                    if matches!(hand, files::Hand::Ask) {
+                        // An attached web page or drawing asks first, once per file.
+                        self.file_ask = Some((message, part));
+                    } else if f.downloadable {
+                        // An internet shortcut follows its address in any scheme when opened,
+                        // and Outlook's winmail.dat opens in nothing: Save instead.
+                        if matches!(hand, files::Hand::Save) {
+                            fx.push(Effect::SaveDialog { message, part, name: files::safe_file_name(&f.name) });
+                        } else {
+                            match ready {
+                                Some((path, detected)) => fx.push(Effect::OpenFile { path, name: f.name, detected }),
+                                None => self.files.want(&key, files::Part { message, part }, files::Want::Open),
+                            }
+                        }
                     }
                     self.revs.reader += 1;
                 }
             }
             Event::QuickLook(message, part) => {
-                // Web content (HTML, SVG, XML, a web archive, a saved message, a shortcut): the
-                // file's own action, as before Quick Look; it never reaches the panel.
-                let web = self.file_info(&message, &part).is_some_and(|(_, f)| {
-                    let here = match self.files.state(&message, &part) {
+                if let Some((key, f)) = self.file_info(&message, &part) {
+                    let ready = match self.files.state(&message, &part) {
                         Some(files::State::Ready { path, detected, .. }) => Some((path.clone(), detected.clone())),
                         _ => None,
                     };
-                    !files::quick_look_ok(&f.name, &f.mime, here.as_ref().and_then(|h| h.1.as_deref()), here.as_ref().map(|h| h.0.as_path()))
-                });
-                if web {
-                    // Web content (and a shortcut) opens nothing on Space: the row says where
-                    // it would open; a press or Return opens it, after asking (6: an attached
-                    // page is the oldest phishing carrier, a sign-in look-alike from disk).
-                    let shortcut = self.file_info(&message, &part).is_some_and(|(_, f)| files::shortcut(&f.name, &f.mime));
-                    if shortcut || self.web_file(&message, &part) {
-                        self.file_note = Some((message, part));
-                        self.revs.reader += 1;
-                        return fx;
+                    // The one decision, with the file's bytes when they're here (files::hand):
+                    // web content and a shortcut open nothing from Space; what the panel wouldn't
+                    // draw shows in Inbox's own preview.
+                    let hand = files::hand(&f.name, &f.mime, ready.as_ref().and_then(|(_, d)| d.as_deref()), ready.as_ref().map(|(p, _)| p.as_path()), true, false);
+                    match hand {
+                        files::Hand::Nothing => {
+                            // The row says where it would open; a press or Return opens it, after
+                            // asking (6: an attached page is the oldest phishing carrier, a sign-in
+                            // look-alike from disk).
+                            self.file_note = Some((message, part));
+                            self.revs.reader += 1;
+                        }
+                        // Outlook's wrapper: Space saves it, as Return does (it never previews).
+                        files::Hand::Save if f.downloadable => fx.push(Effect::SaveDialog { message, part, name: files::safe_file_name(&f.name) }),
+                        _ if f.downloadable => {
+                            match self.quick_look(&message, &part) {
+                                Some(e) => fx.push(e),
+                                None => self.files.want(&key, files::Part { message, part }, files::Want::Look),
+                            }
+                            self.revs.reader += 1;
+                        }
+                        _ => {}
                     }
-                    fx.extend(self.step(Event::OpenFile(message, part), now));
-                    return fx;
-                }
-                if let Some((key, _)) = self.file_info(&message, &part).filter(|(_, f)| f.downloadable) {
-                    match self.quick_look(&message, &part) {
-                        Some(e) => fx.push(e),
-                        None => self.files.want(&key, files::Part { message, part }, files::Want::Look),
-                    }
-                    self.revs.reader += 1;
                 }
             }
             Event::SaveFile(message, part) if cfg!(target_arch = "wasm32") => {
@@ -10439,6 +10689,9 @@ impl Mail {
             self.expanded.clear();
             self.folded.clear();
             self.quoted.clear();
+            self.turn_originals.clear();
+            self.turn_more.clear();
+            self.turns_whole = false;
             self.code_open.clear();
             self.file_note = None;
             self.file_ask = None;

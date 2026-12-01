@@ -140,7 +140,7 @@ pub fn fresh_code(mail: &Mail, t: &Summary) -> Option<String> {
         return None;
     }
     // Past the time the mail itself gives ("expires in 10 minutes"): no longer shown as fresh.
-    if let Some(s) = super::signin::of_row(t)
+    if let Some(s) = mail.classify_signin(t)
         && s.stated
         && mail.clock().now_ms >= s.ends
     {

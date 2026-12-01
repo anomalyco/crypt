@@ -25,6 +25,7 @@ mod messages;
 mod native_controls;
 mod preference_controls;
 mod setup_controls;
+mod theme_controls;
 pub mod clients;
 mod hooks;
 pub mod mcp;

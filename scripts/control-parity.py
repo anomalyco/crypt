@@ -73,13 +73,15 @@ def compare(tool, field, schema, offered):
 # Map displayed words to wire values, never a second list of what is offered.
 # Both directions matter: a new UI group or a removed option must fail this check.
 groups_in_ui = settings_choices()
-labels = {"New mail": "notify", "Dock badge": "badge", "Mode": "appearance", "Accent": "accent",
+labels = {"New mail": "notify", "Dock badge": "badge", "Mode": "appearance", "Theme": "theme", "Accent": "accent",
           "Density": "density", "Text size": "text_size", "Bundles": "bundles", "Sign-in codes": "done_after_copy",
-          "Morning brief": "morning_brief"}
+          "Morning brief": "morning_brief", "Conversations": "reader",
+          "From Contacts": "contact_pictures", "From Gravatar": "gravatar"}
 translations = {"notify": {"All mail": "All", "People": "People", "Off": "Off"},
                 "text_size": {"90%": "smaller", "100%": "default", "110%": "larger", "125%": "largest"},
                 "done_after_copy": {"Keep": False, "Done once copied": True},
                 "morning_brief": {"Off": False, "On": True},
+                "contact_pictures": {"Off": False, "On": True}, "gravatar": {"Off": False, "On": True},
                 "bundles": {"Off": False, "On": True}, "open_at_login": {"Off": False, "On": True}}
 if "Open at login" in groups_in_ui:  # hidden when the OS doesn't offer a login item
     labels["Open at login"] = "open_at_login"
@@ -92,7 +94,18 @@ for label, key in labels.items():
                for v in groups_in_ui[label]]
     field = "enabled" if key == "open_at_login" else "value"
     name = "set_" + key
-    compare(name, field, tools[name]["inputSchema"]["properties"][field], offered)
+    schema = tools[name]["inputSchema"]["properties"][field]
+    if key == "theme":
+        # Themes are open-ended ids (user theme files), so the schema names the built-ins as
+        # examples and every id must fit its pattern.
+        examples = schema.get("examples", [])
+        if set(examples) != set(offered) or len(examples) != len(offered):
+            raise ValueError(f"{name}.{field}: Settings offers {offered}; control examples {examples}")
+        bad = [v for v in offered if not re.fullmatch(schema["pattern"], v)]
+        assert not bad, f"{name}.{field}: {bad} don't match {schema['pattern']}"
+        checks[f"{name}.{field}"] = offered
+        continue
+    compare(name, field, schema, offered)
 
 
 # Secondary sheets populate popup menus on demand. Compare their actual option providers
@@ -166,7 +179,7 @@ def row(area,ui,commands,why=""):
 def choices(area,items):
     for label,key in items:
         row(area,label,"get_"+key+" set_"+key)
-choices("Settings",[("Notification scope","notify"),("Dock badge","badge"),("Keep service running","keep_running"),("Composer spellcheck","spellcheck"),("Appearance mode","appearance"),("Accent","accent"),("Text size","text_size"),("Done after copying a code","done_after_copy"),("Saved snippets","snippets"),("Signatures per address","signatures")])
+choices("Settings",[("Notification scope","notify"),("Dock badge","badge"),("Keep service running","keep_running"),("Composer spellcheck","spellcheck"),("Appearance mode","appearance"),("Theme","theme"),("Accent","accent"),("Text size","text_size"),("Done after copying a code","done_after_copy"),("Saved snippets","snippets"),("Signatures per address","signatures")])
 for label,cmd in [
  ("System notification and mail-link status","get_system_settings"),("Open at login","set_open_at_login"),("Request default mail app","request_default_mail_app"),("Reset appearance","reset_appearance"),
  ("Trusted image senders and domains","list_image_senders allow_images forbid_images"),("Blocked senders","list_quiet block_sender unblock_sender"),("Default send-from","account_state set_default_from"),("Identity status and refresh","account_state refresh_identities"),("Rules and run history","list_rules"),("Create, edit, enable or disable rule","put_rule"),("Preview rule","dry_run_rule"),("Apply rule to existing mail","run_rule"),("Undo rule run","undo_rule_run"),("Delete rule","delete_rule"),("Parse a rule sentence","parse_rule"),

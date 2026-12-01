@@ -117,7 +117,7 @@ pub(super) fn commands() -> Vec<Spec> {
         Spec {
             group: "Accounts",
             name: "add_imap_account",
-            description: "Adds an IMAP account, checking its incoming server before keeping it; nothing is added if the sign-in fails. The password is kept in Crypt's own credential store. Google and Microsoft accounts are added with add_account.",
+            description: "Adds an IMAP account, checking its incoming server before keeping it; nothing is added if the sign-in fails. The password is kept in Crypt's own credential store. New Gmail and Google Workspace accounts come here too, with an app password (imap.gmail.com, port 993, Implicit); Microsoft accounts are added with add_account.",
             tier: Tier::Manage,
             confirm: false,
             schema: object(json!({

@@ -29,16 +29,24 @@ pub fn run(profile: &Path, c: &[&str]) -> Result<()> {
                 println!("running pid={} url={} version={:?} protocol={}", r.pid, r.url, word(&info, "version"), info.get("protocol").and_then(Value::as_u64).unwrap_or(0));
                 print_remote(&call(profile, "GET", "/api/remote", None)?);
             }
-            Err(CallError::NotRunning) => println!("not running"),
+            Err(CallError::NotRunning) => match registration::unanswered(profile) {
+                registration::Unanswered::NotAnswering(pid) => println!("not answering pid={}", pid),
+                registration::Unanswered::Unknown(pid) => println!("unknown pid={}", pid),
+                registration::Unanswered::None => println!("not running"),
+            },
             Err(e) => return Err(e.into()),
         },
-        ["service", "stop"] => match owner(profile).and(registration::read(profile)) {
+        ["service", "stop"] => match registration::read(profile) {
             Some(r) => {
                 // Not the program the service runs: one that is hung is the app's to end.
                 registration::stop(profile, &r, None)?;
                 println!("stopped pid={}", r.pid);
             }
-            None => println!("not running"),
+            None => match registration::unanswered(profile) {
+                // A port the lock doesn't vouch for is not asked anything.
+                registration::Unanswered::Unknown(_) => return Err("the service's lock can't be read".into()),
+                registration::Unanswered::NotAnswering(_) | registration::Unanswered::None => println!("not running"),
+            },
         },
         ["service", "hosts", change @ ..] => {
             let hosts = |v: &Value| -> Vec<String> { v.get("hosts").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect() };

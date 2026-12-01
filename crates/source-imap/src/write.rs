@@ -241,23 +241,26 @@ impl Imap {
             st.wire.command(cmd).await?
         };
         let (uv, uid) = reply.codes.iter().find_map(|c| if let Code::AppendUid { uid_validity, uid } = c { Some((uid_validity.get(), uid.get())) } else { None }).ok_or(Error::Uncertain)?;
-        let entry = format!("{key}:{uv}:{uid}");
-        if let Some(p) = previous.filter(|p| p.entry != entry) {
+        let copy = self.copy_identity(&mut self.state.lock().await.wire,key,uv,uid).await?;
+        if let Some(p) = previous.filter(|p| p.entry != copy.entry) {
             match self.remove_draft(&p.entry).await {
                 Ok(()) | Err(Error::Gone) => {}
                 Err(e) => return Err(e),
             }
         }
-        Ok(s::DraftCopy { server: entry.clone(), entry })
+        Ok(copy)
     }
     /// The copy last written: still in Drafts (Same), else in Sent by its Message-ID (Sent),
     /// else Gone. (Another client's edit replaces the message, so it reads as Gone here.)
     pub(super) async fn check_draft_copy(&self, copy: &s::DraftCopy, mid: &str) -> Result<s::DraftCheck> {
-        let (folder, g, uid) = self.locate(&copy.entry)?;
         let mut st = self.state.lock().await;
-        let (now, _) = st.wire.examine(&folder.name).await?;
-        if now == g && !st.wire.search_uids(&format!("UID SEARCH UID {uid}")).await?.is_empty() {
-            return Ok(s::DraftCheck::Same { entry: copy.entry.clone() });
+        match self.draft_address(&mut st.wire,&copy.entry).await {
+            Ok((folder,g,uid)) if st.wire.examine(&folder.name).await?.0 == g
+                && !st.wire.search_uids(&format!("UID SEARCH UID {uid}")).await?.is_empty() => {
+                return Ok(s::DraftCheck::Same { entry: copy.entry.clone() });
+            }
+            Ok(_) | Err(Error::Gone) => {}
+            Err(e) => return Err(e),
         }
         let id = mid.trim_matches(['<', '>']);
         if !id.is_empty() && !id.contains(['"', '\\', '\r', '\n'])
@@ -283,10 +286,10 @@ impl Imap {
         let (key, f) = self.folders.iter().find(|(_, f)| f.role == s::Role::Drafts).ok_or(Error::Unsupported)?;
         let mut st = self.state.lock().await;
         let (uv, _) = st.wire.examine(&f.name).await?;
-        Ok(st.wire.search_uids(&query).await?.into_iter().max().map(|uid| {
-            let entry = format!("{key}:{uv}:{uid}");
-            s::DraftCopy { server: entry.clone(), entry }
-        }))
+        match st.wire.search_uids(&query).await?.into_iter().max() {
+            Some(uid) => Ok(Some(self.copy_identity(&mut st.wire,key,uv,uid).await?)),
+            None => Ok(None),
+        }
     }
     /// Flag one message deleted and expunge only it (UID EXPUNGE). Without UIDPLUS a plain
     /// EXPUNGE could remove other messages someone else flagged, so it is refused.
@@ -294,8 +297,8 @@ impl Imap {
         if !self.writes || !self.caps.iter().any(|s| s == "UIDPLUS") {
             return Err(Error::Unsupported);
         }
-        let (folder, g, uid) = self.locate(key)?;
         let mut st = self.state.lock().await;
+        let (folder, g, uid) = self.draft_address(&mut st.wire,key).await?;
         let r = select(&mut st.wire, folder).await?;
         if generation(&r)? != g {
             // The folder was recreated: its UIDs mean other messages now.
@@ -470,10 +473,51 @@ impl Imap {
             }).collect(),
         })
     }
+    // A stable message can change physical UIDs between the two halves (e.g. leaving
+    // Trash). Resolve it afresh for each STORE. Add/remove only the journal's labels:
+    // replacing the complete label list would overwrite concurrent work on other labels.
+    async fn gmail_apply(&self, op: &s::BoundOperation) -> Result<s::ApplyReport> {
+        let mut st = self.state.lock().await;
+        let mut targets = Vec::new();
+        for t in &op.targets {
+            let id = self.gmail_id(&t.key).ok_or(Error::Unsupported)?;
+            let mut patches = [Vec::new(), Vec::new()];
+            for patch in op.memberships.iter().filter(|p| p.entry == t.key) {
+                let f = self.folders.get(&patch.collection).ok_or(Error::Gone)?;
+                if let Some(label) = f.gmail_label() {
+                    patches[usize::from(patch.desired)].push(label.to_owned());
+                }
+            }
+            let flag = match op.action {
+                s::Action::SetRead(v) => Some((Flag::Seen, v)),
+                s::Action::SetStar(v) => Some((Flag::Flagged, v)),
+                s::Action::AddMembership(_) | s::Action::RemoveMembership(_) => None,
+                _ => return Err(Error::Unsupported),
+            };
+            for add in [true, false] {
+                let labels = &patches[usize::from(add)];
+                if labels.is_empty() && (flag.is_none() || !add) { continue }
+                let (_,f,g,u) = self.gmail_address(&mut st.wire,id,None).await?;
+                let reply = select(&mut st.wire,f).await?;
+                if generation(&reply)? != g { return Err(Error::InvalidCheckpoint) }
+                if !writable(&reply) { return Err(Error::Unsupported) }
+                if let Some((ref flag, on)) = flag {
+                    if !permanent(&reply,flag) { return Err(Error::Unsupported) }
+                    st.wire.command(CommandBody::store(u, if on { StoreType::Add } else { StoreType::Remove },
+                        StoreResponse::Silent, vec![flag.clone()], true).map_err(|_| Error::Protocol)?).await?;
+                    break;
+                }
+                st.wire.gmail_store(u,add,labels).await?;
+            }
+            targets.push(s::TargetResult { key: t.key.clone(), outcome: s::Outcome::Changed,replacement:None });
+        }
+        Ok(s::ApplyReport { targets })
+    }
     pub(super) async fn apply_bound(&self, op: s::BoundOperation) -> Result<s::ApplyReport> {
         if !self.writes {
             return Err(Error::Unsupported);
         }
+        if self.gmail() { return self.gmail_apply(&op).await; }
         // Round 12: a move of one message too goes the set's way (MOVE, or a COPY confirmed by
         // COPYUID before its source goes, where MOVE is missing; was refused without MOVE).
         if op.targets.len() > 1 || matches!(op.action, s::Action::Move { .. }) {

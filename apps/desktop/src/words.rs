@@ -71,6 +71,10 @@ pub const THIS_COMPUTER_CAP: &str = "Your Mac";
 #[cfg(all(not(target_os = "macos"), not(target_arch = "wasm32")))]
 pub const THIS_COMPUTER_CAP: &str = "This computer";
 
+/// Settings › Appearance and ⌘K: the folder a person's theme files are in, and a new one to start from.
+pub const THEMES_FOLDER: &str = "Open themes folder";
+pub const NEW_THEME: &str = "Copy Slate as a new theme";
+
 /// An account's trouble in a line: what's wrong, since when, and when the next try is.
 /// "Offline since 9:40 PM" (only when the Mac's network is gone), "Can't reach Gmail since
 /// 9:40 PM" (the network is up, the server refuses or doesn't answer: the engine's
@@ -255,6 +259,7 @@ pub const DISK_FULL_TITLE: &str = "Your Mac's disk is full.";
 pub const DISK_FULL_TITLE: &str = "Your disk is full.";
 pub const NOT_WRITABLE_TITLE: &str = "Crypt can't save to its folder.";
 pub const CHECKING_MAIL: &str = "Checking your mail…";
+pub const UPDATING_MAIL: &str = "Updating your mail…";
 pub const CHECKING_MAIL_DETAIL: &str = concat!("Crypt found a problem with the mail on ", mac!(), " and is checking it. Your mail is safe with your accounts.");
 pub const START_AGAIN: &str = "Start Again";
 
@@ -805,7 +810,9 @@ pub const GOOGLE_WARNS: &str = "Google is still reviewing Crypt, so its page wil
 pub fn provider_help(p: &inbox_api::providers::Provider, name: &str) -> String {
     use inbox_api::providers::{Kind, Password};
     match p.kind {
-        Kind::Google => provider_asks("Google"),
+        Kind::Google if inbox_api::google_sign_in_offered() => provider_asks("Google"),
+        // Gmail and Google Workspace by an app password, as any provider that takes nothing else.
+        Kind::Google => fill("{name} needs an app password; the next step shows where.", &[("name", name)]),
         Kind::Microsoft => provider_asks("Microsoft"),
         Kind::Bridge => p.note.map_or_else(|| fill("{name} can't be added with a password.", &[("name", name)]), str::to_owned),
         // On one line: the provider's own words follow on Continue, where they can wrap.
@@ -862,7 +869,20 @@ pub const OPEN_AGAIN: &str = "Open again";
 /// An app password isn't the account's own.
 pub const APP_PASSWORD: &str = "Use an app password, not your usual password.";
 pub const APP_PASSWORD_TWO_STEP: &str = "With two-step sign-in on, use an app password, not your usual password.";
-pub const APP_PASSWORD_GMAIL: &str = "Use an app password, not your Google password; making one needs 2-Step Verification.";
+/// Gmail and Google Workspace by an app password: why, in one sentence.
+pub const APP_PASSWORD_GMAIL: &str = "Google doesn't let mail apps use your Google password, so Crypt uses an app password you make for it.";
+/// Under Google's link: what to name it there, and what to bring back (16 letters, shown in four
+/// groups; the spaces are left out as it's used).
+pub const GOOGLE_NAME_IT: &str = "Name it Crypt, then paste the 16 letters here.";
+/// Google's line once its page has been opened from here (it may have been closed since).
+pub const GOOGLE_OPENED: &str = "Make one at Google, then paste it here.";
+/// The app password field's hint for VoiceOver: where the link to make one is.
+pub const APP_PASSWORD_WHERE: &str = "No app password yet? Make one with Make an app password, just before this field.";
+/// What making one needs (Google's page says the setting isn't available without it).
+pub const GOOGLE_TWO_STEP: &str = "Making one needs 2-Step Verification turned on.";
+/// A Google Workspace address: Google's "not available" on its page may be the admin's doing, and
+/// what to ask them.
+pub const WORKSPACE_ADMIN: &str = "If Google says it isn't available, your admin may have turned app passwords off: ask them to allow app passwords and IMAP.";
 pub const NOT_AN_ADDRESS: &str = "That isn't a complete address.";
 pub const YOURE_OFFLINE: &str = "You're offline.";
 pub const NO_SERVER_FOUND: &str = "Couldn't find the mail server for {domain}.";

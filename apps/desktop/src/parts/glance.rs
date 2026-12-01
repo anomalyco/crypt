@@ -290,26 +290,37 @@ pub fn copy_quick<S: Host>(k: &Kit, mail: &Mail, t: &Summary) -> Option<El> {
     ))
 }
 
-/// A message's trackers, read once and shared.
-type Trackers = std::rc::Rc<crate::mail::trackers::Found>;
+/// A message's tracker services: those that serve the pictures the pass named, and those of
+/// the links the app opens at their destination, each once.
+#[derive(Default)]
+struct Found {
+    pictures: Vec<String>,
+    links: Vec<String>,
+}
+
+/// A message's tracker services, read once and shared.
+type Trackers = std::rc::Rc<Found>;
 
 thread_local! {
-    /// Each message's trackers, by message, with the HTML they were read from (its address and
-    /// length: a message's body is shared, never changed in place).
+    /// Each message's tracker services, by message, with the HTML they were read from (its
+    /// address and length: a message's body is shared, never changed in place).
     static TRACKERS: std::cell::RefCell<std::collections::HashMap<String, (usize, usize, Trackers)>> = std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
-/// The trackers in message `id`'s HTML, read once.
+/// The tracker services in message `id`'s HTML, read once from its first mebibyte (`FIRST_MIB`),
+/// by the same pass that builds Show's list; its links by the rule it has always counted them
+/// with.
 fn trackers_of(id: &str, body: &crate::mail::Body) -> Trackers {
-    let html = body.full.as_deref().unwrap_or(&body.html);
+    let html = body.whole();
     let at = (html.as_ptr() as usize, html.len());
     TRACKERS.with(|map| {
-        if let Some((p, n, f)) = map.borrow().get(id)
+        if let Some((p, n, found)) = map.borrow().get(id)
             && (*p, *n) == at
         {
-            return f.clone();
+            return found.clone();
         }
-        let found = crate::mail::shield::quietly("trackers", || crate::mail::trackers::in_message(&String::from_utf8_lossy(html))).unwrap_or_default();
+        let found = crate::mail::shield::quietly("trackers", || inbox_html::trackers(crate::mail::trackers::first_mib(&String::from_utf8_lossy(html)), &crate::mail::trackers::verdict)).unwrap_or_default();
+        let found = Found { pictures: found.services, links: crate::mail::trackers::link_services(&found.links) };
         let found = std::rc::Rc::new(found);
         let mut m = map.borrow_mut();
         if m.len() > 512 {
@@ -320,17 +331,18 @@ fn trackers_of(id: &str, body: &crate::mail::Body) -> Trackers {
     })
 }
 
-/// A message's remote pictures to download once the person shows them (or always shows the
-/// sender's): every one but its trackers, which are never loaded.
-pub fn without_trackers(id: &str, body: &crate::mail::Body, urls: Vec<String>) -> Vec<String> {
-    let found = trackers_of(id, body);
-    urls.into_iter().filter(|u| !found.pictures.contains(u) && !crate::mail::trackers::is_tracker(u)).collect()
-}
-
-/// "1 tracker blocked" in a message's header, where its HTML carries any.
-pub fn trackers_mark(k: &Kit, mail: &Mail, id: &str) -> Option<El> {
+/// "1 tracker blocked" in a message's header, where its HTML carries any. The count reads at most
+/// the first mebibyte of its whole HTML (`FIRST_MIB`), by the same pass; `prepared` is the
+/// document's picture services, used only where it laid out the whole, unfolded message within
+/// that mebibyte. Above it the count is the first mebibyte's at the first frame and at rest, so it
+/// can be lower than what is blocked: nothing but the count reads this.
+pub fn trackers_mark(k: &Kit, mail: &Mail, id: &str, prepared: Option<Vec<String>>) -> Option<El> {
     let body = mail.html_body(id)?;
-    let n = trackers_of(id, body).services;
+    let found = trackers_of(id, body);
+    let html = body.whole();
+    let whole = !body.trimmed() && body.folded_href().is_none() && html.len() <= crate::mail::trackers::FIRST_MIB;
+    let pictures = prepared.filter(|_| whole).unwrap_or_else(|| found.pictures.clone());
+    let n = pictures.iter().chain(found.links.iter()).collect::<std::collections::HashSet<_>>().len();
     if n == 0 {
         return None;
     }

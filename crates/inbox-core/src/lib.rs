@@ -15,6 +15,7 @@ pub mod model;
 mod random;
 pub mod settings;
 pub mod signin;
+pub mod themes;
 pub mod time;
 pub mod views;
 
@@ -23,6 +24,6 @@ pub use html_text::html_to_text;
 pub use inbox::{Effect, Effects, Event, Focus, FocusTarget, Inbox, Notice, NoticeKind, Overlay, Reply, Revisions, Selection, SwitchEntry, Undo};
 pub use list::{BuiltList, Item, ListItem, Route, Tab};
 pub use mailbox::{Directory, MailScope};
-pub use settings::{Accent, Appearance, Settings, Signature, Snippet, TextSize};
+pub use settings::{Accent, Appearance, Settings, Signature, Snippet, TextSize, Theme, ThemeId};
 pub use time::LocalClock;
 pub use views::{Density, PresetId, ReaderPosition, RowTemplate, View, ViewSpec};

@@ -100,8 +100,24 @@ fn put(tx: &Transaction<'_>, a: &str, entry: &str, want: &BTreeSet<String>, unre
             crate::imap::refresh_group(tx, a, &c)?;
         }
     }
+    // A draft sent elsewhere (Gmail keeps its message, its labels DRAFT → SENT): the message
+    // reached Sent without insert_entry, so its recipients are marked written here.
+    if !went(tx, a, &have)? && went(tx, a, want)? {
+        let at: i64 = tx.query_row("SELECT date_ms FROM entries WHERE a=?1 AND id=?2", [a, entry], |r| r.get(0))?;
+        crate::people::sent(tx, a, entry, at)?;
+    }
     changed |= tx.prepare("UPDATE entries SET unread=?3,starred=?4 WHERE a=?1 AND id=?2 AND (unread!=?3 OR starred!=?4)")?.execute(params![a, entry, unread, starred])? > 0;
     Ok(changed)
+}
+/// Whether these boxes make the message one that went: in Sent, and not in Drafts (drafts win).
+fn went(tx: &Transaction<'_>, a: &str, boxes: &BTreeSet<String>) -> Result<bool> {
+    let (mut sent, mut drafts) = (false, false);
+    for b in boxes {
+        let role: Option<String> = tx.prepare("SELECT role FROM collections WHERE a=?1 AND id=?2")?.query_row([a, b], |r| r.get(0)).optional()?;
+        sent |= role.as_deref() == Some("sent");
+        drafts |= role.as_deref() == Some("drafts");
+    }
+    Ok(sent && !drafts)
 }
 fn here(tx: &Transaction<'_>, a: &str, entry: &str) -> Result<bool> {
     Ok(tx.prepare("SELECT 1 FROM entries WHERE a=?1 AND id=?2")?.exists([a, entry])?)

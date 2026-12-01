@@ -13,7 +13,7 @@ use crate::commands::{self, Command};
 use crate::list::{self, BuiltList, Item, ListItem, Route};
 use crate::mailbox::{Directory, MailScope};
 use crate::model::{AccountId, MailData, MailboxId, MailboxRole, MessageId, Thread, ThreadId};
-use crate::settings::{Accent, Appearance, Settings, TextSize};
+use crate::settings::{Accent, Appearance, Settings, TextSize, ThemeId};
 use crate::time::LocalClock;
 use crate::views::{Density, Presentation, PresetId, ReaderPosition, SectionKind, View};
 
@@ -152,9 +152,11 @@ pub enum Event {
     SetReader(ReaderPosition),
     SetNavigator(bool),
     SetAppearance(Appearance),
+    /// A theme, and the accent it comes with.
+    SetTheme(ThemeId, Accent),
     SetAccent(Accent),
     SetTextSize(TextSize),
-    /// Mode, accent, text size and the layout's density back to how they come.
+    /// Mode, theme, accent, text size and the layout's density back to how they come.
     ResetAppearance,
     ResetPreset,
     SetTab(&'static str),
@@ -470,6 +472,10 @@ impl Inbox {
             }
             Event::SetAppearance(a) => {
                 self.settings.appearance = a;
+                self.look_changed(&mut fx);
+            }
+            Event::SetTheme(t, accent) => {
+                self.settings.set_theme(t, accent);
                 self.look_changed(&mut fx);
             }
             Event::SetAccent(a) => {

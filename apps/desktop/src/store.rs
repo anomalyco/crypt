@@ -73,6 +73,18 @@ pub struct Frame {
     pub coached: bool,
 }
 
+/// The settings kept, or the defaults. Kept before themes (no `theme`): they open in the default
+/// theme, and the old default accent moves to its own (`Settings::adopt_themes`).
+fn settings(kept: Option<serde_json::Value>) -> Settings {
+    let Some(kept) = kept else { return Settings::default() };
+    let before_themes = kept.get("theme").is_none();
+    let mut settings = serde_json::from_value::<Settings>(kept).unwrap_or_default();
+    if before_themes {
+        settings.adopt_themes();
+    }
+    settings
+}
+
 enum Write {
     Settings(Settings),
     Frame(Frame),
@@ -92,7 +104,7 @@ impl Store {
         fn get<T: serde::de::DeserializeOwned>(key: &str) -> Option<T> {
             serde_json::from_str(&crate::web::stored(&format!("inbox.{key}"))?).ok()
         }
-        let saved = Saved { settings: get(KEY).unwrap_or_default(), google: None, synced: get(SYNCED).unwrap_or_default(), frame: get(FRAME), mac: get(MAC), session: get(SESSION) };
+        let saved = Saved { settings: settings(get(KEY)), google: None, synced: get(SYNCED).unwrap_or_default(), frame: get(FRAME), mac: get(MAC), session: get(SESSION) };
         (Store { writer: None }, saved)
     }
 
@@ -101,7 +113,7 @@ impl Store {
     pub fn open(app_id: &str) -> (Store, Saved) {
         let mut prefs = Prefs::open(app_id);
         let saved = Saved {
-            settings: prefs.get::<Settings>(KEY).unwrap_or_default(),
+            settings: settings(prefs.get::<serde_json::Value>(KEY)),
             google: prefs.get::<String>(GOOGLE).filter(|p| !p.trim().is_empty()).map(|p| expand_home(p.trim())),
             synced: prefs.get::<HashMap<String, i64>>(SYNCED).unwrap_or_default(),
             frame: prefs.get::<Frame>(FRAME),

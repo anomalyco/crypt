@@ -309,7 +309,10 @@ impl LocalClock {
 
     /// `t` drawn in a CLDR pattern (`Formats`): English names, Latin digits, Gregorian.
     pub fn render(&self, pattern: &str, t: i64) -> String {
-        let c = self.civil(t);
+        self.render_civil(pattern, self.civil(t))
+    }
+
+    fn render_civil(&self, pattern: &str, c: Civil) -> String {
         let mut out = String::new();
         let chars: Vec<char> = pattern.chars().collect();
         let mut i = 0;
@@ -392,17 +395,43 @@ impl LocalClock {
     /// The short date a list row shows: the time today, the weekday within the last week, the
     /// day and month this year, and the year too before that (and for mail dated after today).
     pub fn list_date(&self, t: i64) -> String {
-        let today = self.day(self.now_ms);
-        let day = self.day(t);
-        if day == today {
-            return self.time(t);
+        thread_local! {
+            static NOW_DAY: std::cell::Cell<(i64, i32, Zone, u64, i64, i64)> =
+                const { std::cell::Cell::new((i64::MIN, 0, Zone::System, u64::MAX, 0, 0)) };
         }
-        let c = self.civil(t);
+        let g = generation();
+        let (today, now_year) = NOW_DAY.with(|cell| {
+            let (ms, off, z, cg, d, y) = cell.get();
+            if ms == self.now_ms && off == self.offset_s && z == self.zone && cg == g {
+                (d, y)
+            } else {
+                let d = self.day(self.now_ms);
+                let y = civil_from_days(d).0;
+                cell.set((self.now_ms, self.offset_s, self.zone, g, d, y));
+                (d, y)
+            }
+        });
+        let local = self.local(t);
+        let day = local.div_euclid(DAY_MS);
+        let ms = local.rem_euclid(DAY_MS);
+        let (year, month, dom) = civil_from_days(day);
+        let c = Civil {
+            year,
+            month,
+            day: dom,
+            weekday: (day + 3).rem_euclid(7) as u32,
+            hour: (ms / HOUR_MS) as u32,
+            minute: ((ms % HOUR_MS) / MINUTE_MS) as u32,
+        };
+        if day == today {
+            let f = formats();
+            return self.render_civil(if self.twelve() { &f.time12 } else { &f.time24 }, c);
+        }
         if day < today && day >= today - 6 {
             return WEEKDAYS[c.weekday as usize][..3].to_owned();
         }
         let f = formats();
-        self.render(if c.year == self.civil(self.now_ms).year { &f.day_month } else { &f.day_month_year }, t)
+        self.render_civil(if c.year == now_year { &f.day_month } else { &f.day_month_year }, c)
     }
 
     /// "Tue 12 Nov, 14:05" (the year added outside this one), as the region writes it.

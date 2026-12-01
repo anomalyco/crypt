@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, mpsc};
 
 use inbox_html::{HtmlEngine, WebFace};
 
-use super::{AT_ONCE, Arrival, Done, GROUP_MS, Job, MAX_IMAGE, MAX_TOTAL, MAX_URLS, allowed, prepare};
+use super::{AT_ONCE, Arrival, Done, GROUP_MS, Job, MAX_IMAGE, MAX_TOTAL, MAX_URLS, allowed, prepare, refused};
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
 
@@ -157,9 +157,9 @@ thread_local! {
 
 /// Downloads a message's blocked pictures, reporting each as it arrives: AT_ONCE at a time for the
 /// whole page, whatever it shows (the service keeps a device to a share of its connections).
-pub(super) fn fetch(id: String, urls: Vec<String>, tx: mpsc::Sender<(String, Arrival)>, wake: Wake) {
+pub(super) fn fetch(id: String, urls: Vec<String>, blocked: std::collections::HashSet<String>, tx: mpsc::Sender<(String, Arrival)>, wake: Wake) {
     let mut seen = std::collections::HashSet::new();
-    let urls: Vec<String> = urls.into_iter().filter(|u| allowed(u, false) && seen.insert(u.clone())).take(MAX_URLS).collect();
+    let urls: Vec<String> = urls.into_iter().filter(|u| allowed(u, false) && !refused(u, &blocked) && seen.insert(u.clone())).take(MAX_URLS).collect();
     if urls.is_empty() {
         if tx.send((id, Arrival::Done)).is_ok() {
             wake();

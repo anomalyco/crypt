@@ -936,6 +936,9 @@ impl MailHost {
             .arg("--fixture")
             .args(args)
             .arg("--paste")
+            // Google's own sign-in, off for new accounts unless switched on (inbox_api's
+            // GOOGLE_SIGN_IN_VAR): the hunt adds its Gmail look-alike account with it.
+            .env("CRYPT_GOOGLE_SIGN_IN", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(File::create(self.path("sign-in.log"))?)

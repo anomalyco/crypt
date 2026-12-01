@@ -47,7 +47,7 @@ pub use mail::{
     OutgoingChange, PartMeta, PersonHit, Problem as UnreadableMessage, SNOOZE_LABEL, Snooze, Unsubscribe, UnsubscribeMail, WriteRights,
 };
 pub use profile::*;
-pub use provider::{AppPassword, ClientProblem as GoogleClientProblem, Discovery, DiscoverySource, ProviderKind, Security, ServerSetting, SignIn, Tls, UsernameForm};
+pub use provider::{AppPassword, ClientProblem as GoogleClientProblem, Discovery, DiscoverySource, GOOGLE_APP_PASSWORDS, GOOGLE_SIGN_IN_VAR, ProviderKind, Security, ServerSetting, SignIn, Tls, UsernameForm, google_sign_in_offered};
 pub use reader::*;
 /// Requests one client may have waiting: one more is refused (Fault::Full).
 pub const MAX_REQUESTS: usize = 16;

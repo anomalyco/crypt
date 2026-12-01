@@ -55,11 +55,21 @@ pub(crate) struct Script {
     pub folder: Option<&'static str>,
     pub labels: &'static [&'static str],
     pub msgs: &'static [Msg],
+    /// Hours between each message and the next, when the script sets them (else drawn from the
+    /// seed).
+    pub gaps: Option<&'static [f64]>,
+    /// Made after the rest of the mailbox, so adding it moves no other conversation's id,
+    /// dates or place (it needs its own gaps).
+    pub late: bool,
 }
 
 impl Script {
     const fn new(account: &'static str, subject: &'static str, at: f64, msgs: &'static [Msg]) -> Script {
-        Script { account, subject, at, unread: false, starred: false, folder: None, labels: &[], msgs }
+        Script { account, subject, at, unread: false, starred: false, folder: None, labels: &[], msgs, gaps: None, late: false }
+    }
+    /// Its own gaps, made after the rest (see `late`).
+    const fn late(self, gaps: &'static [f64]) -> Script {
+        Script { gaps: Some(gaps), late: true, ..self }
     }
     const fn unread(self) -> Script {
         Script { unread: true, ..self }
@@ -246,4 +256,29 @@ pub(crate) static SCRIPTS: &[Script] = &[
     Script::new("work", "Welcome to Fieldnote", 1350.0, &[
         Msg::text("dev", "Jordan,\n\nWelcome aboard. Priya will get you set up this week; the first few days are mostly reading and meeting people. Don't feel you need to ship anything yet.\n\nGlad you're here.\n\nDev"),
     ]).folder("archive"),
+    // Two conversations between people for the reader's turns, kept out of the inboxes (archived,
+    // under Clients) so every list keeps its counts and order: a small order negotiated over six
+    // messages (a double send, quoted history, phone signatures, a one-line reply, four photos)
+    // and a ten-message print run (long enough for "So far").
+    Script::new("studio", "A hanging sign for Castell Bakehouse", 0.8, &[
+        Msg::text("mira", "Hi Jordan,\n\nJuliet at Wren & Fox gave me your name. We're opening Castell Bakehouse on Mill Lane next month and we'd love a proper hanging sign for the iron bracket above the door, something like the one outside their café.\n\nIs that something you make? Double-sided, painted, roughly 60 cm wide. We'd need it up before we open on the 12th.\n\nThanks,\nMira\n\nSent from my iPhone"),
+        Msg::text("me", "Hi Mira,\n\nThanks for thinking of me, and congratulations on the opening. Yes, I can make that: a double-sided sign in painted oak, cut to an oval about 60 × 45 cm, with your name and a simple wheat mark on both faces, sealed for outdoors and hung on two short chains.\n\nBallpark is £380 to £450, depending on how much lettering and detail you'd like. That includes the design, two rounds of changes, the fixings and delivery in town.\n\nTo get the size right, could you send:\n\n1. A photo of the bracket and the shopfront, straight on if you can.\n2. The length of the bracket arm and the gap between its hooks.\n3. Your old sign or logo, if you have one.\n\nOnce I have those I'll send a sketch and a fixed price before cutting anything.\n\nBest,\nJordan\nEllis Studio"),
+        Msg::text("mira", "Thanks Jordan, that sounds lovely. It's more than we'd planned though: we had about £250 set aside for the sign. Would single-sided, or a cheaper wood, bring it closer to that?\n\nSent from my iPhone"),
+        Msg::text("mira", "Sorry, forgot to say: the bracket is only seen from the street side, so single-sided would be fine for us.\n\nSent from my iPhone"),
+        Msg::text("me", "Hi Mira, fair enough. Single-sided in painted pine comes to £260 with the sketch and fixings, and the 12th is no problem if I have the photos and measurements by Friday."),
+        Msg::text("mira", "Perfect, let's do that. Photos attached: the shopfront, the bracket with the tape measure on it, the old sign the last owners left (the size is about right) and one from across the street in the evening. The arm is 64 cm from the wall and the hooks are 52 cm apart.\n\nCould you send me the sketch before you start cutting? My partner wants a say in the lettering.\n\nThanks!\nMira\n\nSent from my iPhone")
+            .files(&[("IMG_2041.jpeg", 124), ("IMG_2042.jpeg", 155), ("IMG_2043.jpeg", 136), ("IMG_2047.jpeg", 99)]),
+    ]).folder("archive").labels(&["clients"]).late(&[3.2, 1.6, 0.05, 0.9, 17.5]),
+    Script::new("studio", "Print run for the Wren & Fox menu boards", 300.0, &[
+        Msg::text("oskar", "Hi Jordan,\n\nWe've got the final files, thanks. Before we print: matte or satin for the menu boards? Matte hides fingerprints better in a café.\n\nOskar\nInkwell Print"),
+        Msg::text("me", "Matte, please. And could you print one test board first? I'd like to check the green on the real stock."),
+        Msg::text("oskar", "The test board is done. The green is close but a shade darker than your proof, as before.").files(&[("test-board.jpg", 820)]),
+        Msg::text("me", "That's darker than I'd like. Could you lift it by about five percent? Same as we did for the spring flyers."),
+        Msg::text("oskar", "Lifted by five. A new test tomorrow morning."),
+        Msg::text("oskar", "Test two is better: it matches the proof in daylight. Under the café's warm bulbs it reads a little brown, though."),
+        Msg::text("me", "Warm light is how most people will see it. Can you lift it another three percent and we'll call it there?"),
+        Msg::text("oskar", "Done. Test three is on its way to you by courier; it should reach you before noon."),
+        Msg::text("me", "Got it, and that's the one. Go ahead with all six boards, matte, as test three."),
+        Msg::text("oskar", "Printing tonight. They'll be ready on Thursday afternoon, and the invoice will come with them.\n\nOskar"),
+    ]).folder("archive").labels(&["clients"]).late(&[5.0, 3.0, 20.0, 2.0, 16.0, 1.5, 18.0, 4.0, 2.0]),
 ];

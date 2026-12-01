@@ -193,7 +193,7 @@ pub const TABLES: &[(&str, TableKind)] = {
         ("image_sender", Precious), ("label_undo", Precious), ("role_override", Precious), ("demo", Precious), ("retired_google_label", Precious),
         ("entries", Mail), ("parts", Mail), ("recipients", Mail), ("conversations", Mail), ("memberships", Mail),
         ("collections", Mail), ("compose_headers", Mail), ("thread_alias", Mail), ("invites", Mail),
-        ("checkpoints", State), ("account_check_time", State), ("account_sync_time", State), ("imap_signin_needed", State),
+        ("imap_location", State), ("checkpoints", State), ("account_check_time", State), ("account_sync_time", State), ("imap_signin_needed", State),
         ("send_as", State), ("send_as_refresh", State), ("send_as_signature", State), ("smtp_size", State),
         ("google_budget", State), ("google_cooldown", State), ("google_seen", State), ("google_replica_migration", State),
         ("server_scan", State), ("arrival_base", State), ("profile_repair", State), ("label_color", Mail), ("unsubscribed", Precious),
@@ -245,11 +245,11 @@ pub fn schema_report(dir: &Path) -> Result<Option<(i32, Option<i32>, Vec<(String
     Ok(Some((v, min, out)))
 }
 /// The oldest shape that can read each version (schema_compat.min_reader): 1: 1, 2: 2, 3: 3, 4: 3.
-pub const MIN_READERS: &[(i32, i32)] = &[(1, 1), (2, 2), (3, 3), (4, 3), (5, 3), (6, 3), (7, 3), (8, 3), (9, 3), (10, 3), (11, 3), (12, 3), (13, 3), (14, 3), (15, 3), (16, 3), (17, 3), (18, 3), (19, 3), (20, 3), (21, 3), (22, 3), (23, 3)];
+pub const MIN_READERS: &[(i32, i32)] = &[(1, 1), (2, 2), (3, 3), (4, 3), (5, 3), (6, 3), (7, 3), (8, 3), (9, 3), (10, 3), (11, 3), (12, 3), (13, 3), (14, 3), (15, 3), (16, 3), (17, 3), (18, 3), (19, 3), (20, 3), (21, 3), (22, 3), (23, 3), (24, 24)];
 /// Each schema version's table set, as a fingerprint of TABLES' names (shape_fingerprint).
 /// A build whose TABLES differ from its SCHEMA's entry refuses to start in debug builds: a
 /// table added or removed must raise SCHEMA and record the new shape here.
-pub const SHAPES: &[(i32, u64)] = &[(5, 0x7810_96f3_22a7_ad40), (6, 0xe1f8_9f92_3c97_82b3), (7, 0xb397_95c4_9f89_260f), (8, 0x478e_4950_21fd_e6e9), (9, 0x526c_06f0_298a_bbe6), (10, 0xd049_6202_c656_7b7b), (11, 0x0a10_15ac_58d8_0522), (12, 0xed63_fad8_6731_7e15), (13, 0x6c0c_4211_0a65_374f), (14, 0xab64_91e1_063f_816e), (15, 0xab64_91e1_063f_816e), (16, 0xa3fe_a29b_944e_e147), (17, 0xe27d_b621_7c7b_7c2a), (18, 0x0ee2_e595_9b78_d906), (19, 0xff78_01a1_014c_6e5a), (20, 0xeeb2_6e64_8a19_3f3a), (21, 0xeeb2_6e64_8a19_3f3a), (22, 0x5c39_efdc_a7a5_5c05), (23, 0xe133_d5b0_6ee2_d1da)];
+pub const SHAPES: &[(i32, u64)] = &[(5, 0x7810_96f3_22a7_ad40), (6, 0xe1f8_9f92_3c97_82b3), (7, 0xb397_95c4_9f89_260f), (8, 0x478e_4950_21fd_e6e9), (9, 0x526c_06f0_298a_bbe6), (10, 0xd049_6202_c656_7b7b), (11, 0x0a10_15ac_58d8_0522), (12, 0xed63_fad8_6731_7e15), (13, 0x6c0c_4211_0a65_374f), (14, 0xab64_91e1_063f_816e), (15, 0xab64_91e1_063f_816e), (16, 0xa3fe_a29b_944e_e147), (17, 0xe27d_b621_7c7b_7c2a), (18, 0x0ee2_e595_9b78_d906), (19, 0xff78_01a1_014c_6e5a), (20, 0xeeb2_6e64_8a19_3f3a), (21, 0xeeb2_6e64_8a19_3f3a), (22, 0x5c39_efdc_a7a5_5c05), (23, 0xe133_d5b0_6ee2_d1da), (24, 0x77da_7980_d0df_ae29)];
 /// FNV-1a over TABLES' names, sorted, one per line.
 pub fn shape_fingerprint() -> u64 {
     let mut names: Vec<&str> = TABLES.iter().map(|(n, _)| *n).collect();
@@ -313,8 +313,9 @@ pub fn space_probe(dir: &Path) -> bool {
 /// 23 (night/unsub): sender_choice (Cleanup's keep and the screener's yes and no, per account and
 /// sender), screener (on since when, and the last arrival it looked at) and screened (the senders'
 /// conversations it holds out of the inbox): tables older builds ignore, MIN_READER stays 3.
-pub const SCHEMA: i32 = 23;
-pub const MIN_READER: i32 = 3;
+/// 24: Gmail IMAP entries are keyed by message rather than folder UID.
+pub const SCHEMA: i32 = 24;
+pub const MIN_READER: i32 = 24;
 /// A profile's schema version and the oldest version that can read it (None: no record, so
 /// only its own version can), read without taking ownership or changing it. None when the
 /// directory has no profile.
@@ -388,7 +389,13 @@ fn stamp(db: &Connection) -> Result<()> {
         return Ok(());
     }
     db.execute_batch(&format!(
-        "BEGIN; CREATE TABLE IF NOT EXISTS schema_compat(min_reader INTEGER NOT NULL); DELETE FROM schema_compat; INSERT INTO schema_compat VALUES({MIN_READER}); PRAGMA user_version={SCHEMA}; COMMIT;"
+        "BEGIN;
+        CREATE TABLE imap_location(a TEXT NOT NULL, location TEXT NOT NULL, entry TEXT NOT NULL, folder TEXT NOT NULL,
+          PRIMARY KEY(a,location), FOREIGN KEY(a,entry) REFERENCES entries(a,id) ON DELETE CASCADE) WITHOUT ROWID;
+        CREATE INDEX imap_location_entry ON imap_location(a,entry);
+        UPDATE accounts SET filing='labels' WHERE id IN (SELECT a FROM imap_accounts WHERE instr(' '||upper(server_caps)||' ', ' X-GM-EXT-1 ')>0);
+        DELETE FROM checkpoints WHERE a IN (SELECT a FROM imap_accounts WHERE instr(' '||upper(server_caps)||' ', ' X-GM-EXT-1 ')>0);
+        CREATE TABLE IF NOT EXISTS schema_compat(min_reader INTEGER NOT NULL); DELETE FROM schema_compat; INSERT INTO schema_compat VALUES({MIN_READER}); PRAGMA user_version={SCHEMA}; COMMIT;"
     ))?;
     Ok(())
 }
@@ -551,6 +558,8 @@ impl Store {
         if write && repaired.is_none() && salvage::check_due(dir) {
             let ok = salvage::quick_ok(&Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?);
             if ok {
+                // This was the same whole-file check the engine schedules daily after Ready.
+                let _stamped = fs::write(dir.join(salvage::LAST_CHECK), b"");
                 // Best effort: a file left behind is harmless and swept later.
                 let _gone = fs::remove_file(dir.join(salvage::CHECK_MARKER));
             } else {
@@ -833,7 +842,7 @@ impl Store {
                         continue;
                     }
                     tx.execute("INSERT INTO conversations VALUES(?1,?2,?3,?4,?5,?6)
-                    ON CONFLICT(a,id) DO UPDATE SET title=excluded.title,last_ms=excluded.last_ms,category=excluded.category,team=excluded.team WHERE ?7 OR excluded.last_ms>=conversations.last_ms OR (SELECT kind FROM accounts WHERE id=excluded.a)!='google'",
+                    ON CONFLICT(a,id) DO UPDATE SET title=excluded.title,last_ms=excluded.last_ms,category=excluded.category,team=excluded.team WHERE ?7 OR excluded.last_ms>=conversations.last_ms OR ((SELECT kind FROM accounts WHERE id=excluded.a)!='google' AND substr(excluded.id,length(excluded.a)+1,5)!=':gmt:')",
                     params![a,c.key,c.title,c.last_ms,c.category,c.team,!draft && newest.is_none()])?;
                 }
                 s::Change::Collection(c) => {
@@ -884,6 +893,14 @@ impl Store {
                     conversation,
                     related,
                 } => imap::link(tx, a, &conversation, &related)?,
+                s::Change::ImapLocation { location, entry, folder } => {
+                    tx.execute("INSERT INTO imap_location VALUES(?1,?2,?3,?4) ON CONFLICT(a,location) DO UPDATE SET entry=excluded.entry WHERE entry!=excluded.entry",
+                        params![a, location, entry, folder])?;
+                    imap::fold_legacy_location(tx,a,&location,&entry)?;
+                }
+                s::Change::ForgetImapLocation(location) => {
+                    tx.execute("DELETE FROM imap_location WHERE a=?1 AND location=?2", [a,&location])?;
+                }
                 s::Change::RemoveEntry(id) => {
                     let cid = tx
                         .query_row(
@@ -954,10 +971,20 @@ fn insert_entry(tx: &Transaction<'_>, a: &str, m: &s::Entry) -> Result<()> {
         a,m.key,m.conversation,m.author.name,m.author.endpoint,m.date_ms,m.preview,m.unread,m.starred,
         m.quoted.as_ref().map(|q| &q.0),m.quoted.as_ref().map(|q| &q.1),m.size_estimate])?;
     if inserted == 0 {
-        return Ok(());
+        // Replace a previously unreadable Gmail header in place: deleting its entry
+        // would also discard every other mailbox's UID binding and cached part.
+        if !m.key.strip_prefix(a).is_some_and(|k| k.starts_with(":gm:"))
+            || tx.execute("DELETE FROM entry_problem WHERE a=?1 AND entry=?2", [a,&m.key])? == 0 {
+            return Ok(());
+        }
+        tx.execute("UPDATE entries SET author=?3,endpoint=?4,date_ms=?5,preview=?6,size_estimate=?7,quote_by=?8,quote_text=?9 WHERE a=?1 AND id=?2",
+            params![a,m.key,m.author.name,m.author.endpoint,m.date_ms,m.preview,m.size_estimate,m.quoted.as_ref().map(|q| &q.0),m.quoted.as_ref().map(|q| &q.1)])?;
+        for table in ["recipients","invites"] {
+            tx.execute(&format!("DELETE FROM {table} WHERE a=?1 AND entry=?2"), [a,&m.key])?;
+        }
+    } else {
+        arrivals::note(tx, a, &m.key, &m.conversation, m.date_ms)?;
     }
-    let row_id = tx.last_insert_rowid();
-    arrivals::note(tx, a, &m.key, &m.conversation, m.date_ms)?;
     for (role, actors) in [("to", &m.to), ("cc", &m.cc)] {
         for (i, actor) in actors.iter().enumerate() {
             tx.execute(
@@ -973,20 +1000,19 @@ fn insert_entry(tx: &Transaction<'_>, a: &str, m: &s::Entry) -> Result<()> {
         )?;
     }
     for p in &m.parts {
-        tx.execute("INSERT INTO parts(a,entry,id,mime,filename,size,downloadable) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![a,m.key,p.key,p.media_type,p.filename,p.bytes,p.downloadable])?;
+        tx.execute("INSERT INTO parts(a,entry,id,mime,filename,size,downloadable) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(a,entry,id) DO UPDATE SET mime=excluded.mime,filename=excluded.filename,size=excluded.size,downloadable=excluded.downloadable",params![a,m.key,p.key,p.media_type,p.filename,p.bytes,p.downloadable])?;
         body::descriptor(tx, a, &m.key, p)?;
         if p.size_estimated {
             tx.execute("INSERT OR IGNORE INTO part_size_estimate VALUES(?1,?2,?3)", params![a, m.key, p.key])?;
         }
     }
-    for b in &m.collections {
+    for b in m.collections.iter().filter(|_| inserted != 0) {
         tx.execute(
             "INSERT INTO memberships VALUES(?1,?2,?3)",
             params![a, m.key, b],
         )?;
     }
     people::observe(tx, a, m)?;
-    let _ = row_id;
     Ok(())
 }
 

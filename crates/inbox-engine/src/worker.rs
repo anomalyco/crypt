@@ -278,6 +278,8 @@ enum Done {
         a: String,
         result: Result<Vec<(String, Option<s::MailHeaders>)>>,
     },
+    /// The daily whole-file check finished; damage was marked even if we were quitting.
+    LaunchChecked,
     /// A table checked by the idle scrub.
     Scrubbed {
         ok: bool,
@@ -3136,6 +3138,11 @@ impl Worker {
                             }
                             let meter: Arc<dyn s::download::Download> = pace.clone();
                             source_imap::INVENTORY_READ.scope(Some(meter.clone()), source_gmail::INVENTORY_READ.scope(meter, pull)).await?
+                        } else if gmail_imap {
+                            // Even the first (and recent) Gmail IMAP pages transfer inventory;
+                            // a large Inbox must not spend its daily cap on the foreground lane.
+                            let meter: Arc<dyn s::download::Download> = pace.clone();
+                            source_imap::INVENTORY_READ.scope(Some(meter), pull).await?
                         } else { pull.await? };
                         if let Some(oldest) = page.changes.iter().filter_map(|c| match c {
                             s::Change::Entry(e) => Some(e.date_ms), _ => None,
@@ -3774,19 +3781,7 @@ impl Worker {
                             remote.open_source(&dir, false).await?.0
                         }
                     } else {
-                        let mut found = None;
-                        for s in source_synthetic::accounts(
-                            demo.seed,
-                            demo.epoch_ms,
-                            demo.offset_s,
-                            demo.scale,
-                        ) {
-                            if s.discover().await?.account == key.account {
-                                found = Some(s);
-                                break;
-                            }
-                        }
-                        Box::new(found.ok_or(Fault::Invalid)?)
+                        Box::new(source_synthetic::account(demo.seed, demo.epoch_ms, demo.offset_s, demo.scale, &key.account).ok_or(Fault::Invalid)?)
                     };
                     let mut out = vec![];
                     let mut cut = vec![];
@@ -4017,6 +4012,7 @@ impl Worker {
             }
             Done::Label { id, a, job, result } => self.finish_label(id, a, job, result),
             Done::Batch { a, epoch, result } => self.finish_batch(a, epoch, result),
+            Done::LaunchChecked => {}
             Done::Scrubbed { ok } => self.finish_scrub(ok),
             Done::ImapBatch { a, epoch, result } => self.finish_imap_batch(a, epoch, result),
             Done::AuthFill { a, result } => {

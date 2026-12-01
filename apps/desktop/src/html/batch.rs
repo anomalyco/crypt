@@ -204,10 +204,11 @@ fn run(args: &[String], out: &Path) -> Result<(), String> {
         // Loopback only, trusting INBOX_FIXTURE_CA alone (the fixture rules in html.rs).
         let fetched = if images {
             let look = Look { dark: false, width: widths[0], scale, style: super::base_style(crate::theme::Look::default(), crate::theme::reading::BODY), whole: false, fold: false };
-            let blocked = engine.prepare(&body.html, &body.inline, &options(&look, None)).map(|d| d.blocked_remote_urls().to_vec()).unwrap_or_default();
+            let (blocked, refused) = engine.prepare(&body.html, &body.inline, &options(&look, None)).map(|d| (d.blocked_remote_urls().to_vec(), d.picture_trackers().to_vec())).unwrap_or_default();
+            let refused: std::collections::HashSet<String> = refused.into_iter().collect();
             let ca = inbox_engine::lab_var_os!("INBOX_FIXTURE_CA").map(PathBuf::from);
             let t0 = Instant::now();
-            let got = super::fetch(&blocked, true, ca.as_deref(), &|_| {});
+            let got = super::fetch(&blocked, &refused, true, ca.as_deref(), &|_| {});
             let bytes: usize = got.values().map(Vec::len).sum();
             eprintln!("inbox: html batch: {n:04} images: {} asked, {} fetched, {} bytes, {:.0} ms", blocked.len(), got.len(), bytes, t0.elapsed().as_secs_f64() * 1000.0);
             Some(Arc::new(got.into_iter().map(|(k, v)| (k, Arc::new(v))).collect()))

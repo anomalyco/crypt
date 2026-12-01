@@ -36,10 +36,10 @@ With a demo-only profile, the existing `demo init`, `sync --once`, `search --off
 
 ## Automated verification: loopback Gmail
 
-Use a fresh directory, a **generated fixture OAuth config**, and the stand-in's loopback origin. All subsequent commands keep the same marked profile. Never point automation at a Workspace profile or the development client config.
+Use a fresh directory, a **generated fixture OAuth config**, and the stand-in's loopback origin. All subsequent commands keep the same marked profile. Never point automation at a Workspace profile or the development client config. Google's sign-in for a new account needs `CRYPT_GOOGLE_SIGN_IN=1`: without it `account add|test google` says how to add Gmail with an app password instead (`account add imap` on imap.gmail.com) and exits 1, except for a name that is already a Google account (signed in again).
 
 ```sh
-inboxctl --profile "$FIXTURE_PROFILE" --fixture account add google --name lab \
+CRYPT_GOOGLE_SIGN_IN=1 inboxctl --profile "$FIXTURE_PROFILE" --fixture account add google --name lab \
   --oauth-config "$FIXTURE_OAUTH_CONFIG" --api-base "$FIXTURE_ORIGIN" --access read-only --paste
 inboxctl --profile "$FIXTURE_PROFILE" --fixture sync lab --once --pages 2
 inboxctl --profile "$FIXTURE_PROFILE" --fixture list lab --scope inbox --counts-only --offline
@@ -57,7 +57,7 @@ CTL="$PWD/target/debug/inboxctl"
 P="$HOME/Library/Application Support/Inbox/profiles/workspace-readonly"
 CFG="$HOME/.config/inbox-dev/google-oauth.env"
 
-"$CTL" --profile "$P" account add google --name workspace \
+CRYPT_GOOGLE_SIGN_IN=1 "$CTL" --profile "$P" account add google --name workspace \
   --oauth-config "$CFG" --access read-only --paste
 ```
 
@@ -465,9 +465,9 @@ Reading and organizing need no additional grant. A desktop, view or account chan
 | Advanced | `run_command`, `service` |
 | Accounts | `add_account`, `sign_in_status`, `list_accounts`, `account_state`, `set_account_role`, `rename_account`, `remove_account`, `sync_account`, `allow_account_writes`, `set_imap_password`, `add_imap_account`, `sign_in_again`, `list_sign_in_clients`, `move_google_account`, `set_imap_identity` |
 | Agents | `list_hooks`, `set_hooks`, `list_actions`, `set_actions`, `list_agents` |
-| Appearance | `get_appearance`, `set_appearance`, `get_accent`, `set_accent`, `get_text_size`, `set_text_size`, `reset_appearance` |
+| Appearance | `get_appearance`, `set_appearance`, `get_theme`, `set_theme`, `list_themes`, `install_theme`, `get_accent`, `set_accent`, `get_text_size`, `set_text_size`, `reset_appearance` |
 | Inbox | `get_done_after_copy`, `set_done_after_copy`, `get_morning_brief`, `set_morning_brief` |
-| Views | `get_density`, `set_density`, `get_bundles`, `set_bundles`, `get_splits`, `set_splits`, `get_tab`, `set_tab`, `get_nav_hidden`, `set_nav_hidden`, `current_mailbox`, `open_mailbox`, `list_views`, `get_pinned_labels`, `set_pinned_labels`, `open_split` |
+| Views | `get_reader`, `set_reader`, `get_contact_pictures`, `set_contact_pictures`, `get_gravatar`, `set_gravatar`, `get_density`, `set_density`, `get_bundles`, `set_bundles`, `get_splits`, `set_splits`, `get_tab`, `set_tab`, `get_nav_hidden`, `set_nav_hidden`, `current_mailbox`, `open_mailbox`, `list_views`, `get_pinned_labels`, `set_pinned_labels`, `open_split` |
 | Addresses you send from | `get_signatures`, `set_signatures` |
 | Snippets | `get_snippets`, `set_snippets` |
 | Rules | `list_rules`, `dry_run_rule`, `put_rule`, `delete_rule`, `run_rule`, `undo_rule_run`, `parse_rule` |

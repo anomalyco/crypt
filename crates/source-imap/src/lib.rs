@@ -3,6 +3,7 @@ pub use inbox_api::provider::Tls;
 /// Round 13: how an account's servers behave (inboxctl provider-facts), read without changing anything.
 pub mod facts;
 mod mime;
+mod gmail;
 /// Round 12: a message's calendar parts, for invitations.
 pub use mime::calendar_parts;
 pub mod secrets;
@@ -55,14 +56,13 @@ pub struct Config {
     /// named: public ones only). Empty: the host's own, looked up as it connects.
     pub at: Vec<std::net::SocketAddr>,
 }
-pub type Known = Vec<(String, String, bool, bool)>;
+pub type Known = Vec<s::ImapKnown>;
 struct Folder {
     name: String,
     /// The name people read: modified UTF-7 decoded, the hierarchy delimiter shown as "/".
     display: String,
     role: s::Role,
-    /// Gmail's All Mail: every message is in it and stays in it. It's where Done puts mail, and
-    /// only what was put there from here is listed.
+    /// Gmail’s All Mail UID namespace; its displayed Archive membership is derived from labels.
     all_mail: bool,
 }
 /// RFC 3501 modified UTF-7 ("&AOk-" for "é"), with the server's hierarchy delimiter turned
@@ -182,6 +182,7 @@ struct State {
     observed_totals: BTreeMap<String, usize>,
     /// Number of headers in this plan, including ones not yet committed.
     planned_headers: usize,
+    gmail_seen: std::collections::HashSet<u64>,
 }
 pub struct Imap {
     writes: bool,
@@ -199,6 +200,7 @@ pub struct Imap {
     qresync: bool,
     folders: BTreeMap<String, Folder>,
     known: BTreeMap<String, BTreeMap<String, (bool, bool)>>,
+    gmail_locations: BTreeMap<String,String>,
     state: Mutex<State>,
     /// Round 12: how to connect again when one message's answer leaves the connection unusable
     /// (a literal that lies about its size, a cut reply): the settings and the password.
@@ -213,9 +215,7 @@ impl Imap {
     pub async fn preview_session(c: &Config, pw: &str) -> Result<Self> {
         Self::session(c, pw, vec![], true).await
     }
-    /// The account's folders. Gmail's Starred and Important (its servers say X-GM-EXT-1) show
-    /// messages that are in other folders too, so they're left out: read, every message would be
-    /// here twice. Its All Mail is where archived mail is, so it's the account's Archive.
+    /// Preserve all visible labels, including special-use names in localized namespaces.
     async fn list_folders(wire: &mut wire::Wire, account: &str, caps: &[String]) -> Result<BTreeMap<String, Folder>> {
         let gmail = caps.iter().any(|c| c.eq_ignore_ascii_case("X-GM-EXT-1"));
         let mut folders = BTreeMap::new();
@@ -255,9 +255,6 @@ impl Imap {
                 } else {
                     s::Role::Custom
                 };
-                if gmail && matches!(role, s::Role::Flagged | s::Role::Important) {
-                    continue;
-                }
                 let all_mail = gmail && role == s::Role::All;
                 let role = if all_mail { s::Role::Archive } else { role };
                 let display = folder_display(&name, delimiter.map(|d| d.inner()));
@@ -280,7 +277,13 @@ impl Imap {
             qresync = wire.enable_condstore(caps.iter().any(|v| v == "QRESYNC")).await?;
         }
         let mut by_folder: BTreeMap<String, BTreeMap<_, _>> = BTreeMap::new();
-        for (stream, id, u, f) in known {
+        let mut gmail_locations = BTreeMap::new();
+        let mut gmail_seen = std::collections::HashSet::new();
+        for (stream, id, u, f, canonical) in known {
+            if let Some(entry) = canonical {
+                if let Some(n) = entry.rsplit(':').next().and_then(|n| n.parse().ok()) { gmail_seen.insert(n); }
+                gmail_locations.insert(id.clone(),entry);
+            }
             by_folder.entry(stream).or_default().insert(id, (u, f));
         }
         Ok(Self {
@@ -294,7 +297,8 @@ impl Imap {
             caps,
             qresync,
             known: by_folder,
-            state: Mutex::new(State { wire, plan: None, recent: None, flag_scope: None, flag_uids: vec![], observed_totals: BTreeMap::new(), planned_headers: 0 }),
+            gmail_locations,
+            state: Mutex::new(State { wire, plan: None, recent: None, flag_scope: None, flag_uids: vec![], observed_totals: BTreeMap::new(), planned_headers: 0, gmail_seen }),
             cfg: c.clone(),
             pw: zeroize::Zeroizing::new(pw.to_owned()),
             preview,
@@ -318,8 +322,9 @@ impl Imap {
         Ok(())
     }
     pub async fn part_inventory(&self, key: &str) -> Result<Vec<s::Part>> {
-        let (f, g, uid) = self.locate(key)?;
         let mut st = self.state.lock().await;
+        let (_, f, g, uid) = self.resolve(&mut st.wire, key).await?;
+
         if st.wire.examine(&f.name).await?.0 != g {
             return Err(Error::InvalidCheckpoint);
         }
@@ -528,7 +533,8 @@ impl Imap {
         prefix: Option<usize>,
     ) -> Result<Vec<u8>> {
         let preview = prefix.is_some();
-        let (folder, generation, uid) = self.locate(entry)?;
+        let mut st = self.state.lock().await;
+        let (_, folder, generation, uid) = self.resolve(&mut st.wire, entry).await?;
         let section = part.split(':').next().ok_or(Error::Protocol)?;
         let nums = section
             .split('.')
@@ -538,7 +544,7 @@ impl Imap {
         if nums.is_empty() || nums.len() > 32 || !part.contains(':') {
             return Err(Error::Unsupported);
         }
-        let mut st = self.state.lock().await;
+
         if st.wire.examine(&folder.name).await?.0 != generation {
             return Err(Error::InvalidCheckpoint);
         }
@@ -602,7 +608,8 @@ impl Imap {
     }
     /// One window of a part's encoded bytes: BODY.PEEK[n]<offset.len>.
     async fn section_range(&self, entry: &str, part: &str, offset: usize, len: usize) -> Result<Vec<u8>> {
-        let (folder, generation, uid) = self.locate(entry)?;
+        let mut st = self.state.lock().await;
+        let (_, folder, generation, uid) = self.resolve(&mut st.wire, entry).await?;
         let section = part.split(':').next().ok_or(Error::Protocol)?;
         let nums = section
             .split('.')
@@ -612,7 +619,7 @@ impl Imap {
         if nums.is_empty() || nums.len() > 32 {
             return Err(Error::Unsupported);
         }
-        let mut st = self.state.lock().await;
+
         if st.wire.examine(&folder.name).await?.0 != generation {
             return Err(Error::InvalidCheckpoint);
         }
@@ -643,11 +650,12 @@ impl Imap {
     /// A part's Content-Transfer-Encoding from its own MIME header (BODY[n.MIME]), and whether
     /// it is an attached message (message/rfc822).
     async fn part_encoding(&self, entry: &str, section: &str) -> Result<(String, bool)> {
-        let (folder, generation, uid) = self.locate(entry)?;
+        let mut st = self.state.lock().await;
+        let (_, folder, generation, uid) = self.resolve(&mut st.wire, entry).await?;
         if section.is_empty() || section.len() > 100 || !section.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
             return Err(Error::Unsupported);
         }
-        let mut st = self.state.lock().await;
+
         if st.wire.examine(&folder.name).await?.0 != generation {
             return Err(Error::InvalidCheckpoint);
         }
@@ -674,8 +682,9 @@ impl Imap {
     }
     /// An attached message's own header (BODY[n.HEADER]).
     async fn part_header(&self, entry: &str, section: &str) -> Result<Vec<u8>> {
-        let (folder, generation, uid) = self.locate(entry)?;
         let mut st = self.state.lock().await;
+        let (_, folder, generation, uid) = self.resolve(&mut st.wire, entry).await?;
+
         if st.wire.examine(&folder.name).await?.0 != generation {
             return Err(Error::InvalidCheckpoint);
         }
@@ -716,7 +725,7 @@ impl Imap {
         let f: Vec<&str> = checkpoint.split(':').collect();
         let [g, high, then] = f.as_slice() else { return Ok(None) };
         let (Ok(g), Ok(high), Ok(then)) = (g.parse::<u32>(), high.parse::<u32>(), then.parse::<u64>()) else { return Ok(None) };
-        if g != generation {
+        if g != generation || (self.gmail() && self.known.get(stream).is_some_and(|rows| rows.keys().any(|k| !self.gmail_locations.contains_key(k)))) {
             return Ok(None);
         }
         let here: BTreeMap<u32, (String, (bool, bool))> = self.known.get(stream).map(|m| m.iter().filter_map(|(k, v)| self.locate(k).ok().filter(|(_, gg, _)| *gg == generation).map(|(_, _, u)| (u, (k.clone(), *v)))).collect()).unwrap_or_default();
@@ -731,12 +740,13 @@ impl Imap {
         }
         // New UIDs: above high (UIDs only grow in a generation). With QRESYNC an expunge may hide
         // new mail in the count, so they are always asked for when anything changed.
-        let new: Vec<u32> = if exists as usize > here.len() || (self.qresync && modseq != then) { wire.search_uids(&format!("UID SEARCH UID {}:*", high.saturating_add(1))).await?.into_iter().filter(|u| *u > high).collect() } else { vec![] };
+        let mut new: Vec<u32> = if exists as usize > here.len() || ((self.qresync || self.gmail()) && modseq != then) { wire.search_uids(&format!("UID SEARCH UID {}:*", high.saturating_add(1))).await?.into_iter().filter(|u| *u > high).collect() } else { vec![] };
         if !self.qresync && exists as usize != here.len() + new.len() {
             return Ok(None);
         }
         let mut corrections = VecDeque::new();
         let mut vanished: Vec<SequenceSet> = vec![];
+        let mut changed_labels = Vec::new();
         if modseq != then && high > 0 {
             let q = if self.qresync { format!("UID FETCH 1:{high} (UID FLAGS) (CHANGEDSINCE {then} VANISHED)") } else { format!("UID FETCH 1:{high} (UID FLAGS) (CHANGEDSINCE {then})") };
             for d in wire.query(&q).await?.data {
@@ -744,9 +754,13 @@ impl Imap {
                     Data::Fetch { items, .. } => {
                         if let Some((uid, unread, starred)) = mime::flags(items.as_ref())
                             && let Some((key, before)) = here.get(&uid)
-                            && *before != (unread, starred)
                         {
-                            corrections.push_back(s::Change::Flags { entry: key.clone(), unread, starred });
+                            if self.gmail() {
+                                // MODSEQ advances on a label edit even if FLAGS are unchanged.
+                                changed_labels.push(uid);
+                            } else if *before != (unread, starred) {
+                                corrections.push_back(s::Change::Flags { entry: key.clone(), unread, starred });
+                            }
                         }
                     }
                     Data::Vanished { earlier: true, known_uids } => vanished.push(known_uids),
@@ -762,71 +776,12 @@ impl Imap {
         }
         corrections.extend(gone.into_iter().map(|k| s::Change::RemoveEntry(k.clone())));
         let mut p = empty(new.iter().copied().max().unwrap_or(high).max(high));
+        new.extend(changed_labels);
+        new.sort_unstable();
+        new.dedup();
         p.missing = new.into_iter().rev().collect();
         p.corrections = corrections;
         Ok(Some(p))
-    }
-    /// Gmail's All Mail: what of the mail put there from here is still there, and its flags. None
-    /// of the rest is listed (it's in the account's other folders, or archived elsewhere), so this
-    /// reads the messages known and nothing else. Its checkpoints say 0 for the highest UID listed;
-    /// one that says more is an older build's, which listed the whole folder: those copies go.
-    async fn all_mail_plan(&self, wire: &mut wire::Wire, stream: &str, generation: u32, modseq: Option<u64>, progress: &s::Progress) -> Result<Plan> {
-        let field = |v: Option<&str>, n: usize| v.and_then(|v| v.split(':').nth(n)).map(str::to_owned);
-        let listed = |v: Option<&str>| field(v, 1).is_some_and(|high| high != "0");
-        let checkpoint = progress.checkpoint.as_deref();
-        let whole = listed(checkpoint) || listed(progress.continuation.as_deref());
-        let mut corrections = VecDeque::new();
-        let mut here: BTreeMap<u32, (&String, (bool, bool))> = BTreeMap::new();
-        for (key, flags) in self.known.get(stream).into_iter().flatten() {
-            match self.locate(key)? {
-                (_, g, u) if g == generation && !whole => {
-                    here.insert(u, (key, *flags));
-                }
-                _ => corrections.push_back(s::Change::RemoveEntry(key.clone())),
-            }
-        }
-        let unmoved = modseq.is_some() && field(checkpoint, 0) == Some(generation.to_string()) && field(checkpoint, 2).and_then(|v| v.parse().ok()) == modseq;
-        if !unmoved {
-            let uids: Vec<u32> = here.keys().copied().collect();
-            for set in uids.chunks(500) {
-                let q = set.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
-                let there = wire.search_uids(&format!("UID SEARCH UID {q}")).await?;
-                let unread = wire.search_uids(&format!("UID SEARCH UID {q} UNSEEN")).await?;
-                let starred = wire.search_uids(&format!("UID SEARCH UID {q} FLAGGED")).await?;
-                for u in set {
-                    let (key, before) = here[u];
-                    let now = (unread.contains(u), starred.contains(u));
-                    if !there.contains(u) {
-                        corrections.push_back(s::Change::RemoveEntry(key.clone()));
-                    } else if now != before {
-                        corrections.push_back(s::Change::Flags { entry: key.clone(), unread: now.0, starred: now.1 });
-                    }
-                }
-            }
-        }
-        Ok(Plan { incomplete: None, stream: stream.into(), generation, high: 0, modseq, missing: VecDeque::new(), corrections })
-    }
-    /// Mail just come into a Gmail inbox that was put in All Mail from here before: brought back
-    /// somewhere else. The inbox's copy is the one listed now, so All Mail's goes.
-    async fn back_in_inbox(&self, wire: &mut wire::Wire, mids: &[String]) -> Result<Vec<s::Change>> {
-        let Some((all, f)) = self.folders.iter().find(|(_, f)| f.all_mail) else { return Ok(vec![]) };
-        let Some(known) = self.known.get(all).filter(|k| !k.is_empty()) else { return Ok(vec![]) };
-        let keys: Vec<String> = mids.iter().filter(|m| !m.is_empty() && m.is_ascii() && !m.contains(['"', '\\', '\r', '\n'])).map(|m| format!("HEADER Message-ID \"<{m}>\"")).collect();
-        if keys.is_empty() {
-            return Ok(vec![]);
-        }
-        let (generation, _) = wire.examine(&f.name).await?;
-        let mut out = vec![];
-        for set in keys.chunks(8) {
-            let q = set[1..].iter().fold(set[0].clone(), |q, k| format!("OR {k} {q}"));
-            for uid in wire.search_uids(&format!("UID SEARCH {q}")).await? {
-                let key = format!("{all}:{generation}:{uid}");
-                if known.contains_key(&key) {
-                    out.push(s::Change::RemoveEntry(key));
-                }
-            }
-        }
-        Ok(out)
     }
     fn append_limit(&self) -> Option<u64> {
         // RFC 7889: APPENDLIMIT=N for every folder (a bare APPENDLIMIT means per folder: not read).
@@ -919,45 +874,51 @@ impl Imap {
             state.flag_uids.sort_unstable();
         }
         let at = state.flag_uids.partition_point(|u| *u <= cursor.after);
-        let end = (at + 512).min(state.flag_uids.len());
+        let window = if self.gmail() { 64 } else { 512 };
+        let end = (at + window).min(state.flag_uids.len());
         if at == end { state.flag_scope = None; state.flag_uids.clear(); return Ok(None) }
         stage("IMAP FETCH stored flags", Some((at, state.flag_uids.len())));
         let batch = state.flag_uids[at..end].to_vec();
-        let query = format!("UID FETCH {} (UID FLAGS)", uid_set(&batch));
-        let mut flags = BTreeMap::new();
-        match state.wire.inventory(&query).await {
-            Ok(reply) => {
-                for d in reply.data {
-                    if let Data::Fetch { items, .. } = d && let Some((u, unread, starred)) = mime::flags(items.as_ref())
-                        && batch.binary_search(&u).is_ok() {
-                        flags.insert(u, (unread, starred));
+        let changes = if self.gmail() {
+            self.gmail_fetch(state, &r.stream, generation, &batch, false).await?.into_values().flatten().collect()
+        } else {
+            let query = format!("UID FETCH {} (UID FLAGS)", uid_set(&batch));
+            let mut flags = BTreeMap::new();
+            match state.wire.inventory(&query).await {
+                Ok(reply) => {
+                    for d in reply.data {
+                        if let Data::Fetch { items, .. } = d && let Some((u, unread, starred)) = mime::flags(items.as_ref())
+                            && batch.binary_search(&u).is_ok() {
+                            flags.insert(u, (unread, starred));
+                        }
+                    }
+                }
+                Err(e) if s::unreadable(&e).is_some() => self.reconnect(state, &self.folders[&r.stream].name, generation).await?,
+                Err(e) => return Err(e),
+            }
+            let omitted: Vec<_> = batch.iter().copied().filter(|uid| !flags.contains_key(uid)).collect();
+            if !omitted.is_empty() {
+                // Missing FETCH may mean expunged, or an unreadable FLAGS. Verify membership
+                // before applying any correction. At most three extra searches per batch.
+                let scope = format!("UID SEARCH UID {}", uid_set(&omitted));
+                let members = state.wire.inventory(&scope).await?.uids()?;
+                if !members.is_empty() {
+                    let unread: std::collections::BTreeSet<_> = state.wire.inventory(&format!("{scope} UNSEEN")).await?.uids()?.into_iter().collect();
+                    let starred: std::collections::BTreeSet<_> = state.wire.inventory(&format!("{scope} FLAGGED")).await?.uids()?.into_iter().collect();
+                    for u in members.into_iter().filter(|u| omitted.binary_search(u).is_ok()) {
+                        flags.insert(u, (unread.contains(&u), starred.contains(&u)));
                     }
                 }
             }
-            Err(e) if s::unreadable(&e).is_some() => self.reconnect(state, &self.folders[&r.stream].name, generation).await?,
-            Err(e) => return Err(e),
-        }
-        let omitted: Vec<_> = batch.iter().copied().filter(|uid| !flags.contains_key(uid)).collect();
-        if !omitted.is_empty() {
-            // Missing FETCH may mean expunged, or an unreadable FLAGS. Verify membership
-            // before applying any correction. At most three extra searches per batch.
-            let scope = format!("UID SEARCH UID {}", uid_set(&omitted));
-            let members = state.wire.inventory(&scope).await?.uids()?;
-            if !members.is_empty() {
-                let unread: std::collections::BTreeSet<_> = state.wire.inventory(&format!("{scope} UNSEEN")).await?.uids()?.into_iter().collect();
-                let starred: std::collections::BTreeSet<_> = state.wire.inventory(&format!("{scope} FLAGGED")).await?.uids()?.into_iter().collect();
-                for u in members.into_iter().filter(|u| omitted.binary_search(u).is_ok()) {
-                    flags.insert(u, (unread.contains(&u), starred.contains(&u)));
+            let mut changes = vec![];
+            for (uid, (unread, starred)) in flags {
+                let entry = format!("{}:{generation}:{uid}", r.stream);
+                if self.known[&r.stream].get(&entry) != Some(&(unread, starred)) {
+                    changes.push(s::Change::Flags { entry, unread, starred });
                 }
             }
-        }
-        let mut changes = vec![];
-        for (uid, (unread, starred)) in flags {
-            let entry = format!("{}:{generation}:{uid}", r.stream);
-            if self.known[&r.stream].get(&entry) != Some(&(unread, starred)) {
-                changes.push(s::Change::Flags { entry, unread, starred });
-            }
-        }
+            changes
+        };
         stage("IMAP FETCH stored flags", Some((end, state.flag_uids.len())));
         let after = if end == state.flag_uids.len() { state.flag_scope = None; state.flag_uids.clear(); u32::MAX } else { batch[batch.len()-1] };
         Ok(Some(s::ChangePage { changes, end: s::PageEnd::Window(Cursor { after, ..cursor }.token()) }))
@@ -1090,7 +1051,9 @@ impl Imap {
         let mut corrections = vec![];
         for (key, _) in self.known.get(stream).into_iter().flatten() {
             let (_, g, uid) = self.locate(key)?;
-            if (g != generation || !ids.remove(&uid)) && incomplete.is_none() {
+            let present = g == generation && ids.contains(&uid);
+            if present && (!self.gmail() || self.gmail_locations.contains_key(key)) { ids.remove(&uid); }
+            if !present && incomplete.is_none() {
                 corrections.push(s::Change::RemoveEntry(key.clone()));
             }
         }
@@ -1183,15 +1146,29 @@ impl Imap {
             missing: recent.into(), corrections: VecDeque::new() }))
     }
     async fn pull_window(&self, state: &mut State, r: &s::PullRequest, folder: &Folder) -> Result<s::ChangePage> {
+        // Gmail's All Mail covers every ordinary label, even when archived with no label.
+        // Keep the Inbox's fast new-mail path. A pre-24 folder gets a real reconciliation to
+        // bind its legacy UIDs before its labels can be supplied entirely by All Mail.
+        if self.gmail() && self.folders.values().any(|f| f.all_mail) && !folder.all_mail
+            && !matches!(folder.role, s::Role::Inbox | s::Role::Trash | s::Role::Junk)
+            && self.known.get(&r.stream).is_none_or(|known| known.keys().all(|k| self.gmail_locations.contains_key(k))) {
+            return Ok(s::ChangePage { changes: vec![], end: s::PageEnd::Complete("gmail-labels".into()) });
+        }
         stage("IMAP EXAMINE", None);
         let (generation, exists, modseq) = state.wire.examine_state(&folder.name).await.map_err(|e| at_stage(e, "IMAP EXAMINE", "mailbox state"))?;
-        // All Mail on Gmail mirrors other folders. This client inventories only its known copies.
+        if self.gmail() && let (Some(m), Some(checkpoint)) = (modseq, r.progress.checkpoint.as_deref())
+            && r.progress.continuation.is_none() && checkpoint.split(':').count() == 3
+            && checkpoint.split(':').next().and_then(|v| v.parse::<u32>().ok()) == Some(generation)
+            && checkpoint.split(':').nth(2).and_then(|v| v.parse::<u64>().ok()) == Some(m)
+            && self.known.get(&r.stream).map_or(0,BTreeMap::len) == exists as usize {
+            return Ok(s::ChangePage { changes: vec![], end: s::PageEnd::Complete(checkpoint.to_owned()) });
+        }
         // A head-only check has no HISTORY scope, so it cannot replace the main job's estimate.
-        if !folder.all_mail {
+        if !self.gmail() || folder.all_mail || matches!(folder.role, s::Role::Trash | s::Role::Junk) {
             let _observed = HISTORY.try_with(|progress| {
                 if state.observed_totals.get(&r.stream) != Some(&(exists as usize)) {
                     state.observed_totals.insert(r.stream.clone(), exists as usize);
-                    let total = self.folders.keys().map(|stream| {
+                    let total = self.folders.iter().filter(|(_,f)| !self.gmail() || f.all_mail || matches!(f.role, s::Role::Trash | s::Role::Junk)).map(|(stream,_)| {
                         state.observed_totals.get(stream).copied()
                             .unwrap_or_else(|| self.known.get(stream).map_or(0, BTreeMap::len))
                     }).sum();
@@ -1228,11 +1205,11 @@ impl Imap {
             let since = imap_day(now - s::download::RECENT_MS);
             let query = if floor == 0 { format!("UID SEARCH SINCE {since}") }
                 else { format!("UID SEARCH UID {}:* SINCE {since}", floor.saturating_add(1)) };
-            let mut ids = if folder.all_mail { vec![] } else { state.wire.inventory(&query).await?.uids()? };
+            let mut ids = state.wire.inventory(&query).await?.uids()?;
             ids.retain(|u| *u > floor && !self.known.get(&r.stream).is_some_and(|m| m.contains_key(&format!("{}:{generation}:{u}", r.stream))));
             ids.sort_unstable_by(|a,b| b.cmp(a));
             ids.truncate(r.page_size.min(32));
-            let mut fetched = self.fetch_headers(state, &r.stream, generation, &ids).await?;
+            let mut fetched = self.read_uids(state, &r.stream, generation, &ids).await?;
             let changes = ids.iter().filter_map(|u| fetched.remove(u)).flatten().collect();
             // A policy-only page must not discard a committed flag scan.
             let cursor = r.progress.continuation.as_deref().filter(|s| s.contains(":f:"))
@@ -1251,7 +1228,6 @@ impl Imap {
             Some(_) => return Err(Error::InvalidCheckpoint),
             None => {
                 let quick = match (modseq, r.progress.checkpoint.as_deref()) {
-                    _ if folder.all_mail => Some(self.all_mail_plan(&mut state.wire, &r.stream, generation, modseq, &r.progress).await?),
                     (Some(m), Some(ck)) if r.progress.continuation.is_none() => self.quick_plan(&mut state.wire, &r.stream, generation, exists, m, ck).await?,
                     _ if r.progress.checkpoint.is_none() && r.progress.continuation.is_none() => self.recent_plan(state, &r.stream, generation, exists).await?,
                     _ => None,
@@ -1270,7 +1246,7 @@ impl Imap {
                 };
                 state.planned_headers = fresh.missing.len();
                 fresh.modseq = if cursor.after != 0 { (cursor.watermark != 0).then_some(cursor.watermark) } else { modseq };
-                if state.recent.is_none() && !fresh.missing.is_empty()
+                if !folder.all_mail && state.recent.is_none() && !fresh.missing.is_empty()
                     && let Some(unread) = state.wire.unseen_count(&folder.name).await?
                 {
                     provider = Some(s::Change::ProviderCount { collection: r.stream.clone(), total: u64::from(exists), unread: u64::from(unread), conversations: false });
@@ -1293,18 +1269,14 @@ impl Imap {
             .drain(..p.missing.len().min(limit - (changes.len() - usize::from(counted))))
             .collect();
         if !uids.is_empty() {
-            let mut fetched = self.fetch_headers(state, &r.stream, generation, &uids).await?;
-            let mids: Vec<String> = match folder.role {
-                s::Role::Inbox => fetched.values().flatten().filter_map(|c| if let s::Change::MailHeaders { headers, .. } = c { Some(headers.mid.clone()) } else { None }).collect(),
-                _ => vec![],
-            };
+            let mut fetched = self.read_uids(state, &r.stream, generation, &uids).await?;
             for uid in uids {
                 if let Some(group) = fetched.remove(&uid) {
                     changes.extend(group);
                 }
             }
-            changes.extend(self.back_in_inbox(&mut state.wire, &mids).await?);
         }
+        if self.gmail() { self.gmail_departures(state, &mut changes).await?; }
         let end = if !p.missing.is_empty() || !p.corrections.is_empty() {
             let next = p.missing.front().copied().unwrap_or(0);
             let token = if cursor.after != 0 {
@@ -1347,7 +1319,7 @@ impl s::Source for Imap {
                     endpoint: None,
                 },
                 mark_hue: 180.,
-                filing: s::Filing::Folders,
+                filing: if self.gmail() { s::Filing::Labels } else { s::Filing::Folders },
                 label_colors: vec![],
                 stream: collections
                     .first()
@@ -1356,7 +1328,7 @@ impl s::Source for Imap {
                 collections,
                 capabilities: vec![
                     (s::Feature::Parts, s::Support::Native),
-                    (s::Feature::Threads, s::Support::LocalOnly),
+                    (s::Feature::Threads, if self.gmail() { s::Support::Native } else { s::Support::LocalOnly }),
                 ],
             })
         })
@@ -1371,6 +1343,16 @@ impl s::Source for Imap {
             let estimate = || HISTORY.try_with(|p| p.snapshot().estimate).ok().flatten();
             let before = estimate();
             let mut result = self.pull_window(&mut state, &r, folder).await;
+            // Only successful pages can become the basis for skipping another folder's headers.
+            if self.gmail() && let Ok(page) = &result {
+                for change in &page.changes {
+                    match change {
+                        s::Change::Entry(e) => { if let Some(id) = self.gmail_id(&e.key) { state.gmail_seen.insert(id); } }
+                        s::Change::RemoveEntry(e) => { if let Some(id) = self.gmail_id(e) { state.gmail_seen.remove(&id); } }
+                        _ => {}
+                    }
+                }
+            }
             if let Ok(page) = &mut result && let Some(total) = estimate().filter(|n| Some(*n) != before) {
                 page.changes.push(s::Change::Estimate { messages: total as u64 });
             }
@@ -1456,18 +1438,19 @@ impl s::Source for Imap {
     fn raw_message<'a>(&'a self, entry: &'a str, cap: usize) -> s::Call<'a, Vec<u8>> {
         Box::pin(async move {
             // BODY.PEEK[] (nothing marked read) in 4 MB windows, under the response limit.
-            let (folder, generation, uid) = self.locate(entry)?;
+            let mut st = self.state.lock().await;
+            let (_, folder, generation, uid) = self.resolve(&mut st.wire, entry).await?;
             let name = folder.name.clone();
             let len = 4 * 1024 * 1024;
             let mut out = vec![];
             loop {
-                let mut st = self.state.lock().await;
+
                 if st.wire.examine(&name).await?.0 != generation {
                     return Err(Error::InvalidCheckpoint);
                 }
                 let cmd = format!("UID FETCH {uid} (UID BODY.PEEK[]<{}.{len}>)", out.len());
                 let reply = st.wire.query(&cmd).await?;
-                drop(st);
+
                 let mut got = None;
                 for d in reply.data {
                     if let Data::Fetch { items, .. } = d {
@@ -1594,7 +1577,13 @@ impl s::Source for Imap {
                     let Data::Fetch { items, .. } = data else { continue };
                     if !mime::flags(items.as_ref()).is_some_and(|v| v.0 == uid)
                         || !items.as_ref().iter().any(|i| matches!(i, Item::BodyExt { section: Some(Section::Header(None)), data, .. } if data.0.is_some())) { continue; }
-                    let changes = mime::header(self.authserv.as_deref(), &self.account, box_id, g, items.as_ref()).map_err(at("client at IMAP FETCH Message-ID"))?;
+                    let mut changes = mime::header(self.authserv.as_deref(), &self.account, box_id, g, items.as_ref()).map_err(at("client at IMAP FETCH Message-ID"))?;
+                    if self.gmail() {
+                        let records = st.wire.gmail_messages(&[uid]).await?;
+                        let m = records.iter().find(|m|m.uid == uid).ok_or(Error::Uncertain)?;
+                        self.mapped_headers(&mut changes,m,box_id);
+                        changes.push(s::Change::ImapLocation { location: format!("{box_id}:{g}:{uid}"), entry:self.gmail_entry(m), folder:box_id.into() });
+                    }
                     verified = true;
                     if changes.iter().any(|c| matches!(c, s::Change::MailHeaders { headers, .. } if inbox_mail::bare_id(&headers.mid) == Some(mid))) {
                         if found.is_some() { return Err(Error::Uncertain); }
@@ -1612,12 +1601,13 @@ impl s::Source for Imap {
     }
     fn compose_headers<'a>(&'a self, key: &'a str) -> s::Call<'a, s::MailHeaders> {
         Box::pin(async move {
-            let (folder, g, uid) = self.locate(key)?;
             let mut st = self.state.lock().await;
+            let (stream, folder, g, uid) = self.resolve(&mut st.wire, key).await?;
+
             if st.wire.examine(&folder.name).await?.0 != g {
                 return Err(Error::InvalidCheckpoint);
             }
-            let stream = key.rsplitn(3, ':').nth(2).ok_or(Error::Protocol)?;
+
             for d in st.wire.query(&format!("UID FETCH {uid} (UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER])")).await?.data{
             if let Data::Fetch{items,..}=d && mime::flags(items.as_ref()).is_some_and(|v|v.0==uid){
                 for ch in mime::header(self.authserv.as_deref(), &self.account,stream,g,items.as_ref())?{if let s::Change::MailHeaders{headers,..}=ch{return Ok(headers)}}
@@ -1667,10 +1657,6 @@ impl s::Source for Imap {
         Box::pin(async move {
             let key = q.collection.clone().ok_or(Error::Unsupported)?;
             let f = self.folders.get(&key).ok_or(Error::Gone)?;
-            // What it finds there is in the account's other folders, or isn't listed at all.
-            if f.all_mail {
-                return Err(Error::Unsupported);
-            }
             let quote = |v: &str| -> Result<String> {
                 if v.is_empty() || !v.is_ascii() || v.chars().any(char::is_control) {
                     return Err(Error::Unsupported);
@@ -1721,13 +1707,26 @@ impl s::Source for Imap {
             }
             let mut st = self.state.lock().await;
             let (uv, _) = st.wire.examine(&f.name).await?;
-            let mut uids = st.wire.search_uids(&format!("UID SEARCH {}", keys.join(" "))).await?;
+            let mut uids = if f.all_mail && q.collection_scope {
+                // The displayed Archive is narrower than the All Mail UID namespace. Apply
+                // this on the server before LIMIT so newer Inbox mail cannot hide older hits.
+                st.wire.gmail_archive_search(&keys.join(" ")).await?
+            } else {
+                st.wire.search_uids(&format!("UID SEARCH {}", keys.join(" "))).await?
+            };
             // The next pull examines its own folder again.
             st.plan = None;
             uids.sort_unstable();
             let total = uids.len();
             let take = q.limit.clamp(1, 1000);
-            let entries = uids.into_iter().rev().take(take).map(|u| format!("{key}:{uv}:{u}")).collect();
+            let uids: Vec<_> = uids.into_iter().rev().take(take).collect();
+            let entries = if self.gmail() {
+                let mut entries = Vec::new();
+                for batch in uids.chunks(64) {
+                    entries.extend(st.wire.gmail_messages(batch).await?.iter().filter(|m| batch.contains(&m.uid)).map(|m|self.gmail_entry(m)));
+                }
+                entries
+            } else { uids.iter().map(|u| format!("{key}:{uv}:{u}")).collect() };
             Ok(s::HitPage { entries, continuation: None, complete: total <= take })
         })
     }
@@ -1748,13 +1747,14 @@ impl s::Source for Imap {
     }
     fn reread<'a>(&'a self, entry: &'a str) -> s::Call<'a, Vec<s::Change>> {
         Box::pin(async move {
-            let (folder, g, uid) = self.locate(entry)?;
             let mut st = self.state.lock().await;
+            let (stream, folder, g, uid) = self.resolve(&mut st.wire, entry).await?;
+
             if st.wire.examine(&folder.name).await?.0 != g {
                 return Err(Error::Gone);
             }
-            let stream = entry.rsplitn(3, ':').nth(2).ok_or(Error::Protocol)?;
-            let mut result = self.fetch_headers(&mut st, stream, g, &[uid]).await?;
+
+            let mut result = if self.gmail() { self.gmail_fetch(&mut st,stream,g,&[uid],true).await? } else { self.fetch_headers(&mut st,stream,g,&[uid]).await? };
             if let Some(mut changes) = result.remove(&uid) {
                 for c in &changes {
                     if let s::Change::Problem { reason, .. } = c
@@ -1771,7 +1771,7 @@ impl s::Source for Imap {
                         return Err(Error::Provider(s::ProviderFailure { domain, ..s::ProviderFailure::local(kind, code) }));
                     }
                 }
-                changes.insert(0, s::Change::RemoveEntry(entry.to_owned()));
+                if !self.gmail() { changes.insert(0, s::Change::RemoveEntry(entry.to_owned())); }
                 return Ok(changes);
             }
             Err(Error::Gone)
@@ -1779,8 +1779,9 @@ impl s::Source for Imap {
     }
     fn one_click_check<'a>(&'a self, entry: &'a str) -> s::Call<'a, Option<String>> {
         Box::pin(async move {
-            let (folder, g, uid) = self.locate(entry)?;
             let mut st = self.state.lock().await;
+            let (_, folder, g, uid) = self.resolve(&mut st.wire, entry).await?;
+
             if st.wire.examine(&folder.name).await?.0 != g {
                 return Err(Error::InvalidCheckpoint);
             }
@@ -1812,8 +1813,10 @@ impl s::Source for Imap {
         Box::pin(async move {
             // A copy still in its folder is still a draft: not sent from anywhere.
             for e in entries {
-                let Ok((folder, g, uid)) = self.locate(e) else { continue };
                 let mut st = self.state.lock().await;
+                let (folder,g,uid) = match self.draft_address(&mut st.wire,e).await {
+                    Ok(location) => location, Err(Error::Gone) => continue, Err(e) => return Err(e),
+                };
                 let (now, _) = st.wire.examine(&folder.name).await?;
                 if now == g && !st.wire.search_uids(&format!("UID SEARCH UID {uid}")).await?.is_empty() {
                     return Ok(None);
@@ -1836,7 +1839,8 @@ impl s::Source for Imap {
                 let mut st = self.state.lock().await;
                 let (g, _) = st.wire.examine(&f.name).await?;
                 if let Some(uid) = st.wire.search_uids(&format!("UID SEARCH SINCE {day} SUBJECT \"{}\"{to}", l.subject)).await?.into_iter().max() {
-                    return Ok(Some((format!("{sent}:{g}:{uid}"), true)));
+                    let copy = self.copy_identity(&mut st.wire,sent,g,uid).await?;
+                    return Ok(Some((copy.entry, true)));
                 }
             }
             Ok(None)
@@ -1847,6 +1851,15 @@ impl s::Source for Imap {
             let mut st = self.state.lock().await;
             let mut changes = vec![];
             for t in r.targets {
+                if self.gmail() && let Some(id) = self.gmail_id(&t.key) {
+                    let (stream, _, _, uid) = match self.gmail_address(&mut st.wire,id,None).await {
+                        Ok(v) => v, Err(Error::Gone) => return Ok(s::Evidence::Absent), Err(e) => return Err(e),
+                    };
+                    let records = st.wire.gmail_messages(&[uid]).await?;
+                    let m = records.iter().find(|m| m.uid == uid && m.message == id).ok_or(Error::Uncertain)?;
+                    changes.push(self.placement(m,stream));
+                    continue;
+                }
                 let (folder, generation, uid) = self.locate(&t.key)?;
                 if st.wire.examine(&folder.name).await?.0 != generation {
                     return Err(Error::InvalidCheckpoint);

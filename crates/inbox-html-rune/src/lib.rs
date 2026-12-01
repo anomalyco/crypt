@@ -62,7 +62,7 @@ pub const MAX_CACHED_TILES: usize = 12;
 /// How far below the window's top, and above it, a tile is still painted (points): a tall
 /// window's height below and half of it above, so a scroll finds its tiles painted.
 const OFF_SCREEN_BELOW: f32 = 1800.0;
-const OFF_SCREEN_ABOVE: f32 = 900.0;
+const OFF_SCREEN_ABOVE: f32 = 1800.0;
 
 /// The event for opening `url` from a message, or None: only https, http and mailto are ever
 /// opened (`inbox_html::link_opens`); javascript:, data:, file: and custom schemes do nothing.
@@ -613,6 +613,12 @@ impl HtmlViewState {
         self.inner.borrow().doc.blocked_pictures()
     }
 
+    /// The services that serve the message's tracking pictures
+    /// (`PreparedHtml::tracker_services`): the byline counts them with its links' services.
+    pub fn tracker_services(&self) -> Vec<String> {
+        self.inner.borrow().doc.tracker_services().to_vec()
+    }
+
     /// How far from the top (points) the message shows only its background
     /// (`PreparedHtml::leading_blank_pt`): the reader trims that much blank space from the top of
     /// prose-like mail.
@@ -1137,17 +1143,23 @@ pub fn html_body_view<S: 'static>(
         .cursor(cursor)
         .child(tiles_col)
         .child(layer)
-        .on_layout(move |s: &mut S, [_x, y, w, _h]| {
+        .on_layout_tx(move |s: &mut S, [_x, y, w, _h], tx: &mut Tx| {
             let content_w = (w - pad_x * 2.0).max(120.0);
+            let mut needs_rebuild = false;
             if let Some(v) = access_mut(s) {
                 // Laying the sender's page out at a new width: this message's own work.
-                v.guard_mut("layout", |v| {
+                let res = v.guard_mut("layout", |v| {
                     let mut st = v.inner.borrow_mut();
                     st.window_y = Some(y + pad_y);
                     st.drop_far();
                     drop(st);
-                    v.sync_geometry(content_w, scale);
+                    let synced = v.sync_geometry(content_w, scale);
+                    synced && v.wake.is_none()
                 });
+                needs_rebuild = res != Some(false);
+            }
+            if !needs_rebuild {
+                tx.live_only();
             }
         })
         .on_pointer_move_local(move |s: &mut S, p: PointerEvent, tx: &mut Tx| {

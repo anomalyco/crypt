@@ -111,6 +111,8 @@ pub struct Files {
     all: HashSet<String>,
     images: Option<rune::ImageCache>,
     thumbs: RefCell<HashMap<PathBuf, rune::Image>>,
+    /// Photos decoded at the reading column's size (try/conversation-flow's grid and carousel).
+    photos: RefCell<HashMap<PathBuf, rune::Image>>,
 }
 
 /// A message with more files than this shows the first `FEW` and a row for the rest.
@@ -260,6 +262,29 @@ impl Files {
     pub fn pictures_ready(&self) -> usize {
         self.thumbs.borrow().values().filter(|i| i.is_ready()).count()
     }
+    /// A fetched photo decoded large enough to fill the reading column (`PHOTO_PT`), and its size
+    /// in pixels; the same limits as `thumb`.
+    pub fn photo(&self, path: &Path, mime: &str, bytes: u64) -> Option<(rune::Pixels, [f32; 2])> {
+        let m = mime.to_ascii_lowercase();
+        if !matches!(m.as_str(), "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp") || bytes > THUMB_MAX || bytes == 0 {
+            return None;
+        }
+        let images = self.images.as_ref()?;
+        let mut photos = self.photos.borrow_mut();
+        if photos.len() >= THUMBS_KEPT && !photos.contains_key(path) {
+            photos.clear();
+        }
+        let img = photos.entry(path.to_owned()).or_insert_with(|| images.file(path, PHOTO_PT, 2.0));
+        if !img.is_ready() {
+            return None;
+        }
+        let [w, h] = img.size()?;
+        (w > 0 && h > 0).then(|| (img.pixels().clone(), [w as f32, h as f32]))
+    }
+    /// How many large photos are decoded: the reader draws again when one lands.
+    pub fn photos_ready(&self) -> usize {
+        self.photos.borrow().values().filter(|i| i.is_ready()).count()
+    }
     /// The picture of a fetched image, once decoded (at `PREVIEW_PT`, large enough to recognise
     /// in a file's preview), and its size in pixels. At most `THUMBS_KEPT` are kept decoded.
     pub fn thumb(&self, path: &Path, mime: &str, bytes: u64) -> Option<(rune::Pixels, [f32; 2])> {
@@ -355,6 +380,54 @@ pub fn quick_look_ok(name: &str, mime: &str, detected: Option<&str>, path: Optio
     crate::mail::shield::quietly("files", || quick_look_ok_inner(name, mime, detected, path)).unwrap_or_else(|| false)
 }
 
+/// What a press on a file does, with the file's bytes at `path` when they're here: the reader's
+/// decision, made again by the attachment browser with the same facts and the same words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hand {
+    /// Hand it to the system's app for it (a page once the person has said yes).
+    Open,
+    /// A shortcut, or Outlook's wrapper: Save it; opening one follows its address.
+    Save,
+    /// A page a browser would show: ask first.
+    Ask,
+    /// Quick Look may show it.
+    Look,
+    /// Not a kind the system's panel draws: Inbox's own preview of its kind, name and size.
+    Show,
+    /// Web content and shortcuts open nothing from Space.
+    Nothing,
+}
+
+pub fn hand(name: &str, mime: &str, detected: Option<&str>, path: Option<&Path>, look: bool, trusted: bool) -> Hand {
+    // A sender's name and type, judged inside the person's own actions: a panic here costs the
+    // safe answer, never the app (mail::shield).
+    crate::mail::shield::quietly("files", || hand_inner(name, mime, detected, path, look, trusted)).unwrap_or(if look { Hand::Nothing } else { Hand::Ask })
+}
+
+/// `look`: Space (Quick Look) rather than Return (open it); `trusted`: the person said Open to
+/// this page already. A page asks once; web content and shortcuts never reach Quick Look; what
+/// the panel wouldn't draw is Inbox's own preview.
+fn hand_inner(name: &str, mime: &str, detected: Option<&str>, path: Option<&Path>, look: bool, trusted: bool) -> Hand {
+    let copy = copy_name(name, detected);
+    if look {
+        if shortcut(name, mime) || web_like(mime, name, detected, path) || web_like("", &copy, detected, None) {
+            return Hand::Nothing;
+        }
+        // Outlook's wrapper opens in nothing: Space saves it, as Return does (never a preview).
+        if outlook_wrapper(name, mime) {
+            return Hand::Save;
+        }
+        return if quick_look_ok(name, mime, detected, path) { Hand::Look } else { Hand::Show };
+    }
+    if !trusted && (page_like(mime, name, detected, path) || page_like("", &copy, detected, None)) {
+        return Hand::Ask;
+    }
+    if shortcut(name, mime) || outlook_wrapper(name, mime) {
+        return Hand::Save;
+    }
+    Hand::Open
+}
+
 pub fn shortcut(name: &str, mime: &str) -> bool {
     // A sender's name and type, judged inside the person's own actions: a panic here costs the
     // safe answer, never the app (mail::shield).
@@ -384,10 +457,14 @@ pub fn signature_part(name: &str, mime: &str) -> Option<&'static str> {
 
 /// The size a fetched picture is decoded at for its preview (points, at 2x).
 pub const PREVIEW_PT: f32 = 120.0;
+/// A photo in the reading column's grid or carousel is decoded this large (points).
+pub const PHOTO_PT: f32 = 680.0;
+/// Photos from people are fetched by themselves (the variations) up to this size each.
+pub const PHOTO_MAX: u64 = 16 * 1024 * 1024;
 
 /// What Quick Look may show: kinds its system viewers draw without loading anything (documents,
 /// plain pictures, plain text, sound and video). Everything else (web pages, SVG, Office files,
-/// text clippings, contact cards, archives…) opens as a press opens it.
+/// text clippings, contact cards, archives…) shows in Inbox's own preview (files::hand).
 const LOOKABLE: [&str; 24] = ["pdf", "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "tif", "tiff", "bmp", "txt", "text", "log", "md", "csv", "mp3", "m4a", "aac", "wav", "mp4", "mov", "m4v", "aiff"];
 
 /// Whether a file at `path` (the copy the panel would be handed, or the cached file with the

@@ -1,7 +1,7 @@
 //! One settings sheet, with live effect. Accounts: the mail accounts (each opening its own page:
 //! its folders, the addresses it sends from and their signatures) and adding one. Snippets, then
 //! General (this Mac's notifications, badge, login and email links). Appearance: a small preview,
-//! then mode, accent, density and text size, and a way back to how they come. Inbox, Rules and the
+//! then mode, theme, accent, density and text size, and a way back to how they come. Inbox, Rules and the
 //! senders whose images always show; then Advanced, closed until asked for (OpenCode, agents,
 //! servers, Google clients). A raised sheet like the command
 //! menu, each setting a quiet row, every control the same width so they line up; it scrolls
@@ -13,7 +13,7 @@
 //! one Tab stop, the swatches included, moved through with the arrow keys, which pick as they
 //! go; Escape closes.
 
-use inbox_core::{Accent, Appearance, Density, PresetId, TextSize};
+use inbox_core::{Accent, Appearance, Density, PresetId, TextSize, Theme, ThemeId};
 use rune::{El, Span, Tx, col, el, icon, row, text};
 use rune_kit::{Kit, glyphs};
 
@@ -23,7 +23,7 @@ use crate::mail::{Event, Mail, Overlay};
 use crate::native::{MacChange, MacState, Notify};
 use crate::parts::accounts;
 use crate::parts::keycap;
-use crate::theme::{self, ty, weight};
+use crate::theme::{self, chosen_style, ty, weight};
 
 /// Every setting's control is this wide, so they form one column: nine accents at a full
 /// target each and the current one's name.
@@ -43,7 +43,7 @@ const TARGET: f32 = 32.0;
 pub(super) fn setting(k: &Kit, key: &str, label: &str, control: El) -> El {
     let i = theme::ink(k.dark);
     // A phone's sheet hasn't the width for a label and a wide control side by side.
-    if theme::frame::phone() && matches!(key, "mode" | "accent" | "density" | "text-size" | "bundles" | "codes-done" | "morning-brief" | "auto-images") {
+    if theme::frame::phone() && matches!(key, "mode" | "theme" | "accent" | "density" | "text-size" | "conversations" | "bundles" | "codes-done" | "morning-brief" | "auto-images" | "contact-pictures" | "gravatar") {
         return col()
             .key(key.to_owned())
             .role("presentation")
@@ -209,6 +209,11 @@ fn this_mac<S: Host>(k: &Kit, mac: &MacState) -> El {
 
 /// A quiet text button that puts a part of the settings back.
 fn reset<S: Host>(k: &Kit, key: &str, label: String, event: Event) -> El {
+    row().w_full().px(24.0).pt(2.0).child(quiet::<S>(k, key, label, event))
+}
+
+/// A quiet text button (Reset appearance, Open themes folder).
+fn quiet<S: Host>(k: &Kit, key: &str, label: String, event: Event) -> El {
     let i = theme::ink(k.dark);
     let b = row()
         .key(key.to_owned())
@@ -224,7 +229,7 @@ fn reset<S: Host>(k: &Kit, key: &str, label: String, event: Event) -> El {
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
         .child(text(label).font(ty::UI).color(i.muted).a11y_hidden())
         .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(event.clone(), tx));
-    row().w_full().px(24.0).pt(2.0).child(k.interactive(b))
+    k.interactive(b)
 }
 
 /// A group of choices that is one Tab stop: the arrow keys move through it and pick as they go
@@ -270,6 +275,108 @@ fn accents<S: Host>(k: &Kit, current: Accent) -> El {
     choices("accent-choices", "Accent", items).child(el().grow(1.0).a11y_hidden()).children((!theme::frame::phone()).then(|| text(current.name().to_owned()).font(ty::UI).color(i.muted).a11y_hidden()))
 }
 
+/// The themes: the built-ins, then the person's theme files, three to a line, each with a swatch of
+/// its page and accent in light (left) and dark (right); the current one raised like a segmented
+/// control's chosen segment, its name at 600. One Tab stop; the arrows move and pick.
+fn themes<S: Host>(k: &Kit, current: &ThemeId) -> El {
+    let i = theme::ink(k.dark);
+    let loaded = crate::themes::loaded();
+    let mut all: Vec<(ThemeId, String, theme::ThemeRef, Accent)> = Theme::ALL.iter().map(|&t| (ThemeId::of(t), t.name().to_owned(), theme::ThemeRef::built_in(t), t.accent())).collect();
+    for (at, t) in loaded.themes.iter().enumerate() {
+        all.push((ThemeId(t.id.clone()), t.name.clone(), theme::ThemeRef { base: t.extends, user: Some((at as u32, loaded.generation)) }, t.accent));
+    }
+    let n = all.len();
+    let gap = 6.0;
+    let w = ((control_w() - 2.0 * gap) / 3.0).floor();
+    let half = |r: theme::ThemeRef, accent: Accent, dark: bool, corners: [f32; 4]| {
+        let ti = theme::palette(theme::Look { theme: r, accent, dark, ..theme::look() });
+        row().w(11.0).h_full().center().corners(corners).fill(ti.page).child(el().size(5.0, 5.0).radius(2.5).fill(ti.accent))
+    };
+    let chips: Vec<El> = all
+        .into_iter()
+        .enumerate()
+        .map(|(at, (id, name, r, accent))| {
+            let on = *current == id;
+            let swatch = row().size(24.0, 18.0).radius(5.0).border(1.0, i.edge).a11y_hidden().child(half(r, accent, false, [4.0, 0.0, 0.0, 4.0])).child(half(r, accent, true, [0.0, 4.0, 4.0, 0.0]));
+            let (font, color) = chosen_style(on);
+            let mut c = choice::<S>(k, format!("theme-{}", id.as_str()), name.clone(), on, (at, n), Event::SetTheme(id))
+                .w(w)
+                .h(34.0)
+                .px(8.0)
+                .gap(7.0)
+                .justify_start()
+                .help(name.clone())
+                .child(swatch)
+                .child(text(name).font(font).color(color).truncate().shrink().min_w(0.0).a11y_hidden());
+            if on {
+                c = c.fill(i.chosen).border(1.0, i.chosen_edge);
+            }
+            c
+        })
+        .collect();
+    let mut lines = col().key("theme-choices").w(control_w()).min_w(control_w()).gap(gap).role("radiogroup").label("Theme").focus_group();
+    let mut chips = chips.into_iter().peekable();
+    while chips.peek().is_some() {
+        lines = lines.child(row().gap(gap).children(chips.by_ref().take(3)));
+    }
+    lines
+}
+
+/// Under the themes: a line for each theme file left out (which, and why) and each that loaded
+/// with colours under WCAG AA (which pairs), then the folder and a new theme to start from.
+fn theme_notes<S: Host>(k: &Kit) -> El {
+    let i = theme::ink(k.dark);
+    let loaded = crate::themes::loaded();
+    let line = |key: String, file: &str, words: String| {
+        row()
+            .key(key)
+            .w_full()
+            .px(24.0)
+            .pt(2.0)
+            .pb(4.0)
+            .role("status")
+            .child(text(format!("{file} {words}")).font(ty::UI).color(i.muted).wrap().grow(1.0).shrink().min_w(0.0))
+    };
+    let mut out = col().key("theme-notes").w_full();
+    for (file, why) in &loaded.problems {
+        out = out.child(line(format!("theme-problem-{file}"), file, format!("isn't loaded: {why}")));
+    }
+    for t in &loaded.themes {
+        if let Some(w) = &t.warning {
+            out = out.child(line(format!("theme-warning-{}", t.id), &t.file, format!("loaded, but {w}.")));
+        }
+    }
+    let folder = loaded.folder.is_some();
+    out.children(folder.then(|| {
+        row()
+            .key("theme-actions")
+            .w_full()
+            .px(24.0)
+            .pt(2.0)
+            .gap(20.0)
+            .child(quiet::<S>(k, "themes-folder", crate::words::THEMES_FOLDER.to_owned(), Event::ThemesFolder))
+            .child(quiet::<S>(k, "new-theme", crate::words::NEW_THEME.to_owned(), Event::NewTheme))
+    }))
+}
+
+/// The theme's row: as [`setting`]'s, as tall as its lines of choices, the name beside the first.
+fn theme_setting(k: &Kit, control: El) -> El {
+    if theme::frame::phone() {
+        return setting(k, "theme", "Theme", control);
+    }
+    let i = theme::ink(k.dark);
+    row()
+        .key("theme")
+        .role("presentation")
+        .w_full()
+        .px(24.0)
+        .py(7.0)
+        .gap(16.0)
+        .items_start()
+        .justify_between()
+        .child(row().h(34.0).center_y().child(text("Theme").font(ty::CONTROL).color(i.text).a11y_hidden()))
+        .child(control)
+}
 
 /// The look in miniature: an unread row under the cursor, a read row, a focused button and a
 /// word of selected text, on the page tone.
@@ -427,9 +534,15 @@ fn settings_body<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, composer: &
     }
     body = body.child(heading(k, "appearance-heading", "Appearance")).child(row().w_full().px(24.0).pt(6.0).pb(6.0).child(preview(k)));
     body = body.child(setting(k, "mode", "Mode", segments::<S, Appearance>(k, "Mode", &Appearance::ALL, settings.appearance, Appearance::name, Event::SetAppearance)));
+    body = body.child(theme_setting(k, themes::<S>(k, &settings.theme))).child(theme_notes::<S>(k));
     body = body.child(setting(k, "accent", "Accent", accents::<S>(k, settings.accent)));
     body = body.child(setting(k, "density", "Density", segments::<S, Density>(k, "Density", &Density::ALL, view.density, Density::name, Event::SetDensity)));
     body = body.child(setting(k, "text-size", "Text size", text_sizes::<S>(k, settings.text_size)));
+    // How a conversation between people reads (parts/thread/turns.rs): turns, or every message
+    // with its header.
+    use inbox_core::settings::ReaderStyle;
+    let style = segments::<S, ReaderStyle>(k, "Conversations", &[ReaderStyle::Turns, ReaderStyle::Classic], settings.reader, |r| if r == ReaderStyle::Turns { "Turns" } else { "Classic" }, Event::SetReaderStyle);
+    body = body.child(setting(k, "conversations", "Conversations", style));
     if !settings.is_appearance_default() {
         body = body.child(reset::<S>(k, "reset-appearance", "Reset appearance".to_owned(), Event::ResetAppearance));
     }
@@ -449,6 +562,7 @@ fn settings_body<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, composer: &
     body = body.child(crate::parts::rules::section::<S>(k, mail));
 
     body = body.child(images::<S>(k, mail, composer));
+    body = body.child(pictures::<S>(k, mail));
     body = body.children(crate::parts::quiet::blocked::<S>(k, mail));
     body = body.children(providers(k, mail));
     body = body.children(advanced::<S>(k, mail, accounts, remote, agents, sheet_w));
@@ -458,6 +572,32 @@ fn settings_body<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, composer: &
     body
 }
 
+
+/// Pictures beside people's names in a conversation's turns (mail/faces.rs): from Contacts
+/// (macOS asks once, when it's turned on here, never before) and from Gravatar, both off by
+/// default; a brand's own logo, BIMI and initials need no choice.
+fn pictures<S: Host>(k: &Kit, mail: &Mail) -> El {
+    let i = theme::ink(k.dark);
+    let s = mail.settings();
+    let note = |key: &str, words: &str| row().key(key.to_owned()).w_full().px(24.0).pb(10.0).child(text(words.to_owned()).font(ty::META).color(i.muted).wrap().w_full());
+    let contacts = segments::<S, bool>(k, "From Contacts", &[false, true], s.contact_pictures, |b| if b { "On" } else { "Off" }, Event::SetContactPictures);
+    let gravatar = segments::<S, bool>(k, "From Gravatar", &[false, true], s.gravatar, |b| if b { "On" } else { "Off" }, Event::SetGravatar);
+    use crate::mail::faces::ContactsAccess as A;
+    let access = match crate::mail::faces::contacts_access() {
+        A::Denied | A::Restricted if s.contact_pictures => "macOS doesn't let Crypt read Contacts. Allow it in System Settings › Privacy & Security › Contacts.",
+        A::NotAsked if s.contact_pictures => "macOS asks you once.",
+        _ => "The pictures you've set for people in Contacts, read on this Mac.",
+    };
+    col()
+        .key("pictures")
+        .w_full()
+        .pb(8.0)
+        .child(heading(k, "pictures-heading", "Pictures"))
+        .child(setting(k, "contact-pictures", "From Contacts", contacts))
+        .child(note("contact-pictures-note", access))
+        .child(setting(k, "gravatar", "From Gravatar", gravatar))
+        .child(note("gravatar-note", "Asks Gravatar for each sender's picture, which tells Gravatar whose mail you read. Companies' own logos (BIMI) and initials need nothing."))
+}
 
 /// Images: automatic remote image loading (on by default; trackers, Spam and suspicious mail
 /// stay blocked), with the "Always show images from" exception list shown when automatic loading

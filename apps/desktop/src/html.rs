@@ -72,6 +72,9 @@ struct Entry {
     asked: Option<(Look, Option<(usize, bool)>)>,
     serial: u64,
     blocked: Vec<String>,
+    /// The keys of the pictures the message's pass found to be trackers
+    /// (`PreparedHtml::picture_trackers`): never requested, not even as a redirect's target.
+    refused: Vec<String>,
     /// How many of `blocked` are pictures someone would see (`PreparedHtml::blocked_pictures`).
     pictures: usize,
     /// The document's own size (`PreparedHtml::approx_bytes`), measured once where it was made.
@@ -1079,15 +1082,9 @@ impl Html {
             keep.insert(id.clone());
             if wants_images
                 && !self.pictures.contains_key(&id)
-                && let Some(blocked) = self.entries.get(&id).map(|e| e.blocked.clone()).filter(|b| !b.is_empty())
+                && let Some((blocked, refused)) = self.entries.get(&id).map(|e| (e.blocked.clone(), e.refused.clone())).filter(|(b, _)| !b.is_empty())
             {
-                // Its trackers are never loaded, images shown or not (parts/glance.rs).
-                let blocked = crate::parts::glance::without_trackers(&id, &body, blocked);
-                if blocked.is_empty() {
-                    self.pictures.insert(id.clone(), Pictures { loading: false, ..Pictures::default() });
-                } else {
-                    self.fetch(id.clone(), blocked);
-                }
+                self.fetch(id.clone(), blocked, refused);
             }
             self.tick += 1;
             if let Some(p) = self.pictures.get_mut(&id).filter(|_| wants_images) {
@@ -1130,7 +1127,7 @@ impl Html {
             mine.fold = mail.is_machine(&id) && !mail.is_code_open(&id);
             let look = &mine;
             let target = (look.clone(), images.as_ref().map(|m| (m.len(), images_pending)));
-            let entry = self.entries.entry(id.clone()).or_insert_with(|| Entry { ready: None, made: None, asked: None, serial: 0, blocked: Vec::new(), pictures: 0, bytes: 0 });
+            let entry = self.entries.entry(id.clone()).or_insert_with(|| Entry { ready: None, made: None, asked: None, serial: 0, blocked: Vec::new(), refused: Vec::new(), pictures: 0, bytes: 0 });
             // Its view panicked once (the engine, or painting and laying it out): it stays as its
             // text this run, not laid out again to panic again (an evicted entry comes back as text).
             if self.panicked.contains(&id) {
@@ -1299,12 +1296,13 @@ impl Html {
 
     /// Downloads a message's blocked images on a thread of its own, reporting what arrived every
     /// `REPORT_EVERY`.
-    fn fetch(&mut self, id: String, urls: Vec<String>) {
-        let asked = urls.iter().filter(|u| allowed(u, self.fixture)).collect::<HashSet<_>>().len().min(MAX_URLS);
+    fn fetch(&mut self, id: String, urls: Vec<String>, refused_keys: Vec<String>) {
+        let blocked: HashSet<String> = refused_keys.into_iter().collect();
+        let asked = urls.iter().filter(|u| allowed(u, self.fixture) && !refused(u, &blocked)).collect::<HashSet<_>>().len().min(MAX_URLS);
         self.pictures.insert(id.clone(), Pictures { asked, loading: true, used: self.tick, ..Pictures::default() });
         let (tx, wake) = (self.fetched_tx.clone(), self.wake.clone());
         #[cfg(target_arch = "wasm32")]
-        web::fetch(id, urls, tx, wake);
+        web::fetch(id, urls, blocked, tx, wake);
         #[cfg(not(target_arch = "wasm32"))]
         let (fixture, ca) = (self.fixture, self.fixture_ca.clone());
         #[cfg(not(target_arch = "wasm32"))]
@@ -1314,7 +1312,7 @@ impl Html {
                     wake();
                 }
             };
-            fetch(&urls, fixture, ca.as_deref(), &report);
+            fetch(&urls, &blocked, fixture, ca.as_deref(), &report);
             if tx.send((id.clone(), Arrival::Done)).is_ok() {
                 wake();
             }
@@ -1391,6 +1389,7 @@ fn install(entry: &mut Entry, id: &str, result: Result<PreparedHtml, PrepareErro
             // What Show downloads: the pictures the placeholders and backgrounds promised, never
             // a style sheet, a font or an address on the person's own network.
             entry.blocked = doc.picture_urls();
+            entry.refused = doc.picture_trackers().to_vec();
             entry.pictures = doc.blocked_pictures();
             let mut view = HtmlViewState::new(doc);
             if more && let Some(Ready::Html(prev)) = &entry.ready {
@@ -1432,7 +1431,7 @@ pub fn base_style(look: crate::theme::Look, body: rune::TextStyle) -> BaseStyle 
         text_color: rgba(i.body),
         link_color: rgba(i.accent),
         page_bg: rgba(i.page),
-        light_paper_bg: rgba(crate::theme::page(false)),
+        light_paper_bg: rgba(crate::theme::palette(crate::theme::Look { dark: false, ..look }).page),
         // The accent as a tint over the text, as the app's own selection is.
         selection_color: { let [r, g, b, _] = rgba(i.accent); [r, g, b, if look.dark { 0x5c } else { 0x4c }] },
         machine: false,
@@ -1453,6 +1452,8 @@ fn options(look: &Look, images: Option<Arc<HashMap<String, Arc<Vec<u8>>>>>) -> P
         width_pt: look.width,
         scale: look.scale,
         dark: look.dark,
+        // A picture the tracker rules name is never downloaded, images shown or not (mail/trackers.rs).
+        picture_verdict: Some(Arc::new(crate::mail::trackers::verdict)),
         // In dark mode every message sits on the dark page, its light colours adapted: no
         // light band (the three treatments compared on real mail: docs/html.md, section 6).
         dark_mode: DarkModePolicy::Adapt,
@@ -1501,9 +1502,9 @@ const ALL_WITHIN: Duration = Duration::from_secs(20);
 /// with no cookies, no referrer and redirects only to https, each under a time and size limit.
 /// A fixture profile trusts only its test authority and loopback hosts.
 #[cfg(not(target_arch = "wasm32"))]
-fn fetch(urls: &[String], fixture: bool, ca: Option<&std::path::Path>, report: &dyn Fn(Vec<(String, Option<Vec<u8>>)>)) -> HashMap<String, Vec<u8>> {
+fn fetch(urls: &[String], blocked: &HashSet<String>, fixture: bool, ca: Option<&std::path::Path>, report: &dyn Fn(Vec<(String, Option<Vec<u8>>)>)) -> HashMap<String, Vec<u8>> {
     let mut out = HashMap::new();
-    let urls: Vec<String> = urls.iter().filter(|u| allowed(u, fixture)).take(MAX_URLS).cloned().collect::<HashSet<_>>().into_iter().collect();
+    let urls: Vec<String> = urls.iter().filter(|u| allowed(u, fixture) && !refused(u, blocked)).take(MAX_URLS).cloned().collect::<HashSet<_>>().into_iter().collect();
     if urls.is_empty() {
         return out;
     }
@@ -1512,7 +1513,7 @@ fn fetch(urls: &[String], fixture: bool, ca: Option<&std::path::Path>, report: &
         fail_all(&urls);
         return out;
     };
-    let Some(client) = client(fixture, ca) else {
+    let Some(client) = client(fixture, ca, Arc::new(blocked.clone())) else {
         fail_all(&urls);
         return out;
     };
@@ -1592,6 +1593,14 @@ fn allowed(url: &str, fixture: bool) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "[::1]")
 }
 
+/// Whether a message's download must leave `url` alone: an address that doesn't parse, a known
+/// tracker's, or one of the pictures the message's own pass found to be trackers (`blocked` is
+/// their keys). The blocked set wins for the address, so a normal picture written as the same
+/// address as a pixel isn't fetched either.
+fn refused(url: &str, blocked: &HashSet<String>) -> bool {
+    inbox_html::url_key(url).is_none_or(|key| crate::mail::trackers::is_tracker(&key) || blocked.contains(&key))
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 async fn download(client: &reqwest::Client, url: &str) -> Option<Vec<u8>> {
     let mut res = client.get(url).send().await.ok()?;
@@ -1610,7 +1619,7 @@ async fn download(client: &reqwest::Client, url: &str) -> Option<Vec<u8>> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn client(fixture: bool, ca: Option<&std::path::Path>) -> Option<reqwest::Client> {
+pub(crate) fn client(fixture: bool, ca: Option<&std::path::Path>, blocked: Arc<HashSet<String>>) -> Option<reqwest::Client> {
     use rustls::pki_types::{CertificateDer, pem::PemObject};
     use rustls_platform_verifier::BuilderVerifierExt;
     let builder = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider())).with_safe_default_protocol_versions().ok()?;
@@ -1624,8 +1633,15 @@ fn client(fixture: bool, ca: Option<&std::path::Path>) -> Option<reqwest::Client
     }
     .with_no_client_auth();
     tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    // A redirect goes on only to where the first request could have gone.
-    let https_only = reqwest::redirect::Policy::custom(move |a| if a.previous().len() >= 3 || a.url().scheme() != "https" || !allowed(a.url().as_str(), fixture) { a.stop() } else { a.follow() });
+    // A redirect goes on only to where the first request could have gone, and never to a known
+    // tracker or a picture this message's pass found to be one.
+    let https_only = reqwest::redirect::Policy::custom(move |a| {
+        if a.previous().len() >= 3 || a.url().scheme() != "https" || !allowed(a.url().as_str(), fixture) || refused(a.url().as_str(), &blocked) {
+            a.stop()
+        } else {
+            a.follow()
+        }
+    });
     let builder = reqwest::Client::builder();
     // A name that resolves to the person's own network is refused (a fixture's loopback server
     // is the one exception, and only for a fixture profile).

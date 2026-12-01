@@ -226,6 +226,8 @@ info = dict(
     # macOS asks before an app reaches a device on the local network: an IMAP or SMTP server
     # at home or in an office is one.
     NSLocalNetworkUsageDescription="Crypt connects to mail servers on your local network when one of your accounts uses one.",
+    # The reader shows a sender's picture from Contacts once the person allows it in Settings.
+    NSContactsUsageDescription="Crypt shows the pictures you've set for people in Contacts beside their messages.",
     # Freed tile-sized blocks go back to the system instead of staying resident in malloc's
     # large cache (90 to 100 MB after reading through formatted mail). Launch Services sets it
     # for launches from the Finder, the Dock and `open`; the app sets it itself and relaunches

@@ -14,7 +14,7 @@ mod crash;
 mod instance;
 mod keys;
 mod launch;
-pub(crate) use launch::{Cannot, cannot, checking, free_text};
+pub(crate) use launch::{Cannot, MailUpgrade, cannot, checking, free_text};
 mod mailto;
 mod original;
 mod menu;
@@ -24,6 +24,8 @@ mod quicklook;
 mod session;
 mod status;
 mod watch;
+#[cfg(any(windows, target_os = "linux"))]
+mod window_chrome;
 pub(crate) mod away;
 #[cfg(all(crypt_release, not(debug_assertions)))]
 mod update;
@@ -134,6 +136,7 @@ pub struct Native {
     rows_said: Option<usize>,
     /// The launch's decision about a store that couldn't be opened or read (launch.rs).
     launch: launch::Launch,
+    pub(crate) mail_upgrade: MailUpgrade,
     /// A text field has the keyboard (Undo and Redo are its own then).
     typing: bool,
     /// Something other than the list and the reader has the keys (a field, the composer, the
@@ -200,6 +203,9 @@ pub fn run() {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run() {
     let headless = rune::is_headless();
+    #[cfg(target_os = "linux")]
+    rune::set_app_id(APP_ID);
+    let mut mail_upgrade = MailUpgrade::None;
     // A second launch hands over to the running copy and leaves before it opens a window.
     let primary = if headless {
         None
@@ -223,13 +229,17 @@ pub fn run() {
         // Mail a newer version of the app has opened: this build would refuse it, so say so in
         // one plain window before anything opens the profile, and leave it as it is. Never an
         // offer to reset it.
-        if let inbox_api::ProfileCheck::NewerVersion { schema, supported } = crate::mailer::check_profile(&profile.path) {
+        let profile_check = crate::mailer::check_profile(&profile.path);
+        if let inbox_api::ProfileCheck::NewerVersion { schema, supported } = profile_check {
             if std::env::var_os("INBOX_METRICS").is_some() {
                 let by = std::fs::read_to_string(profile.path.join(STAMP)).map_or_else(|_| "an unknown build".to_owned(), |l| l.trim().to_owned());
                 eprintln!("inbox: the profile is schema {schema}, last opened by {by}; this build ({}) reads up to {supported}", version());
             }
             launch::newer_version(&profile.path);
             return;
+        }
+        if matches!(profile_check, inbox_api::ProfileCheck::Ready { schema } if schema < crate::mailer::SCHEMA) {
+            mail_upgrade = MailUpgrade::Waiting(Instant::now());
         }
         primary
     };
@@ -253,7 +263,7 @@ pub fn run() {
     // Every layout draws its own 52 point band: macOS keeps its traffic lights in it, Windows
     // gets Rune's caption buttons at its end, Linux keeps the native frame.
     let mut app = rune::App::new(spec)
-        .titlebar(Titlebar::new(theme::BAND))
+        .titlebar(Titlebar::new(if cfg!(windows) { 32.0 } else { theme::BAND }))
         .chrome(Chrome { full_size_content: true, traffic_lights: Some((18.0, (theme::BAND - 14.0) / 2.0)), drag_regions: true })
         .keep_running()
         .standard_menus()
@@ -262,6 +272,10 @@ pub fn run() {
         .on_open_url(open_url)
         // A new message from anywhere (status.rs).
         .global_shortcut(status::SHORTCUT, status::quick_compose);
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        app = app.on_window(window_chrome::configure);
+    }
     let handle = app.handle();
     // The menu bar's item (the tray elsewhere) can show before the first frame: its picks come
     // to the app's queue from the start (status.rs).
@@ -323,6 +337,7 @@ pub fn run() {
         let mut s = app::init();
         s.native.handle = Some(handle);
         s.native.headless = headless;
+        s.native.mail_upgrade = mail_upgrade;
         s
     });
     if std::env::var_os("INBOX_METRICS").is_some() {
@@ -360,13 +375,14 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     update::poll(s, tx);
     let changed = app::poll(s, now, tx);
     tend(s, tx);
+    let upgrade_changed = s.native.mail_upgrade.poll(s.mail.ready() || s.mail.directory().none() || s.fault.is_some(), tx);
     let update = update_state(s);
     let moved = std::mem::replace(&mut s.native.update_seen, update) != update;
     // A change no input caused mounts at once unless asked: the update line fades in.
     if moved {
         tx.animated();
     }
-    changed || moved
+    changed || moved || upgrade_changed
 }
 
 /// After anything changed the mail: the menus' enabled items, checkmarks and titles, the
@@ -392,7 +408,7 @@ pub(crate) fn tend(s: &mut App, tx: &mut Tx) {
     s.native.settings_seen = settings;
     let title = menu::title(s);
     if title != s.native.title {
-        tx.set_title(title.clone());
+        tx.set_title(if cfg!(any(windows, target_os = "linux")) { format!("Crypt — {title}") } else { title.clone() });
         s.native.title = title;
     }
     s.native.typing = app::typing(tx);

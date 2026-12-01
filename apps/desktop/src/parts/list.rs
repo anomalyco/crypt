@@ -72,8 +72,8 @@ fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
     if i >= list.total() {
         return col();
     }
-    // A gap (rows not held: far from the view, or not asked for yet) stands at a row's height.
-    let Some(entry) = list.row(i) else { return placeholder(estimate) };
+    // A gap (rows not held or buffered off-screen past published_end) stands at a row's height.
+    let Some(entry) = (i < list.published_end()).then(|| list.row(i)).flatten() else { return placeholder(estimate) };
     let item = row_item(entry);
     let state = state_of(mail, item.as_ref());
     let key = list.vkey(i).to_owned();
@@ -115,7 +115,7 @@ fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
             };
             column::set_joined(joined.0, joined.1);
             // A fresh sign-in's action on the row, and its spoken words (parts/signin.rs).
-            let signin = (mail.signin_fresh(&t.key).is_some(), mail.signin_of_row(&t.key).is_some());
+            let signin = mail.signin_row_state(&t.key);
             let r = memo(key, (facts, state, look, style, draft, mail.directory().revision, room, (mail.picking(), joined), signin), || column::thread_row::<S>(k, mail, t, look, state));
             column::set_joined(false, false);
             if inside { col().w_full().pl(24.0).child(r) } else { r }
@@ -150,7 +150,14 @@ fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
     let row = match &item {
         Some(item) if !inbox_html_rune::touch() => {
             let under = item.clone();
-            row.on_pointer_move_local(move |s: &mut S, p: rune::PointerEvent, tx: &mut rune::Tx| s.send(Event::Hover(under.clone(), [p.window_x, p.window_y]), tx))
+            row.on_pointer_move_local(move |s: &mut S, p: rune::PointerEvent, tx: &mut rune::Tx| {
+                let at = [p.window_x, p.window_y];
+                if s.mail().hover_at() == Some(at) {
+                    tx.live_only();
+                    return;
+                }
+                s.send(Event::Hover(under.clone(), at), tx);
+            })
         }
         _ => row,
     };
@@ -610,8 +617,9 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
         )
         .virtual_rows_version((mail.list().version, look, (theme::look(), frame::text_x().to_bits(), frame::sender().to_bits()), mail.directory().revision, mail.revisions().dir, mail.pick_rev(), mail.snooze_rev(), mail.signins_rev()))
         .on_visible_rows(move |s: &mut S, r: std::ops::Range<usize>| {
+            let before = s.mail().list().version;
             s.visible_rows(r);
-            false
+            s.mail().list().version != before
         });
     // Room for a notice under the last row, always, not on the list's frame and not only while one
     // is up: a notice floats over the list and nothing it does moves or resizes it, and the last
