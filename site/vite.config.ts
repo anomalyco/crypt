@@ -6,8 +6,8 @@ import { defineConfig, loadEnv, type Plugin } from "vite"
  * sitemap.xml, llms.txt, llms-full.txt and index.md, generated from the site URL and content/. The site lives under
  * anoma.ly/crypt, so robots.txt belongs to anoma.ly's root and isn't shipped from here.
  */
-function crawlFiles(site: string, base: string): Plugin {
-  const page = readFileSync(resolve(import.meta.dirname, "content/index.md"), "utf8")
+function crawlFiles(site: string, base: string, macChannel: string): Plugin {
+  const page = readFileSync(resolve(import.meta.dirname, "content/index.md"), "utf8").replaceAll("%VITE_MAC_CHANNEL%", macChannel)
   const files: Record<string, string> = {
     "sitemap.xml": [
       `<?xml version="1.0" encoding="UTF-8"?>`,
@@ -75,13 +75,16 @@ export default defineConfig(({ mode }) => {
   const site = (process.env.VITE_SITE_URL ?? env.VITE_SITE_URL ?? "https://anoma.ly/crypt").replace(/\/$/, "")
   // The pages read %VITE_SITE_URL% for canonical and preview URLs; set it when nothing else did.
   process.env.VITE_SITE_URL = site
+  // The preview site offers signed dev builds; only the production site offers stable.
+  const macChannel = new URL(site).hostname === "anoma.ly" ? "stable" : "dev"
+  process.env.VITE_MAC_CHANNEL = macChannel
   // Served under the site URL's path (/crypt/), and built into dist/crypt so the folder maps onto that path as is.
   const base = `${new URL(site).pathname.replace(/\/$/, "")}/`
   // Extra host names the dev and preview servers answer to, e.g. VITE_ALLOWED_HOSTS=.example.ts.net
   const hosts = (process.env.VITE_ALLOWED_HOSTS ?? "").split(",").map((h) => h.trim()).filter(Boolean)
   return {
     base,
-    plugins: [crawlFiles(site, base)],
+    plugins: [crawlFiles(site, base, macChannel)],
     server: { port: 5231, strictPort: true, allowedHosts: hosts },
     preview: { port: 5232, strictPort: true, allowedHosts: hosts },
     build: {

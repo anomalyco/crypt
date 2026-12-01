@@ -376,20 +376,16 @@ figcaption {
   margin-bottom: 12px;
 }
 
+.downloads {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
 .downloads .cell {
   min-height: 220px;
   text-decoration: none;
   transition:
     background 220ms ease,
     color 220ms ease;
-}
-
-.downloads .cell:nth-child(3n + 1) {
-  border-left: 0;
-}
-
-.downloads .cell:nth-child(n + 4) {
-  border-top: 1px solid var(--line);
 }
 
 .downloads a.cell:hover,
@@ -431,9 +427,12 @@ figcaption {
   font-size: 1.1rem;
 }
 
-.prerelease {
-  margin-top: 18px;
-  color: var(--muted);
+#download > h3 {
+  margin: 28px 0 8px;
+}
+
+#download > ul {
+  padding-left: 1.25em;
 }
 
 /* Policy pages */
