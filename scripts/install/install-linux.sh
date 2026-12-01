@@ -147,11 +147,11 @@ trap 'exit 1' HUP INT TERM
 desktop=usr/share/applications/$id.desktop
 png=usr/share/icons/hicolor/512x512/apps/$id.png
 if [ "$mode" = server ] && [ -z "${CRYPT_FROM:-}" ]; then
-    channel=${CRYPT_CHANNEL:-dev}
+    channel=${CRYPT_CHANNEL:-stable}
     case $channel in stable|dev) ;; *) die 'Unknown release channel.' ;; esac
     curl -fsSL --proto '=https' --proto-redir '=https' --max-time 60 "https://anoma.ly/release/crypt/desktop/$channel/linux-install" -o "$stage/download"
     grep -q '^# server-download-v1:' "$stage/download" || die 'This channel does not have the server installer yet.'
-    CRYPT_CHANNEL="$channel" bash "$stage/download" --server-download "$stage" || die 'Could not verify the signed Crypt server release.'
+    bash "$stage/download" --server-download "$stage" || die 'Could not verify the signed Crypt server release.'
     if [ -f "$app/build" ] && [ "$(cat "$stage/build")" -lt "$(cat "$app/build")" ]; then die 'Keeping the newer installed server.'; fi
     # Extract only service code and web assets. dpkg never installs desktop dependencies or runs package hooks.
     dpkg-deb --fsys-tarfile "$stage/server.deb" | tar -xf - -C "$stage" ./usr/bin/inboxctl ./usr/share/crypt/web

@@ -1,12 +1,14 @@
 //! The add-your-mail sheet turning a provider's: the motion it moves on and the two pieces Rune
-//! doesn't carry, a label whose changed words roll and a line of help that rolls to another.
+//! doesn't carry, a label whose changed words swap and a line of help that swaps to another.
 //!
 //! The order (one change, the main part first): the logo grows in and the sheet takes the
-//! provider's tint together (`REVEAL`), the button's words follow (`WORDS_AFTER`), the line of
-//! help last (`LINE_AFTER`). Springs without bounce, timed by duration; a change mid-flight
-//! retargets (Rune's springs carry their velocity). The person's typing never moves anything:
-//! the sheet follows a frame after it (`App::magic_tick`). Under Reduce Motion Rune drops the
-//! travel and scale and keeps a short fade.
+//! provider's tint together (`REVEAL`), the button's words with them (a sign-in button's own
+//! logo `WORDS_AFTER` later), the line of help last (`LINE_AFTER`, once the button has made its
+//! room). Words and lines that replace others `swap`: the old ones go in the frame they're
+//! replaced and the new rise in, never over them. Springs without bounce, timed by duration; a
+//! change mid-flight retargets (Rune's springs carry their velocity). The person's typing never
+//! moves anything: the sheet follows a frame after it (`App::magic_tick`). Under Reduce Motion
+//! Rune drops the travel and scale and keeps a short fade.
 
 use rune::{Color, El, Spring, SpringPair, TextStyle, Transition, Vec2, row, text};
 
@@ -20,19 +22,23 @@ pub const LEAVE: Spring = Spring::new(0.18, 0.0);
 pub const FLIGHT: Spring = Spring::new(0.45, 0.0);
 /// The logo travelling from the field to the next step's address line (a short way).
 pub const STEP: Spring = Spring::new(0.32, 0.0);
-/// How much later the button's words move than the logo, and the help line than the words.
+/// How much later a sign-in button's logo grows in than the field's.
 pub const WORDS_AFTER: f32 = 0.05;
+/// How much later the line of help comes than the logo.
 pub const LINE_AFTER: f32 = 0.08;
 /// How far a rolling word or line travels (points).
 const ROLL: f32 = 7.0;
+/// A word, line or sentence coming in where another was.
+pub const SWAP: Spring = Spring::new(0.16, 0.0);
 
-/// In from below and out upwards, fading: a word or a line taking another's place.
-fn roll() -> Transition {
-    Transition::asymmetric(Transition::offset(0.0, ROLL).combined(Transition::opacity()), Transition::offset(0.0, -ROLL).combined(Transition::opacity())).springs(SpringPair::new(WORDS, LEAVE))
+/// In from a few points below, fading, on a short spring; the one it replaces is gone in that
+/// frame, so old and new words never show over each other (N7).
+pub fn swap() -> Transition {
+    Transition::offset(0.0, ROLL).combined(Transition::opacity()).springs(SpringPair::new(SWAP, Spring::NONE))
 }
 
-/// A label whose words that change roll in and out, the others staying put: "Continue" to
-/// "Continue with Google" rolls in "with Google", and on to "Continue with Microsoft" only the
+/// A label whose words that change swap in, the others staying put: "Continue" to
+/// "Continue with Google" brings in "with Google", and on to "Continue with Microsoft" only the
 /// last word. Each word is kept by its place and itself; the row's width leads (it springs a
 /// little ahead of the words, so they never squeeze). A label that doesn't change draws as one.
 pub fn words(key: &str, label: &str, font: TextStyle, color: Color, delay: f32) -> El {
@@ -43,18 +49,19 @@ pub fn words(key: &str, label: &str, font: TextStyle, color: Color, delay: f32) 
     for (i, w) in parts.iter().enumerate() {
         // The space goes with the word before it (a no-break one, so it's measured).
         let shown = if i + 1 < n { format!("{w}\u{a0}") } else { (*w).to_owned() };
-        r = r.child(text(shown).key(format!("{i}-{w}")).font(font).color(color).transition(roll()).enter_delay(delay));
+        r = r.child(text(shown).key(format!("{i}-{w}")).font(font).color(color).transition(swap()).enter_delay(delay));
     }
     r
 }
 
 /// One line of help under a field, its room kept whether or not there's anything to say (no
-/// jump when there is). A new sentence rolls in over the old one, which rolls away.
+/// jump when there is). A new sentence takes the old one's place in a frame and rises in,
+/// `LINE_AFTER` later (a line that replaces another waits too: this doesn't know there was one).
 pub fn line(key: &str, words: Option<String>, font: TextStyle, color: Color, height: f32, inset: f32) -> El {
     let mut r = row().key(key.to_owned()).w_full().h(height).animated_changes().transition(Transition::none());
     if let Some(w) = words {
         let k = format!("{key}-{}", w.len() as u64 * 131 + w.bytes().fold(7u64, |h, b| h.wrapping_mul(31).wrapping_add(u64::from(b))));
-        r = r.child(text(w).key(k).font(font).color(color).truncate().pin(Some(inset), Some(0.0), Some(inset), None).transition(roll()).enter_delay(LINE_AFTER));
+        r = r.child(text(w).key(k).font(font).color(color).truncate().pin(Some(inset), Some(0.0), Some(inset), None).transition(swap()).enter_delay(LINE_AFTER));
     }
     r
 }

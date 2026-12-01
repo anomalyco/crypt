@@ -19,8 +19,6 @@ use crate::theme::{self, frame as f, ty, weight};
 /// The time's column on every row, so nothing before it moves with the time's width ("9:48 AM"
 /// against "10:06 PM").
 const TIME: f32 = 68.0;
-/// The account's letter shows from this list width.
-const MARKS_FROM: f32 = 720.0;
 /// A row's words (sender, subject, the message's start): Superhuman's proportions in Crypt's
 /// type, 13.5 on 18 in a 36 point row (its 12 or 13 on 16 in 36 px).
 pub const ROW_TEXT: rune::TextStyle = rune::TextStyle::new(13.5, 400.0).lh(18.0);
@@ -105,22 +103,28 @@ fn frame(k: &Kit, height: f32, state: RowState, content: El) -> El {
     col().w_full().px(f::inset()).child(inner).arrives_whole().transition(crate::shell::turn::row())
 }
 
-/// A conversation's quiet marks: a draft waiting, an attachment, starred, and its account where
-/// several are in view. Returns None when empty so ~85% of rows avoid an empty flexbox node.
-fn marks(k: &Kit, mail: &Mail, t: &Summary, look: RowLook) -> Option<El> {
+/// A conversation's message in its hold: the seconds it has left, as its notice and its card
+/// count them, or "Undoing…" (N1); None once it's going ("Sending…").
+pub fn hold_words<'a>(mail: &'a Mail, key: &inbox_api::Key) -> Option<&'a str> {
+    mail.sending().iter().find(|s| s.thread.as_ref() == Some(key) && s.state == crate::mail::SendingState::Holding).and_then(|s| s.waiting.as_deref()).filter(|w| crate::words::is_sends_in(w) || *w == crate::words::UNDOING)
+}
+
+/// A conversation's quiet marks: a draft waiting, an attachment, starred. No account letter, as
+/// Superhuman's rows have none: where several accounts are in view the sender's tooltip and the
+/// row's label name it, and the reader does (acceptance O2). Returns None when empty so ~85% of
+/// rows avoid an empty flexbox node.
+fn marks(k: &Kit, mail: &Mail, t: &Summary) -> Option<El> {
     let sending = mail.sending_in(&t.key);
     let draft = sending.is_none() && (t.facts.draft || mail.has_draft(&t.key));
     let glance = crate::parts::glance::row_mark(k, mail, t);
-    // Not in a narrow list, where the subject needs the room (its label still names it).
-    let acct = if look.marks && f::width() >= MARKS_FROM { mail.directory().account(&t.key.account) } else { None };
     let back_at = mail.back_at(&t.key);
-    if sending.is_none() && !draft && back_at.is_none() && glance.is_none() && !t.facts.attachment && !t.facts.starred && acct.is_none() {
+    if sending.is_none() && !draft && back_at.is_none() && glance.is_none() && !t.facts.attachment && !t.facts.starred {
         return None;
     }
     let i = theme::ink(k.dark);
     let mut r = row().key("marks").gap(8.0).center_y().a11y_hidden();
     match sending {
-        Some(crate::mail::SendingState::Holding) => r = r.child(text("Sending…").key("sending").font(weight(ty::META, 520.0)).color(i.muted)),
+        Some(crate::mail::SendingState::Holding) => r = r.child(text(hold_words(mail, &t.key).unwrap_or("Sending…").to_owned()).key("sending").font(weight(ty::META, 520.0)).color(i.muted)),
         Some(crate::mail::SendingState::Waiting) => r = r.child(text("Waiting to send").key("sending").font(weight(ty::META, 520.0)).color(i.muted).help("It goes when the account can be reached. Open Sent to edit it.")),
         Some(crate::mail::SendingState::Scheduled) => r = r.child(text(crate::words::SCHEDULED).key("sending").font(weight(ty::META, 520.0)).color(i.muted).help(crate::words::SCHEDULED_MARK_HELP)),
         Some(_) => r = r.child(text("Not sure it was sent").key("sending").font(weight(ty::META, 560.0)).color(k.c.danger.fg).help("Check again from Drafts.")),
@@ -139,9 +143,6 @@ fn marks(k: &Kit, mail: &Mail, t: &Summary, look: RowLook) -> Option<El> {
     }
     if t.facts.starred {
         r = r.child(icon(&glyphs::STAR_FILLED, 13.0).color(i.muted));
-    }
-    if let Some(a) = acct {
-        r = r.child(row().w(14.0).justify_end().child(text(crate::parts::mark::mark_of(a)).key("account").font(ty::META).color(i.faint).help(a.info.name.clone())));
     }
     Some(r)
 }
@@ -190,9 +191,9 @@ pub fn row_date(clock: &inbox_core::time::LocalClock, date: i64) -> String {
     if date >= yesterday && date < today { clock.time(date) } else { clock.list_date(date) }
 }
 
-/// Who it's from (the whole address on hover), with how many messages it holds, or how many
-/// of them are new where more than one is.
-fn sender(k: &Kit, t: &Summary, marks: Marks, sent: bool) -> El {
+/// Who it's from (the whole address on hover, and the account it's in where several are in
+/// view), with how many messages it holds, or how many of them are new where more than one is.
+fn sender(k: &Kit, t: &Summary, marks: Marks, sent: bool, account: Option<&str>) -> El {
     let i = theme::ink(k.dark);
     let n = t.facts.messages;
     // The name always: a search that matched only an address says it where the preview is.
@@ -205,8 +206,13 @@ fn sender(k: &Kit, t: &Summary, marks: Marks, sent: bool) -> El {
         _ => Vec::new(),
     };
     let mut name = text(words).spans(spans).font(weight(ROW_TEXT, if t.facts.unread && !sent { SENDER_UNREAD } else { SENDER_READ })).color(i.text).truncate().shrink();
-    if let Some(a) = address {
-        name = name.help(a);
+    let tip = match (address, account) {
+        (Some(a), Some(acct)) => Some(format!("{a}, {}", crate::words::in_account(acct))),
+        (a, None) => a,
+        (None, Some(acct)) => Some(crate::words::in_account(acct)),
+    };
+    if let Some(tip) = tip {
+        name = name.help(tip);
     }
     let count = if t.facts.unread_count > 1 && !sent {
         Some(text(format!("{} new", t.facts.unread_count)).font(weight(ty::META, 520.0)).color(i.muted))
@@ -386,6 +392,7 @@ pub fn thread_row_marked<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLo
         None => (Vec::new(), Vec::new()),
     };
     let height = row_height(look.density, look.narrow);
+    let account = if look.marks { super::account_named(mail, t) } else { None };
     let content = if look.narrow {
         let top = row()
             .key("top")
@@ -393,8 +400,8 @@ pub fn thread_row_marked<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLo
             .h(19.0)
             .gap(10.0)
             .center_y()
-            .child(sender(k, t, found, mail.in_sent()).grow(1.0).shrink())
-            .child(row().gap(10.0).center_y().children(marks(k, mail, t, look)).child(row().key("meta").w(TIME).justify_end().child(time(k, mail, t, found.matches.is_none()))));
+            .child(sender(k, t, found, mail.in_sent(), account.as_deref()).grow(1.0).shrink())
+            .child(row().gap(10.0).center_y().children(marks(k, mail, t)).child(row().key("meta").w(TIME).justify_end().child(time(k, mail, t, found.matches.is_none()))));
         // Clipped, so a matched word's tint ends with the text it marks (2R4).
         let text_col = col()
             .key("text")
@@ -444,7 +451,7 @@ pub fn thread_row_marked<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLo
             let words = crate::parts::rows::arrived_short(mail, t).map(|a| text(a).key("arrived-at").font(ty::META).color(i.faint).truncate().shrink().a11y_hidden());
             row().w(ARRIVED).min_w(ARRIVED).center_y().children(words)
         });
-        let m_el = marks(k, mail, t, look);
+        let m_el = marks(k, mail, t);
         let time_el = time_column::<S>(k, mail, t, found.matches.is_none(), state);
         let end = if m_el.is_none() && arrived.is_none() {
             time_el.ml(16.0)
@@ -457,7 +464,7 @@ pub fn thread_row_marked<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLo
             .h_full()
             .center_y()
             .child(pick_or_dot(k, mail.is_picked(&t.key), unread))
-            .child(sender(k, t, found, mail.in_sent()).w(f::sender()).min_w(f::sender()).mr(GAP))
+            .child(sender(k, t, found, mail.in_sent(), account.as_deref()).w(f::sender()).min_w(f::sender()).mr(GAP))
             .child(line)
             .child(end)
     };

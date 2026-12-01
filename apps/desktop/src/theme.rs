@@ -550,17 +550,6 @@ pub mod frame {
         if touch() { 40.0 } else { 32.0 }
     }
     thread_local! {
-        static ZERO_SHIFT: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
-    }
-    /// At Inbox zero the right column's room joins the list's: how far the zero's words move
-    /// right to stand on the window's centre (0 otherwise).
-    pub fn set_zero_shift(room: f32) {
-        ZERO_SHIFT.set(room);
-    }
-    pub fn zero_shift() -> f32 {
-        ZERO_SHIFT.get()
-    }
-    thread_local! {
         static LIGHTS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     }
     /// Whether the macOS traffic lights sit over the content this frame (not in full screen,

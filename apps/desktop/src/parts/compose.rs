@@ -1754,6 +1754,33 @@ pub fn sending_words(progress: Option<(u64, u64)>) -> String {
     }
 }
 
+/// A message in its hold, its date slot's words (N1): what its notice says while the notice counts
+/// it down ("Sends in 8 s"), so the two step together, else the seconds it has left, or
+/// "Undoing…" once Undo has asked for it back; None once the hold is over (then it's going:
+/// "Sending…").
+pub fn hold_words(mail: &Mail, o: &Outgoing, now_ms: i64) -> Option<String> {
+    let SendState::Held { due_ms } = o.state else { return None };
+    if o.progress.is_some() {
+        return None;
+    }
+    // Taken back (Z): it says so as its notice does, until its draft is back.
+    if o.undoing() {
+        return Some(crate::words::UNDOING.to_owned());
+    }
+    if let crate::mail::Notice::Shown { kind: crate::mail::NoticeKind::Sent, undo: crate::mail::UndoRef::Send(out), text, .. } = mail.notice()
+        && *out == o.id
+        && crate::words::is_sends_in(text)
+    {
+        return Some(text.clone());
+    }
+    // Its notice has stopped counting and says it's going: so does the card, whatever this
+    // Mac's clock says of the hold's last moment.
+    if matches!(mail.notice(), crate::mail::Notice::Shown { kind: crate::mail::NoticeKind::Sent, text, .. } if text == crate::words::SENDING) && due_ms - now_ms < 1000 {
+        return None;
+    }
+    (due_ms > now_ms).then(|| crate::words::sends_in(((due_ms - now_ms) as u64).div_ceil(1000).max(1)))
+}
+
 /// The person's messages on their way in this conversation, after its messages: each drawn as
 /// the message its sent copy will be (`thread::outgoing_card`), so the copy takes its place
 /// with nothing moving (W5).
@@ -1764,7 +1791,7 @@ pub fn outgoing<S: Host>(k: &Kit, mail: &Mail, list: Vec<&Outgoing>, look: Reade
             // Who it goes to as the person chose them, as the copy's header will name them.
             let people = |list: &[String]| list.iter().map(|t| inbox_api::mail::Person { name: crate::compose::display_name(t).unwrap_or_default(), address: Some(address_of(t).to_owned()) }).collect::<Vec<_>>();
             let (state, problem) = match &o.state {
-                SendState::Held { .. } => (sending_words(o.progress), false),
+                SendState::Held { .. } => (hold_words(mail, o, crate::compose::now_ms()).unwrap_or_else(|| sending_words(o.progress)), false),
                 SendState::Waiting => (o.why.as_ref().map_or_else(|| "Waiting to send".to_owned(), |(r, n)| crate::words::waiting(r, *n, mail.clock())), o.why.as_ref().is_some_and(|(r, _)| crate::words::waiting_acts(r))),
                 SendState::Sent => (mail.clock().time(o.at_ms), false),
                 SendState::Unclear => ("Not sure it was sent.".to_owned(), true),

@@ -1070,6 +1070,9 @@ pub struct Accounts {
     /// with nothing back to say so (45 s).
     pub browser_at: Option<rune::time::Instant>,
     pub browser_late: bool,
+    /// This Mac is offline (the system's network path, as the directory says): a browser
+    /// sign-in can't finish, so its step says so at once and offers an app password.
+    pub offline: bool,
     /// Letters typed on one of the form's controls are on their way (the composer's rule, its
     /// note of round 10): a Space or Return meanwhile is typing too, never a press. No clock.
     pub typing: Option<Typing>,

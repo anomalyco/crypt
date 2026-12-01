@@ -476,7 +476,7 @@ pub fn find_results(s: &App, k: &Kit) -> El {
                     t.facts.unread, t.facts.starred, t.facts.messages, t.facts.date, t.fresh,
                     t.facts.preview.len(), mail.has_draft(&t.key),
                     (t.facts.draft, t.facts.unread_count, t.facts.attachment, mail.is_picked(&t.key)),
-                    mail.sending_in(&t.key),
+                    (mail.sending_in(&t.key), crate::parts::rows::column::hold_words(mail, &t.key)),
                 );
                 let room = (crate::parts::rows::column::one_line_room(crate::parts::rows::column::arrival_column(mail)) / 24.0).round() as i32;
                 let match_sig = if split {
@@ -913,6 +913,8 @@ pub fn welcome(s: &App, k: &Kit, chrome: Chrome) -> El {
         .fill(i.page)
         // The column first, then the band over its top: VoiceOver reads the heading and the
         // field before Settings in the corner (appearance 101); where they sit is unchanged.
-        .child(col().key("welcome-room").w_full().grow(1.0).min_h(0.0).items_center().pt(above).pb(below).child(column))
-        .child(band.absolute(0.0, 0.0))
+        // Gone in the frame the app takes its place, so the card's last line never shows through
+        // the first inbox's (N7).
+        .child(col().key("welcome-room").w_full().grow(1.0).min_h(0.0).items_center().pt(above).pb(below).transition(rune::Transition::none()).child(column))
+        .child(band.absolute(0.0, 0.0).transition(rune::Transition::none()))
 }

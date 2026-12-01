@@ -87,10 +87,10 @@ fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
         Row::Heading { label, count, .. } => {
             let first = i == 0 && !list.keeps_air(&key);
             let _ = count;
-            return memo(key, (label, first, look.density, style), || column::header_row(k, label, first, look.density));
+            return memo(key, (label, first, look.density, style), || column::header_row(k, label, first, look.density).transition(heading_out()));
         }
         Row::Thread(t) | Row::Member { row: t, .. } => {
-            let facts = (t.facts.unread, t.facts.starred, t.facts.messages, t.facts.date, t.fresh, t.facts.preview.len(), mail.has_draft(&t.key), (t.facts.draft, t.facts.unread_count, t.facts.attachment, mail.is_picked(&t.key)), (mail.sending_in(&t.key), mail.back_at(&t.key)));
+            let facts = (t.facts.unread, t.facts.starred, t.facts.messages, t.facts.date, t.fresh, t.facts.preview.len(), mail.has_draft(&t.key), (t.facts.draft, t.facts.unread_count, t.facts.attachment, mail.is_picked(&t.key)), (mail.sending_in(&t.key), mail.back_at(&t.key), column::hold_words(mail, &t.key)));
             let draft = mail.has_draft(&t.key);
             // An open bundle's conversations sit a step in under its row (Newsletters isn't
             // bundled: its rows are the list's own).
@@ -207,6 +207,14 @@ fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
         Some(item) => row.on_press_tx(move |s: &mut S, tx| s.send(Event::Activate(item.clone()), tx)),
         None => row,
     }
+}
+
+/// A day's heading in the list leaves by fading in place on the row's time: one whose last row the
+/// person took out goes as the row slides out, its room closing with the row's, never before it
+/// (acceptance N5). One replaced by mail that lands goes at once (a change no input made cuts).
+fn heading_out() -> rune::Transition {
+    let out = crate::shell::turn::ROW_OUT;
+    rune::Transition::asymmetric(rune::Transition::none(), rune::Transition::opacity()).springs(rune::SpringPair::new(rune::Spring::NONE, out))
 }
 
 /// A conversation's actions as a native menu: what the keys and the buttons do, plus reply
@@ -501,8 +509,8 @@ pub fn at_zero(mail: &Mail) -> bool {
 }
 
 /// "Inbox zero" and the day under it, on the pane's optical centre: the empty inbox as a moment,
-/// in the app's own type (no picture), read as one status. Centred on the window: the right
-/// column's room is part of it at zero (`theme::frame::zero_shift`).
+/// in the app's own type (no picture), read as one status. Centred on the window: the frame has
+/// no right column at zero (shell/zen.rs).
 fn zero(k: &Kit, mail: &Mail) -> El {
     let i = theme::ink(k.dark);
     let clock = mail.clock();
@@ -514,10 +522,12 @@ fn zero(k: &Kit, mail: &Mail) -> El {
         .role("status")
         .label(format!("{}. {day}", w::INBOX_ZERO))
         .transition(rune::Transition::none())
-        .ml(crate::theme::frame::zero_shift())
         .child(rune::text(w::INBOX_ZERO).font(ZERO_TYPE).color(i.text).a11y_hidden())
         .child(rune::text(day).font(crate::theme::ty::UI).color(i.muted).a11y_hidden())
 }
+
+/// How long a first inbox's syncing line waits before it shows (seconds).
+const FIRST_LINE_WAIT: f32 = 0.12;
 
 /// Inbox zero's words: the reader's title size, a touch lighter.
 const ZERO_TYPE: rune::TextStyle = rune::TextStyle::new(24.0, 600.0).lh(30.0).tracking(-0.3);
@@ -534,7 +544,9 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
     let count = mail.list().total() + usize::from(empty);
     let kit = k.clone();
     // A first inbox on its way says so first (its count never steps back between rounds).
-    let note = if empty { mail.first_coming_note().or_else(|| mail.directory().empty_note(&mail.route().scope)) } else { None };
+    let coming = if empty { mail.first_coming_note() } else { None };
+    let first_line = coming.is_some();
+    let note = if empty { coming.or_else(|| mail.directory().empty_note(&mail.route().scope)) } else { None };
     // An emptied place: one calm line on the pane's optical centre, not a row at its top left
     // (appearance 59).
     if empty {
@@ -545,7 +557,14 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
         let said = if note.is_none() && inbox_zero(mail) {
             zero(k, mail)
         } else {
-            rune::text(words.clone()).font(crate::theme::ty::UI).color(i.faint).wrap().role("status").label(words).transition(rune::Transition::none())
+            let line = rune::text(words.clone()).font(crate::theme::ty::UI).color(i.faint).wrap().role("status").label(words);
+            if first_line {
+                // A first inbox's "Syncing …" line waits a moment before it fades in, so one the
+                // rows replace a frame later is never seen (O24); its count changes in place.
+                line.animated_changes().transition(rune::Transition::opacity().springs(rune::SpringPair::new(crate::parts::reveal::SWAP, rune::Spring::NONE))).enter_delay(FIRST_LINE_WAIT)
+            } else {
+                line.transition(rune::Transition::none())
+            }
         };
         // In the list's own place, so the keys it had stay with it (Tab to the next split).
         let emptied = col()

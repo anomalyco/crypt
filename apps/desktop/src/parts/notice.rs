@@ -81,10 +81,23 @@ fn button_words(undo: &UndoRef, what: &str) -> Option<(&'static str, bool)> {
     }
 }
 
+/// The sentence's type, and the width it's given: a hold's countdown ("Sends in 8 s") in tabular
+/// figures and as wide as its widest count, so the notice keeps one width from 10 to 1 and Undo
+/// stays under the pointer (N2); any other sentence as wide as its words.
+fn said_room(what: &str) -> (rune::TextStyle, f32) {
+    let font = weight(ty::CONTROL, 560.0);
+    if !crate::words::is_sends_in(what) {
+        return (font, rune::text::measure(what, &[], font, None).0);
+    }
+    let font = rune::TextStyle { features: "'tnum' 1", ..font };
+    let widest = crate::words::sends_in(crate::compose::HOLD_SECS.ceil() as u64);
+    (font, rune::text::measure(&widest, &[], font, None).0.max(rune::text::measure(what, &[], font, None).0))
+}
+
 /// Whether the subject goes beside the sentence in a notice `room` wide (one squeezed to a letter
 /// or two reads as broken: under 80 points it's left out).
 fn keeps_subject(room: f32, what: &str, waiting: usize, has_button: bool) -> bool {
-    let said = rune::text::measure(what, &[], weight(ty::CONTROL, 560.0), None).0;
+    let said = said_room(what).1;
     let count = if waiting > 0 { 34.0 } else { 0.0 };
     room - 14.0 - 15.0 - 10.0 - said - 10.0 - count - if has_button { 78.0 } else { 14.0 } >= 80.0
 }
@@ -98,7 +111,7 @@ pub fn width_for(mail: &Mail, region: (f32, f32)) -> f32 {
     let waiting = mail.notices_waiting();
     let button = button_words(undo, what);
     let measure = |t: &str, f: rune::TextStyle| rune::text::measure(t, &[], f, None).0.ceil();
-    let said = measure(what, weight(ty::CONTROL, 560.0));
+    let said = said_room(what).1.ceil();
     let subject = subject.as_deref().filter(|_| keeps_subject(room, what, waiting, button.is_some())).map_or(0.0, |s| 10.0 + measure(s, ty::CONTROL));
     let count = if waiting > 0 { 10.0 + 24.0 } else { 0.0 };
     let action = button.map_or(14.0, |(words, key)| 10.0 + 10.0 + measure(words, weight(ty::CONTROL, 520.0)) + if key && !f::touch() { 8.0 + 22.0 + 6.0 } else { 10.0 } + 6.0);
@@ -220,8 +233,11 @@ pub fn notice<S: Host>(k: &Kit, mail: &Mail, timer: Option<&Tween<[f32; 4]>>, re
     let subject = subject.filter(|_| keeps_subject(room, &what, waiting, has_button));
     // One sentence; a long one (a server's reason, an account's trouble) wraps to a second line
     // rather than run out of its box; with a subject it keeps to one, the subject cut at its end.
-    let mut what_el = text(what.clone()).font(weight(ty::CONTROL, 560.0)).color(i.text).shrink().min_w(0.0).a11y_hidden();
-    what_el = if subject.is_some() { what_el.truncate() } else { what_el.wrap().max_lines(2).grow(1.0) };
+    let (said_font, said_w) = said_room(&what);
+    let mut what_el = text(what.clone()).font(said_font).color(i.text).shrink().min_w(0.0).a11y_hidden();
+    // A countdown keeps its room as its count drops, so the subject beside it stays put too.
+    let counting = crate::words::is_sends_in(&what);
+    what_el = if subject.is_some() { what_el.truncate().min_w(if counting { said_w.ceil() } else { 0.0 }) } else { what_el.wrap().max_lines(2).grow(1.0) };
     // The rule: Undo only while what it describes can still be taken back (its UndoRef says so,
     // a late notice's op included: Mail::show_late_notice_about).
     let action = match undo {

@@ -152,6 +152,9 @@ pub struct App {
     /// A message's notice the app keeps saying where it is (`tend_send_notice`): the notice's id,
     /// the message's, and when its hold ends.
     send_notice: Option<(u64, u64, f64)>,
+    /// What the rows of messages in their hold last said (`parts::compose::hold_words`): the rows
+    /// and Sent's strip count down with the card (N1).
+    hold_said: Vec<(u64, String)>,
     /// The keys were on the notice's button last frame (its time stands still meanwhile).
     notice_focused: bool,
     /// A notice that came where none was up, and the frame it came in: drawn from the next frame
@@ -407,6 +410,7 @@ impl App {
             notice_timer: None,
             notice_stamp: None,
             send_notice: None,
+            hold_said: Vec::new(),
             notice_focused: false,
             notice_entering: None,
             frames: 0,
@@ -1198,6 +1202,13 @@ impl App {
         {
             self.accounts.browser_late = true;
             self.accounts.revision += 1;
+        }
+        // The Mac's network gone (or back): the browser sign-in's step says so at once.
+        let offline = self.mail.directory().network == inbox_api::NetworkPath::Offline;
+        if self.accounts.offline != offline {
+            self.accounts.offline = offline;
+            self.accounts.revision += 1;
+            changed = true;
         }
         // The first run: no mail of the person's own and the sheet never closed: it opens on
         // the demo, "Add your mail", the one thing to decide.
@@ -3866,6 +3877,8 @@ impl App {
                     crate::mail::SendingState::Holding if let crate::compose::SendState::Relayed { mac } = &o.state => Some(crate::words::sending_from(mac)),
                     // A large message going up: how far.
                     crate::mail::SendingState::Holding if o.progress.is_some() => Some(crate::parts::compose::sending_words(o.progress)),
+                    // In its hold: the seconds it has left, as its notice counts them (N1).
+                    crate::mail::SendingState::Holding => crate::parts::compose::hold_words(&self.mail, o, crate::compose::now_ms()),
                     crate::mail::SendingState::Scheduled => match o.state {
                         crate::compose::SendState::Scheduled { at_ms } => Some(o.away.as_ref().map_or_else(|| crate::words::scheduled_line(&self.mail.clock().when(at_ms)), |a| crate::words::scheduled_from(&a.mac, &self.mail.clock().when(at_ms)))),
                         _ => None,
@@ -6187,6 +6200,14 @@ pub(crate) fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     let letter = !typing(tx) && crate::mail::commands::is_letter_command(key);
+    // A key while the drawer waits for the place picked in it (N8): the drawer goes now and the
+    // key acts on the list, as it did before the wait (the drawer's own closing keys just close it).
+    if s.mail.drawer_wake().is_some() && !matches!(s.mail.event_for_key(key), Some(crate::mail::Event::CloseOverlay)) {
+        s.send(crate::mail::Event::CloseOverlay, tx);
+        if matches!(s.mail.event_for_key(key), Some(crate::mail::Event::ToggleSwitcher)) {
+            return true;
+        }
+    }
     let Some(event) = s.mail.event_for_key(key) else {
         // A letter command that can't run here: the letters after it mustn't act either.
         if letter {
@@ -6345,6 +6366,9 @@ fn wake_for_outbox(c: &Composer, tx: &mut Tx) {
     if let Some(due) = c.outbox.next_due_ms() {
         let wait = ((due - crate::compose::now_ms()) as f64 / 1000.0).max(0.0) + 0.02;
         tx.wake_at(tx.clock() + wait);
+    }
+    if let Some(next) = c.outbox.next_count_ms(crate::compose::now_ms()) {
+        tx.wake_at(tx.clock() + ((next - crate::compose::now_ms()) as f64 / 1000.0).max(0.0) + 0.02);
     }
 }
 
@@ -6836,6 +6860,12 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     s.mail.set_writing_to(first);
     // Before the tick, which takes a notice down at its time: a hold's ending says "Sending…".
     s.tend_send_notice(now, tx);
+    let now_ms = crate::compose::now_ms();
+    let held: Vec<_> = s.composer.outbox.outgoing.iter().filter_map(|o| crate::parts::compose::hold_words(&s.mail, o, now_ms).map(|w| (o.id, w))).collect();
+    if held != s.hold_said {
+        s.hold_said = held;
+        s.sync_drafts();
+    }
     let fx = s.mail.step(Event::Tick, now);
     s.run(fx, Some(tx));
     // What this frame's answers, timers and lasting problems raised gets its bar, and enters next
@@ -6857,6 +6887,10 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     }
     // Tab held down: its tab's list is read once the key stops.
     if let Some(due) = s.mail.tab_wake() {
+        tx.wake_at(due.max(now));
+    }
+    // The drawer waiting for a picked place's list goes by this time at the latest (N8).
+    if let Some(due) = s.mail.drawer_wake() {
         tx.wake_at(due.max(now));
     }
     // Another conversation in the reader: Quick Look over the last one's files closes.

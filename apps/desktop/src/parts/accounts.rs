@@ -817,8 +817,9 @@ fn primary_button<S: Host>(k: &Kit, key: &str, label: &str, lead: Option<El>, en
         .gap(10.0)
         .children(lead)
         .child(if key == "continue" {
-            // The address step's button: its words roll as the provider changes.
-            crate::parts::reveal::words("continue-words", label, weight(ty::CONTROL, 600.0), i.on_primary, crate::parts::reveal::WORDS_AFTER)
+            // The address step's button: its words swap as the provider changes, with no wait
+            // (a replaced word is gone in that frame, so a wait would leave a gap).
+            crate::parts::reveal::words("continue-words", label, weight(ty::CONTROL, 600.0), i.on_primary, 0.0)
         } else {
             text(label.to_owned()).font(weight(ty::CONTROL, 600.0)).color(i.on_primary).truncate().a11y_hidden()
         });
@@ -1110,8 +1111,42 @@ fn step_top(bare: bool) -> f32 {
     if bare && PAGE_ROOM.get().is_none() { 14.0 } else { 4.0 }
 }
 
+/// Which page of the form shows: a step, and for a browser's sign-in where it stands (waiting on
+/// the browser, finishing, a pasted address). A new one takes the last one's place whole.
+fn page_key(accounts: &Accounts) -> String {
+    let f = &accounts.form;
+    if accounts.other.is_some() {
+        return "other".to_owned();
+    }
+    if accounts.allowing.is_some() {
+        return "writes".to_owned();
+    }
+    let step = if f.reauth.is_some() && f.kind == Kind::Imap {
+        "again"
+    } else if f.modify.is_some() || (f.reauth.is_some() && f.step != crate::accounts::Step::Client) {
+        "google"
+    } else {
+        match f.step {
+            crate::accounts::Step::Address => "address",
+            crate::accounts::Step::Client => "client",
+            crate::accounts::Step::Google => "google",
+            crate::accounts::Step::Password => "password",
+        }
+    };
+    let stands = match f.status {
+        _ if step != "google" => "",
+        Status::Opening | Status::Browser => "-browser",
+        Status::Finishing | Status::Adding => "-finishing",
+        Status::Paste => "-paste",
+        _ => "",
+    };
+    format!("form-{step}{stands}")
+}
+
 /// A step: its fields, which scroll in the room the window leaves, then its button and links at
-/// its foot, in sight (a sheet at 640x440).
+/// its foot, in sight (a sheet at 640x440). Keyed by its page, which comes whole in the frame the
+/// last one goes (N7: the two pages' words crossfaded over each other for ~100 ms); what's new
+/// fades in on its own, and a change inside one page moves as before.
 fn step(accounts: &Accounts, content: El, foot: Vec<El>) -> El {
     let window = rune::memo::layout_size("window").map_or(900.0, |[_, h]| h);
     // The sheet's top gap, its own foot gap, its title (shell's sheet()) and this foot; on the
@@ -1122,12 +1157,14 @@ fn step(accounts: &Accounts, content: El, foot: Vec<El>) -> El {
         Some(page) => (page - foot_h).max(72.0),
         None => (window - top - 24.0 - 57.0 - foot_h).max(72.0),
     };
-    col()
-        .key("form-pinned")
+    let page = col()
+        .key(page_key(accounts))
         .w_full()
+        .transition(rune::Transition::none())
         // Named for the step it holds, not a bare "scroll area" (68, 101).
         .child(col().key("form-scroll").label(form_title(accounts)).w_full().max_h(room).scroll(rune::ScrollSpec { stick_bottom: false }).scroll_edge_fade(16.0).child(content))
-        .child(col().key("form-foot").w_full().pt(2.0).pb(14.0).children(foot))
+        .child(col().key("form-foot").w_full().pt(2.0).pb(14.0).children(foot));
+    col().key("form-pinned").w_full().child(page)
 }
 
 /// Typing on one of this surface's controls, not a field (the composer's rule): a letter goes to
@@ -1302,7 +1339,11 @@ fn address_step<S: Host>(k: &Kit, accounts: &Accounts, body: El) -> El {
     if first {
         list.push(link::<S>(k, "privacy", crate::words::PRIVACY, Action::OpenConsole(crate::words::PRIVACY_URL.to_owned())));
     }
-    foot.extend(links("address-links", list));
+    // Keyed by how many there are, and gone in the frame it's replaced: a link that comes (Other
+    // ways to connect, once the address is Google's) brings the row in whole rather than sliding
+    // Privacy across the new words.
+    let links_key = format!("address-links-{}", list.len());
+    foot.extend(links(&links_key, list).map(|r| r.transition(rune::Transition::none())));
     step(accounts, body, foot)
 }
 
@@ -1624,12 +1665,19 @@ fn google_form<S: Host>(k: &Kit, accounts: &Accounts, body: El) -> El {
             // Google warns about Crypt's own client first: the sentence says what to choose.
             let warns = !microsoft && f.client.as_deref() == Some(crate::clients::BUILT_IN);
             let mut list = Vec::new();
+            // Offline, the browser's page can't load: the step says so, and the app password
+            // (the next way in) comes first.
+            let offline = accounts.offline && f.status == Status::Browser;
+            let app_password = (!microsoft && f.by_password().is_some() && f.reauth.is_none()).then(|| button::<S>(k, "way-app-password", crate::words::USE_APP_PASSWORD, false, false, true, Action::UsePassword));
+            if offline {
+                list.extend(app_password.clone());
+            }
             if f.status == Status::Browser {
                 list.push(button::<S>(k, "open-again", crate::words::OPEN_AGAIN, false, false, true, Action::OpenAgain));
             }
             // While it waits, an app password is the other way in.
-            if !microsoft && f.by_password().is_some() && f.reauth.is_none() {
-                list.push(button::<S>(k, "way-app-password", crate::words::USE_APP_PASSWORD, false, false, true, Action::UsePassword));
+            if !offline {
+                list.extend(app_password);
             }
             // Half a minute and nothing back: the browser may be on another computer.
             if accounts.browser_late && f.status == Status::Browser && f.request.is_some() {
@@ -1637,7 +1685,13 @@ fn google_form<S: Host>(k: &Kit, accounts: &Accounts, body: El) -> El {
             }
             list.push(cancel());
             // Late with nothing back: the browser's page may not have loaded.
-            let words = if accounts.browser_late && f.status == Status::Browser { crate::words::BROWSER_LATE.to_owned() } else { crate::words::waiting_for(provider, warns) };
+            let words = if offline {
+                crate::words::YOURE_OFFLINE.to_owned()
+            } else if accounts.browser_late && f.status == Status::Browser {
+                crate::words::BROWSER_LATE.to_owned()
+            } else {
+                crate::words::waiting_for(provider, warns)
+            };
             step(accounts, body.child(waiting(&words)), links("sign-in-links", list).into_iter().collect())
         }
         Status::Finishing | Status::Adding => step(accounts, body.child(waiting(crate::words::SIGNING_IN)), links("sign-in-links", (f.status == Status::Finishing).then(cancel).into_iter().collect()).into_iter().collect()),

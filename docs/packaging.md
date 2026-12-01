@@ -62,19 +62,19 @@ There is no public MCP endpoint. See [client authentication and sign-in](api.md#
    frontmatter or Icon/Media/Links directives. Signed downloads are
    served by the release service. If dev moved, test the new candidate first.
 
-**Homepage links** (302 redirects; Mac beta downloads become available after the first stable publish):
+**Homepage links** (302 redirects, available after the first stable publish):
 
-| Platform | Download |
+| Platform | Latest stable |
 | --- | --- |
 | macOS, Apple silicon | https://anoma.ly/release/crypt/desktop/stable/macos-arm64-dmg |
 | macOS, Intel | https://anoma.ly/release/crypt/desktop/stable/macos-x64-dmg |
-| Windows x64 (dev) | https://anoma.ly/release/crypt/desktop/dev/windows-x64-setup |
-| Linux x64 (dev) | https://anoma.ly/release/crypt/desktop/dev/linux-x64-appimage |
-| Linux arm64 (dev) | https://anoma.ly/release/crypt/desktop/dev/linux-arm64-appimage |
+| Windows x64 | https://anoma.ly/release/crypt/desktop/stable/windows-x64-setup |
+| Linux x64 | https://anoma.ly/release/crypt/desktop/stable/linux-x64-appimage |
+| Linux arm64 | https://anoma.ly/release/crypt/desktop/stable/linux-arm64-appimage |
 
 On Linux the corresponding `linux-{x64,arm64}-deb` targets install with the system
 package manager. For a user-owned, self-updating installation, download
-https://anoma.ly/release/crypt/desktop/dev/linux-install and run `CRYPT_CHANNEL=dev bash install-crypt.sh`.
+https://anoma.ly/release/crypt/desktop/stable/linux-install and run it with Bash.
 It needs curl, jq, xxd, flock, OpenSSL with Ed25519 support and squashfs-tools. It writes
 `~/.local/bin/inbox` and an install receipt. Windows also has a portable ZIP at
 `windows-x64`. Append `/info` to a download link for its size, version and SHA-256.
@@ -115,8 +115,8 @@ every included platform, signs and verifies the digest map, uploads the targets,
 each immutable file back and checks its hash, then changes the feed in one operation.
 On check the same job stops after local signature verification. Missing signing values
 omit the affected platforms from dev/check and are listed in the run summary; a
-configured signer or verification that fails blocks the run. Stable still requires all
-platforms to pass; during the Mac beta it publishes only the two Mac DMGs, their update ZIPs and signed metadata. Every platform needs Crypt’s feed signature: without the shared feed key
+configured signer or verification that fails blocks the run. Stable requires all
+platforms. Every platform needs Crypt’s feed signature: without the shared feed key
 or its role there are no eligible downloads. The final tag job alone has
 `contents: write`, no environment and no OIDC. Its built-in token does not trigger
 tag-push workflows; do not substitute a PAT.
