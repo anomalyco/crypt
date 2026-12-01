@@ -1228,12 +1228,23 @@ pub fn pending_key(i: usize) -> &'static str {
 /// What a bare heading's key ends with (List::reindex).
 const BARE: &str = "~bare";
 
-/// A row the person took out of the list, for Undo to put back (List::put_back).
+/// A row the person took out of the list, for Undo to put back (List::put_back); and the day's
+/// heading over it when it was the last row under it, which went with it (acceptance N5).
+/// `before` is the row that was after it, past any heading (a heading's key moves with the
+/// engine's lists), and `across` whether a heading was between them.
 #[derive(Clone, Debug)]
 struct Taken {
     at: usize,
     before: Option<String>,
+    across: bool,
     row: Row,
+    heading: Option<Row>,
+}
+
+/// The first row from held row `j` on that isn't a heading, and whether a heading came first.
+fn row_after(held: &[Row], j: usize) -> (Option<String>, bool) {
+    let n = held.iter().skip(j).take_while(|r| matches!(r, Row::Heading { .. })).count();
+    (held.get(j + n).map(row_key), n > 0)
 }
 
 /// A held row's key in the virtual list. A day's heading is named with the conversation under
@@ -1368,6 +1379,34 @@ impl List {
         let Some(gone) = self.batch.take() else { return };
         if gone.is_empty() {
             return;
+        }
+        // Each row it takes out is kept for Undo, and a heading over the first of them keeps its
+        // key, as remove() does for one (acceptance S3: a bulk Undo puts every row back at once).
+        let is_gone = |r: &Row| matches!(r, Row::Thread(s) | Row::Member { row: s, .. } if gone.contains(&s.key));
+        let mut out = 0;
+        for j in 0..self.held.len() {
+            let (Row::Thread(s) | Row::Member { row: s, .. }) = &self.held[j] else { continue };
+            if !gone.contains(&s.key) {
+                continue;
+            }
+            let mut heading = None;
+            if j > 0
+                && let Row::Heading { label, .. } = &self.held[j - 1]
+            {
+                let next = (j + 1..self.held.len()).find(|&n| !is_gone(&self.held[n]));
+                if let Some(n) = next {
+                    self.kept_headings.insert(row_key(&self.held[n]), (self.vkeys[j - 1].clone(), label.clone()));
+                }
+                if next.map_or(self.end() == self.total, |n| matches!(self.held[n], Row::Heading { .. })) {
+                    heading = Some(self.held[j - 1].clone());
+                    if let Some(n) = next.filter(|_| self.lo == 0 && j == 1) {
+                        self.aired.insert(self.vkeys[n].clone());
+                    }
+                }
+            }
+            let (before, across) = row_after(&self.held, j + 1);
+            self.taken.insert(s.key.clone(), Taken { at: self.lo + j - out, before, across, row: self.held[j].clone(), heading });
+            out += 1;
         }
         let before = self.held.len();
         let mut taken = std::collections::HashSet::new();
@@ -1549,14 +1588,17 @@ impl List {
             if self.lo == 0 && j == 1 && matches!(self.held[0], Row::Heading { .. }) && matches!(self.held.get(2), Some(Row::Heading { .. })) {
                 self.aired.insert(self.vkeys[2].clone());
             }
+            // The last row under its heading: the heading goes with it, and comes back with it.
+            let bare = j > 0 && matches!(self.held[j - 1], Row::Heading { .. }) && self.held.get(j + 1).map_or(self.end() == self.total, |r| matches!(r, Row::Heading { .. }));
+            let heading = bare.then(|| self.held[j - 1].clone());
             let row = self.held.remove(j);
             self.total -= 1;
             if let Item::Thread(k) = item {
                 self.gone.0 += 1;
                 self.gone.1 += isize::from(matches!(&row, Row::Thread(s) | Row::Member { row: s, .. } if s.facts.unread));
                 self.removed.insert(k.clone());
-                let before = self.held.get(j).map(row_key);
-                self.taken.insert(k.clone(), Taken { at: i, before, row });
+                let (before, across) = row_after(&self.held, j);
+                self.taken.insert(k.clone(), Taken { at: i, before, across, row, heading });
             }
             self.reindex();
         }
@@ -1565,18 +1607,27 @@ impl List {
     /// A row the person took out here, put back where it was (Undo, at once): over the row that
     /// was after it, or at its place: whether it was.
     fn put_back(&mut self, k: &Key, t: &Taken) -> bool {
-        let at = t.before.as_ref().and_then(|b| self.held.iter().position(|r| row_key(r) == *b)).map(|j| self.lo + j).unwrap_or(t.at);
+        // Over the row that was after it, or over that row's heading when one was between them.
+        let at = t.before.as_ref().and_then(|b| self.held.iter().position(|r| row_key(r) == *b)).map(|j| if t.across && j > 0 && matches!(self.held[j - 1], Row::Heading { .. }) { j - 1 } else { j }).map(|j| self.lo + j).unwrap_or(t.at);
         if self.index.contains_key(k) || at < self.lo || at > self.end() {
             return false;
         }
         let row = t.row.clone();
         let unread = matches!(&row, Row::Thread(s) | Row::Member { row: s, .. } if s.facts.unread);
-        let j = at - self.lo;
+        let mut j = at - self.lo;
+        let over = if j > 0 { Some(&self.held[j - 1]) } else { None };
         // Back under its heading: the heading keeps the key it has, and so its place.
-        if j > 0
-            && let Row::Heading { label, .. } = &self.held[j - 1]
+        if let Some(Row::Heading { label, .. }) = over
+            && t.heading.as_ref().is_none_or(|h| matches!(h, Row::Heading { label: was, .. } if was == label))
         {
             self.kept_headings.insert(row_key(&row), (self.vkeys[j - 1].trim_end_matches(BARE).to_owned(), label.clone()));
+        } else if let Some(h) = t.heading.as_ref().filter(|_| j > 0 || self.lo == 0) {
+            // Its heading went with it and the engine's list has dropped it: back with the row,
+            // in the same frame (acceptance N5). Not at the top of held rows further down the
+            // list, where the heading may be held just above them.
+            self.held.insert(j, h.clone());
+            self.total += 1;
+            j += 1;
         }
         self.held.insert(j, row);
         self.total += 1;
@@ -2151,6 +2202,8 @@ struct LocalEdit {
 const SETTLE_SECS: f64 = 2.0;
 /// How long after Tab's last repeat its tab's list is read (a key held down repeats quicker).
 const TAB_HOLD: f64 = 0.12;
+/// How long the drawer stays up after ↩ for the chosen place's list before it goes anyway (N8).
+const DRAWER_WAIT: f64 = 1.0;
 
 impl LocalEdit {
     /// Whether it still goes over a list of `revision` (`holds`: that list shows its row): until a
@@ -2669,6 +2722,11 @@ pub struct Mail {
     /// The band's words for the place whose list is still on screen while a new place's list is on
     /// its way (its title, tabs and scope): the band changes with the list, not a frame before it.
     held: Option<(String, Vec<strip::Tabbed>, MailScope)>,
+    /// A place picked in the drawer whose list is the engine's answer: the drawer stays over the
+    /// last place's rows until it lands (or until this time) and goes in that frame (N8).
+    drawer_until: Option<f64>,
+    /// Whether the place in `held` was a split inbox (the brief is over its list while it shows).
+    held_splits: bool,
     /// Conversations waiting in Reminders, as the engine has them (app/reminders.rs).
     snoozes: Vec<inbox_api::Snooze>,
     snooze_rev: u64,
@@ -2914,6 +2972,8 @@ impl Mail {
             snoozes: Vec::new(),
             snooze_rev: 0,
             held: None,
+            drawer_until: None,
+            held_splits: false,
             quiet: inbox_api::quiet::Quiet::default(),
             know: know::Know::default(),
             chips: chips::Chips::default(),
@@ -3569,6 +3629,12 @@ impl Mail {
             MailScope::Mailbox(id) => self.dir.mailbox(id).is_some_and(|b| dir::Role::of(&b.role) == dir::Role::Inbox),
             MailScope::Starred => false,
         }
+    }
+
+    /// Whether the list on screen is a split inbox's: the last place's while its list is still
+    /// the one shown (Mail::held), so the brief over it goes and comes with the list (N8).
+    fn splits_on_screen(&self) -> bool {
+        if self.held_band().is_some() { self.held_splits } else { self.splits_here() }
     }
 
     /// The splits in sight, in order: those that hold anything, and the one on screen, with the
@@ -4283,14 +4349,14 @@ impl Mail {
         self.reader.at.as_deref()
     }
     /// The message the reader's keys act on: the one under the cursor, else the one the reader
-    /// opened at (the message read first), else the newest. Its card carries the focus bar from
-    /// the moment the conversation opens (acceptance O12), so N, P and O count from it.
+    /// opened at (the message read first), else the newest (acceptance O12), so N, P and O count
+    /// from the message opened at.
     fn message_at(&self) -> Option<&ReaderMessage> {
         let page = self.reader.page.as_ref()?;
         let find = |id: &str| page.messages.iter().find(|m| m.header.id == id);
         self.reader.at.as_deref().and_then(find).or_else(|| self.reader.focus.as_deref().and_then(find)).or(page.messages.last())
     }
-    /// The id of `message_at`: the message the reader's keys act on, for its focus bar.
+    /// The id of `message_at`: the message the reader's keys act on.
     pub fn reader_keyed(&self) -> Option<&str> {
         self.message_at().map(|m| m.header.id.as_str())
     }
@@ -5852,7 +5918,7 @@ impl Mail {
         let downloading = |a: &&inbox_api::Account| a.info.kind != "synthetic" && (a.last_checked_ms.is_none() || matches!(a.backfill, inbox_api::BackfillState::NotStarted | inbox_api::BackfillState::Partial));
         let a = self.first_coming.as_deref().and_then(|id| self.dir.account(id)).or_else(|| self.dir.accounts.iter().find(downloading))?;
         let (done, now) = self.first_count;
-        Some(dir::syncing_so_far(&a.info.name, done + now))
+        Some(dir::syncing_so_far(dir::line_name(a), done + now))
     }
 
     /// For a capture: the demo's accounts, as if they were the person's own.
@@ -7434,6 +7500,9 @@ impl Mail {
     /// it done.
     fn land(&mut self, mut list: List, same_place: bool, fx: &mut Effects) {
         self.held = None;
+        if self.drawer_until.is_some() {
+            self.drawer_closes(fx);
+        }
         let revision = list.revision;
         let now = self.last_now;
         // The settling hold is for this place's own list read again, never another place's (G H
@@ -7907,7 +7976,9 @@ impl Mail {
         });
         if let Some(id) = sent {
             self.reader.settle_sent = None;
-            fx.push(Effect::RevealMessage(id));
+            // Kept in sight, not scrolled to the focus line: its copy takes the place its card had
+            // on screen, so a short window's page doesn't jump as it lands (N1/W5).
+            fx.push(Effect::KeepMessage(id));
         } else if first && let Some(id) = arrive {
             self.reader.arrive = None;
             // The message it came for shows in full.
@@ -8059,8 +8130,8 @@ impl Mail {
     fn step_message(&mut self, by: i32, fx: &mut Effects) {
         let Some(page) = self.reader.page.as_ref().filter(|p| !p.messages.is_empty()) else { return };
         let n = page.messages.len();
-        // From the message the keys act on (its card carries the focus bar from the open: the
-        // message read first until N or P move it), one step either way.
+        // From the message the keys act on (the message read first until N or P move it), one
+        // step either way.
         let from = self.message_at().map(|m| m.header.id.clone()).and_then(|id| page.messages.iter().position(|m| m.header.id == id));
         let to = match from {
             Some(i) => (i as i32 + by).clamp(0, n as i32 - 1) as usize,
@@ -8601,6 +8672,10 @@ impl Mail {
                 if self.tab_due && now >= self.tab_hold {
                     self.tab_due = false;
                     self.start_load(LoadKind::Replace);
+                }
+                // The drawer waited long enough for the place picked in it: it goes now.
+                if self.drawer_until.is_some_and(|t| now >= t || !self.arriving()) {
+                    self.drawer_closes(&mut fx);
                 }
                 // A bundle's other parts, looked at again (7W8).
                 if self.parts_due.is_some_and(|t| now >= t) {
@@ -9189,6 +9264,8 @@ impl Mail {
                 // The form returns to Settings when Settings opened it.
                 Overlay::AddAccount { from_settings: true } => self.set_overlay(Overlay::Settings),
                 Overlay::Rule { .. } => self.rule_sheet_closes(&mut fx),
+                // The drawer waiting for the place picked in it: the keys go to that place's list.
+                Overlay::Switcher { .. } if self.drawer_until.is_some() => self.drawer_closes(&mut fx),
                 _ => self.set_overlay(Overlay::None),
             },
             Event::CommandQuery(text) => {
@@ -9780,6 +9857,7 @@ impl Mail {
             Event::FocusList => self.set_focus(Focus::List),
             Event::Point(item) => self.point(item),
             Event::ToggleSwitcher => match self.overlay {
+                Overlay::Switcher { .. } if self.drawer_until.is_some() => self.drawer_closes(&mut fx),
                 Overlay::Switcher { .. } => self.set_overlay(Overlay::None),
                 _ => {
                     let active = self.switcher_entries().iter().position(|e| e.scope == self.route.scope).unwrap_or(0);
@@ -9912,9 +9990,19 @@ impl Mail {
             }
             Event::SwitcherPick(index) => {
                 if let Some(entry) = self.switcher_entries().into_iter().nth(index) {
-                    self.set_overlay(Overlay::None);
+                    let open = matches!(self.overlay, Overlay::Switcher { .. });
                     fx.extend(self.step(Event::SetScope(entry.scope), now));
-                    fx.push(Effect::Focus(FocusTarget::List));
+                    // The chosen place's rows are the engine's answer, a frame or so away: the
+                    // drawer stays over the last place's until they land and goes in their frame,
+                    // so the last place's list never shows on its own (N8).
+                    if open && self.arriving() && !self.in_drafts() && !self.in_scheduled() {
+                        self.drawer_until = Some(now + DRAWER_WAIT);
+                        // The keys stay in the drawer until it goes (drawer_closes moves them).
+                        fx.retain(|e| !matches!(e, Effect::Focus(FocusTarget::List)));
+                    } else {
+                        self.set_overlay(Overlay::None);
+                        fx.push(Effect::Focus(FocusTarget::List));
+                    }
                 }
             }
             Event::ToggleStack(id) => self.toggle_stack(id, &mut fx),
@@ -10279,6 +10367,7 @@ impl Mail {
         }
         if route.scope != self.route.scope && self.ready() && !self.list.is_empty() && self.held.is_none() {
             self.held = Some((self.title(), self.live_tabs(), self.route.scope.clone()));
+            self.held_splits = self.splits_here();
         }
         self.route = route;
         // Drafts and Scheduled draw their own rows at once: their band comes with them.
@@ -10374,6 +10463,20 @@ impl Mail {
         fx
     }
 
+    /// The drawer that waited for the place picked in it goes, and the keys are on that place's list.
+    fn drawer_closes(&mut self, fx: &mut Effects) {
+        self.drawer_until = None;
+        if matches!(self.overlay, Overlay::Switcher { .. }) {
+            self.set_overlay(Overlay::None);
+            fx.push(Effect::Focus(FocusTarget::List));
+        }
+    }
+
+    /// When the drawer waiting for a picked place's list goes anyway (the app's wake).
+    pub fn drawer_wake(&self) -> Option<f64> {
+        self.drawer_until
+    }
+
     fn set_overlay(&mut self, next: Overlay) {
         if !matches!(next, Overlay::Commands { .. }) {
             self.command_verb.clear();
@@ -10384,6 +10487,7 @@ impl Mail {
         }
         if !matches!(next, Overlay::Switcher { .. }) {
             self.all_labels = false;
+            self.drawer_until = None;
         }
         if matches!(next, Overlay::Commands { .. }) && !matches!(self.overlay, Overlay::Commands { .. }) {
             self.command_target = self.cursor_target();
@@ -12232,14 +12336,25 @@ impl Mail {
             }
         }
         // The rows it took out of this list come back now, where they were, not with the
-        // engine's next list (acceptance S3); the last taken out goes back first.
-        for k in back.iter().rev() {
-            if let Some(t) = self.list.taken.get(k).cloned()
-                && self.list.put_back(k, &t)
-            {
-                self.put_back.push((k.clone(), t));
+        // engine's next list (acceptance S3). Each goes back over the row that was after it, so
+        // that one first when it's coming back too (a bulk Undo: every row in the key's frame).
+        let mut due: Vec<(Key, Taken)> = back.iter().filter_map(|k| self.list.taken.get(k).cloned().map(|t| (k.clone(), t))).collect();
+        let first_out = due.iter().min_by_key(|(_, t)| t.at).map(|(k, _)| k.clone());
+        while !due.is_empty() {
+            let next = due.iter().position(|(_, t)| !t.before.as_ref().is_some_and(|b| due.iter().any(|(_, o)| row_key(&o.row) == *b))).unwrap_or(due.len() - 1);
+            let (k, t) = due.remove(next);
+            if self.list.put_back(&k, &t) {
+                self.put_back.push((k, t));
                 self.revs.list += 1;
             }
+        }
+        // Several back at once: the cursor on the first of them, as one back has it on its row.
+        let mut selection = selection;
+        if back.len() > 1
+            && matches!(selection, Selection::Cursor(_))
+            && let Some(top) = back.iter().filter_map(|k| self.list.position(&Item::Thread(k.clone())).map(|at| (at, k))).min_by_key(|(at, _)| *at).map(|(_, k)| k.clone()).or(first_out)
+        {
+            selection = Selection::Cursor(Item::Thread(top));
         }
         self.reload_now();
         let item = match &selection {

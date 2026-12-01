@@ -575,6 +575,10 @@ pub const SENDING_DONE: &str = "Sending, marked done";
 pub fn sends_in(secs: u64) -> String {
     fill("Sends in {n} s", &[("n", &secs.to_string())])
 }
+/// Whether a notice or a date slot is counting a hold down (`sends_in`).
+pub fn is_sends_in(said: &str) -> bool {
+    said.starts_with("Sends in ")
+}
 pub const SENDING: &str = "Sending…";
 pub const SENT: &str = "Sent";
 /// Undo on a message in its hold, until its draft is back (S5).

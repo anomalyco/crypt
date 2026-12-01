@@ -2824,6 +2824,13 @@ fn title_of(subject: &str) -> String {
     crate::words::subject(s)
 }
 
+/// The conversation's title, as its page heads it and a short window's band carries it (N3: the
+/// band took the list's subject, the newest message's, so a reply sent turned it to "Re: …").
+pub(crate) fn conversation_title(mail: &Mail, key: &Key, summary: Option<&Summary>) -> String {
+    let page = mail.reader().page.as_ref().filter(|p| p.key == *key);
+    title_of(&page.map(|p| p.title.clone()).or_else(|| summary.map(|s| s.facts.subject.clone())).unwrap_or_default())
+}
+
 /// More than one other person on a message of the open conversation: Reply all reaches someone
 /// Reply doesn't.
 pub fn reaches_others(mail: &Mail, key: &Key) -> bool {
@@ -2843,8 +2850,7 @@ fn page<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, summary: Option<&
     let i = theme::ink(k.dark);
     let reader = mail.reader();
     let page = reader.page.as_ref().filter(|p| p.key == *key);
-    let subject = page.map(|p| p.title.clone()).or_else(|| summary.map(|s| s.facts.subject.clone())).unwrap_or_default();
-    let subject = title_of(&subject);
+    let subject = conversation_title(mail, key, summary);
     let n = page.map(|p| p.total).or_else(|| summary.map(|s| s.facts.messages)).unwrap_or(0);
     // The account only says something when there are several.
     let account = mail.directory().account(&key.account).filter(|_| mail.directory().accounts.len() > 1);
@@ -3010,8 +3016,7 @@ fn page<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, summary: Option<&
             // A formatted message wider than the column widens its card round it.
             let wide = html.view(id).filter(|_| shows_html(mail, m)).map(|v| message_widths(look, None)(v.design_width_pt()));
             let reach = bleed(look, wide.map_or(0.0, |w| ((w - look.measure) / 2.0).max(0.0)));
-            let focused = mail.reader_keyed() == Some(id.as_str());
-            doc = doc.child(full_card(k, id, look, reach, focused, marker, shown));
+            doc = doc.child(full_card(k, id, look, reach, marker, shown));
         } else {
             run.push(m);
         }
@@ -3024,9 +3029,9 @@ fn page<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, summary: Option<&
 
 /// A message shown in full, in its card, as Superhuman's are, drawn flat: a hairline edge on the
 /// page's own ground (no shadow, no fill a sender's HTML would show as a band against), its text
-/// on the column's text edges, reaching `reach` past them. The message the keys are on is marked
-/// by a 3 pt bar down the card's leading edge. Over it, "New" or a hairline.
-fn full_card(k: &Kit, id: &str, look: ReaderLook, reach: f32, focused: bool, marker: Option<El>, shown: El) -> El {
+/// on the column's text edges, reaching `reach` past them. No bar or other mark on the card the
+/// keys act on (Ryan, 2026-12-01: no focus bars). Over it, "New" or a hairline.
+fn full_card(k: &Kit, id: &str, look: ReaderLook, reach: f32, marker: Option<El>, shown: El) -> El {
     let i = theme::ink(k.dark);
     let card = col()
         .key(format!("card-{id}"))
@@ -3037,7 +3042,6 @@ fn full_card(k: &Kit, id: &str, look: ReaderLook, reach: f32, focused: bool, mar
         .pb(18.0)
         .radius(10.0)
         .border(1.0, i.edge)
-        .children(focused.then(|| el().key("card-bar").pin(Some(-1.0), Some(10.0), None, Some(10.0)).w(3.0).radius(1.5).fill(i.accent).a11y_hidden()))
         .child(shown);
     col()
         .key(format!("full-{id}"))
@@ -3119,7 +3123,40 @@ pub(crate) fn outgoing_card<S: Host>(k: &Kit, mail: &Mail, account: &str, look: 
         body = body.child(row().a11y_hidden().child(row().h(28.0).w(40.0).ml(-13.0).my(-4.0).center().child(glyph)));
     }
     let message = col().key(format!("out-{id}")).w_full().gap(14.0).child(header).child(body).children(under);
-    full_card(k, &format!("out{id}"), look, bleed(look, 0.0), false, None, message)
+    full_card(k, &format!("out{id}"), look, bleed(look, 0.0), None, message)
+}
+
+thread_local! {
+    /// The conversation the reader last kept a notice's room under, whether a reply was being
+    /// written then, and that room (N4).
+    static NOTICE_ROOM: std::cell::RefCell<Option<(String, bool, f32)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The room the page keeps at its foot for a notice: given when one comes up, then kept while the
+/// same conversation shows the same way (read, or with a reply open), so one leaving never
+/// shortens the page under a reader scrolled to its end (N4: at 640 the conversation scrolled
+/// itself ~36 pt as "Sent" went). Nothing moves when it comes either: room added below the end
+/// moves nothing on screen. It goes once it can without moving anything: the page at rest where
+/// the shorter page still reaches (not within the room of its end; with a reply open, only on a
+/// page taller than the pane, as the room also sets the reply's height). A reply opened or closed
+/// starts afresh (the page changes then anyway), so a reply opened once the notice has gone has
+/// Send at its foot.
+fn notice_room(mail: &Mail, shown: &str, composing: bool) -> f32 {
+    let up = notice::room(mail);
+    NOTICE_ROOM.with(|held| {
+        let mut held = held.borrow_mut();
+        if up > 0.0 {
+            *held = Some((shown.to_owned(), composing, up));
+            return up;
+        }
+        match &*held {
+            Some((key, was, room)) if key == shown && *was == composing && !SCROLL.with_borrow(|s| s.as_ref().is_some_and(|(k, y, max, _)| k == shown && *y <= if composing { *max - *room } else { (*max - *room).max(0.0) } + 0.5)) => *room,
+            _ => {
+                *held = None;
+                0.0
+            }
+        }
+    })
 }
 
 /// The conversation the reader shows (key), in a scroll view that fills the height it's given.
@@ -3178,6 +3215,7 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
     // The page follows the cursor in the frame it moves: the title, sender and date from what
     // the list has, the body as soon as it's here (read and formatted ahead for the next ones).
     let shown_key = crate::mail::key_str(key);
+    let room = notice_room(mail, &shown_key, composing);
     let line = look.body.line_height;
     let draft_words = composer.outbox.draft_for(key).map(|d| d.fields.body.as_str());
     let has_draft = mail.has_draft(key) || draft_words.is_some();
@@ -3195,7 +3233,7 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
         .pb(if composing { 12.0 + theme::frame::safe()[2] } else if mail.reader().keep_room { 96.0 + pane_height() } else { 96.0 })
         // While a reply is written the page is at least the pane's height, the reply filling
         // what the conversation leaves, Send at its foot (a short window's too, B1).
-        .min_h(if composing { (theme::frame::body() - notice::room(mail)).max(0.0) } else { 0.0 })
+        .min_h(if composing { (theme::frame::body() - room).max(0.0) } else { 0.0 })
         .opacity(if unseen { 0.0 } else { 1.0 })
         .child(rune::memo("messages", messages_v, || {
             // Past the per-message boundaries, the conversation's own parts (its title, the
@@ -3320,7 +3358,7 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
         // always drawn whole and where it ends up.
         // The notice's room goes under the page, not on the reader's frame: the viewport's
         // height stays put as the notice comes and goes, and the page still scrolls clear of it.
-        .child(col().key(format!("conversation-{shown_key}")).w_full().pb(notice::room(mail)).transition(rune::Transition::none()).instant_changes().child({
+        .child(col().key(format!("conversation-{shown_key}")).w_full().pb(room).transition(rune::Transition::none()).instant_changes().child({
             // The column at its leading edge (`lead`), the pane's gutter kept past it.
             let (at, _) = column_edges(look, pane);
             row().w_full().pl(at).pr(margin(pane)).child(doc.w_full().max_w(width + 24.0)).child(el().grow(1.0).a11y_hidden())

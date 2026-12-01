@@ -32,8 +32,25 @@ pub struct Arrangement {
 }
 
 pub fn arrange(s: &App, width: f32) -> Arrangement {
-    let side = if width >= f::SIDE_FROM && !s.mail.nav_hidden() { f::side(width) } else { 0.0 };
+    // An account just added keeps it: its logo lands in the column's foot.
+    let zero = zero(&s.mail) && s.accounts.arrived.is_none();
+    let side = if width >= f::SIDE_FROM && !s.mail.nav_hidden() && !zero { f::side(width) } else { 0.0 };
     Arrangement { side, main: width - side }
+}
+
+/// Inbox zero takes the right column's room as well as the list's (Superhuman's zero fills both):
+/// the window is laid out as if the column were hidden, so the band reads as it does without one
+/// (search, compose and Settings at the window's edge) and the zero stands on the window's centre.
+/// Only while the zero is what's on screen: not under search, the attachment browser, cleanup or
+/// the screener (the column's search tips stay), nor while a first inbox says it's on its way.
+fn zero(mail: &Mail) -> bool {
+    let covered = mail.finder().is_some() || mail.browse_place().is_some() || mail.cleaning() || mail.screening() || mail.directory().unreadable;
+    !reading(mail) && !covered && crate::parts::list::at_zero(mail) && mail.first_coming_note().is_none()
+}
+
+/// A conversation, a new message or a scheduled one takes the list's place.
+fn reading(mail: &Mail) -> bool {
+    mail.open_key().is_some() || mail.composing_new() || mail.sched_open()
 }
 
 /// The band's height, and how far down its row of controls sits: under the traffic lights'
@@ -371,7 +388,7 @@ fn list_pane(s: &App, k: &Kit, a: Arrangement, chrome: Chrome, covered: bool) ->
     // app::tend_troubles): nothing between the band and the list moves it.
     // The tab's page: what's under the band that belongs to the list on screen, the brief with it.
     let tabs: Vec<String> = mail.tabs().into_iter().map(|t| t.key).collect();
-    let page = turn::page(&page, &tabs, col().w_full().grow(1.0).min_h(0.0).children(crate::parts::brief::block(s, k)).child(body));
+    let page = turn::page(&page, &tabs, crate::parts::brief::page(s, k, body));
     // The main landmark: F6 goes from the list to the morning brief and the panes beside it, and
     // comes back to the list it left.
     let pane = col().key("list-pane").role("main").label("Mail").w_full().h_full().min_h(0.0).child(band).children(places::selection_line(s, k)).child(turn::pages(page));
@@ -392,7 +409,7 @@ fn reader_band(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
     let can_write = crate::compose::can_compose(mail.directory(), &key.account) != crate::compose::Can::No;
     let acts = actions::reading_actions(summary, mail.rights(&key), can_write, thread::reaches_others(mail, &key));
     if chrome.height < SHORT {
-        let subject = crate::words::subject(&summary.facts.subject);
+        let subject = thread::conversation_title(mail, &key, Some(summary));
         b = b.child(text(subject.clone()).key("band-subject").font(weight(ty::UI, 600.0)).color(i.text).truncate().shrink().min_w(0.0).ml(6.0).role("heading").level(1).label(subject.clone()).help(subject));
     }
     b = b.child(el().key("spacer").grow(1.0).min_w(8.0).a11y_hidden()).children(away(s, k));
@@ -455,19 +472,15 @@ pub fn view(s: &App, k: &Kit, chrome: Chrome) -> El {
     let a = arrange(s, chrome.width);
     // The reader is laid out for the width it has this frame, not the last one's.
     thread::set_pane_now(Some(a.main));
-    let reading = mail.open_key().is_some() || mail.composing_new() || mail.sched_open();
+    let reading = reading(mail);
     let mut main = el().key("main").w(a.main).h_full().min_w(0.0).child(list_pane(s, k, a, chrome, reading).absolute(0.0, 0.0));
     if reading {
         main = main.child(reader_pane(s, k, a, chrome));
     }
-    // Inbox zero fills the list and the right column (Superhuman's zero does): the column keeps
-    // its place and its foot (accounts, Settings), on the page's own ground with nothing in it,
-    // and the zero's words stand on the window's centre. Nothing in the band moves.
-    let zero = a.side > 0.0 && !reading && crate::parts::list::at_zero(mail);
-    f::set_zero_shift(if zero { a.side } else { 0.0 });
+    // Inbox zero has no right column (`arrange`).
     let mut split = row().key("split").w_full().h_full().child(main);
     if a.side > 0.0 {
-        split = split.child(aside::column(s, k, chrome, zero));
+        split = split.child(aside::column(s, k, chrome));
     }
     split
 }

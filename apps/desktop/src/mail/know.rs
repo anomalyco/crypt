@@ -59,12 +59,32 @@ pub struct Know {
     /// Conversations done here since, with the list's revision then: the brief stops naming
     /// them at once, until a reading asked after the engine took them comes.
     done: Vec<(Key, u64)>,
+    /// What the brief named of those, so Undo names them again in its frame though a reading
+    /// since has let them go (acceptance N5).
+    named_done: Vec<NamedDone>,
+    /// When a Done last took something from the brief on screen (brief_leaving).
+    left: Option<f64>,
     /// Search's words being read by the model (and whether the quiet line shows for it), and its
     /// last reading: the words, and the search's own words for them when it found good ones.
     interpreting: Option<(String, bool)>,
     interpreted: Option<(String, Option<String>)>,
     /// OpenCode is connected on the server, as last heard from an answer.
     connected: Option<bool>,
+}
+
+/// How long after a Done took the brief's last name the brief goes with the row: its fade, the
+/// row's room held, and the close (as shell/turn.rs's rows that land after it).
+const BRIEF_LEAVES: f64 = 0.6;
+
+/// A conversation the brief named when it was done here: which part (waiting on the person, or
+/// since last night), where in it, and whether a reading asked once the engine had it back (Undo)
+/// is on its way, which then speaks for it (settled).
+#[derive(Clone, Debug)]
+struct NamedDone {
+    named: Named,
+    waiting: bool,
+    at: usize,
+    settled: bool,
 }
 
 /// An event of the knowing kind.
@@ -259,11 +279,26 @@ impl Mail {
         if self.ready() && self.list.is_empty() {
             return None;
         }
-        let account = match &self.route.scope {
+        let account = match self.band_scope() {
             inbox_core::MailScope::Mailbox(id) => self.dir.mailbox(id).map(|b| b.account.clone()).filter(|a| !a.is_empty()),
             _ => None,
         };
         let here = |n: &Named| account.as_ref().is_none_or(|a| n.key.account == *a);
+        // Named before it was done here and back in the list (Undo): named again at once, though
+        // the reading since was asked while it was gone.
+        let with_back = |v: &[Named], total: usize, waiting: bool| {
+            let mut v = v.to_vec();
+            let mut total = total;
+            for d in self.know.named_done.iter().filter(|d| d.waiting == waiting) {
+                if !v.iter().any(|n| n.key == d.named.key) && self.list.position(&Item::Thread(d.named.key.clone())).is_some() {
+                    v.insert(d.at.min(v.len()), d.named.clone());
+                    total += 1;
+                }
+            }
+            (v, total)
+        };
+        let (overnight_all, overnight_all_total) = with_back(&m.overnight, m.overnight_total, false);
+        let (waiting_all, waiting_all_total) = with_back(&m.waiting, m.waiting_total, true);
         // Done here since it was read (and not back in the list, as Undo brings it).
         let taken = |n: &Named| self.list.removed.contains(&n.key) || (self.know.done.iter().any(|(k, _)| *k == n.key) && self.list.position(&Item::Thread(n.key.clone())).is_none());
         let read = |n: &Named| self.list.summary(&n.key).is_some_and(|s| !s.facts.unread);
@@ -275,17 +310,34 @@ impl Mail {
             let total = if account.is_some() { kept.len() } else { total.saturating_sub(v.len() - kept.len()) };
             (kept, total)
         };
-        let (overnight, overnight_total) = left(&m.overnight, m.overnight_total, &|n| here(n) && !taken(n) && !read(n));
-        let (waiting, waiting_total) = left(&m.waiting, m.waiting_total, &|n| here(n) && !taken(n));
+        let (overnight, overnight_total) = left(&overnight_all, overnight_all_total, &|n| here(n) && !taken(n) && !read(n));
+        let (waiting, waiting_total) = left(&waiting_all, waiting_all_total, &|n| here(n) && !taken(n));
         let m = Morning { overnight, overnight_total, today: m.today.iter().filter(|n| here(n)).cloned().collect(), back: m.back.iter().filter(|n| here(n)).cloned().collect(), waiting, waiting_total };
         (m.overnight_total > 0 || !m.today.is_empty() || !m.back.is_empty() || m.waiting_total > 0).then_some(m)
     }
 
     /// A conversation done here (Done, Delete, a move out): the brief stops naming it now.
     pub(super) fn brief_done(&mut self, key: Key) {
+        if self.morning().is_some() {
+            self.know.left = Some(self.last_now);
+        }
+        if let Some(m) = &self.know.morning {
+            let of = |v: &[Named], waiting: bool| v.iter().position(|n| n.key == key).map(|at| NamedDone { named: v[at].clone(), waiting, at, settled: false });
+            let named: Vec<NamedDone> = [of(&m.overnight, false), of(&m.waiting, true)].into_iter().flatten().collect();
+            self.know.named_done.retain(|d| d.named.key != key);
+            self.know.named_done.extend(named);
+            let over = self.know.named_done.len().saturating_sub(64);
+            self.know.named_done.drain(..over);
+        }
         self.know.done.push((key, self.list.revision));
         let over = self.know.done.len().saturating_sub(64);
         self.know.done.drain(..over);
+    }
+
+    /// A Done here took the brief's last name a moment ago: the brief fades with the row and its
+    /// room closes with the row's, rather than going in the key's frame (acceptance N5).
+    pub fn brief_leaving(&self) -> bool {
+        self.know.left.is_some_and(|t| self.last_now - t < BRIEF_LEAVES) && self.morning().is_none()
     }
 
     /// Whether the brief belongs on screen now.
@@ -293,7 +345,7 @@ impl Mail {
         let clock = self.clock();
         let day = clock.start_of_day(clock.now_ms);
         let hour = (clock.now_ms - day) / 3_600_000;
-        (MORNING_FROM..MORNING_UNTIL).contains(&hour) && self.know.morning_gone != Some(day) && self.finder().is_none() && self.browse_place().is_none() && !self.cleaning() && !self.screening() && self.splits_here()
+        (MORNING_FROM..MORNING_UNTIL).contains(&hour) && self.know.morning_gone != Some(day) && self.finder().is_none() && self.browse_place().is_none() && !self.cleaning() && !self.screening() && self.splits_on_screen()
     }
 
     /// The next requests to send: each kind's latest, one of each out at a time; the brief when
@@ -308,6 +360,14 @@ impl Mail {
         // The mail's own revision, not the view's: read again only when mail changed.
         let at = (day, self.list.revision);
         if self.morning_now() && self.know.morning_at != Some(at) {
+            if self.know.morning_at.is_some_and(|(d, _)| d != day) {
+                self.know.named_done.clear();
+            }
+            // Back in the engine's own list (not only put back by Undo): this reading speaks for it.
+            let settled: Vec<bool> = self.know.named_done.iter().map(|d| self.list.position(&Item::Thread(d.named.key.clone())).is_some() && !self.put_back.iter().any(|(p, _)| *p == d.named.key)).collect();
+            for (d, s) in self.know.named_done.iter_mut().zip(settled) {
+                d.settled |= s;
+            }
             self.know.morning_at = Some(at);
             self.know.morning_slot.busy = true;
             out.push(Req::Know(Request::Morning { since_ms: day - LAST_NIGHT * 3_600_000 }));
@@ -410,6 +470,7 @@ impl Mail {
                     && let Some((_, at)) = self.know.morning_at
                 {
                     self.know.done.retain(|(_, rev)| *rev >= at);
+                    self.know.named_done.retain(|d| !d.settled);
                 }
                 if let Ok(Answer::Know(KnowAnswer::Morning(m))) = result
                     && self.know.morning.as_ref() != Some(&m)

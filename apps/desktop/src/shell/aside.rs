@@ -14,23 +14,25 @@ use crate::theme::{self, frame as f, ty, weight};
 /// What rows' fills reach past the column's text.
 const REACH: f32 = 10.0;
 
-/// `zero`: the list is at Inbox zero, which takes the column's room too: the page's ground,
-/// nothing but the foot.
-pub fn column(s: &App, k: &Kit, chrome: Chrome, zero: bool) -> El {
+pub fn column(s: &App, k: &Kit, chrome: Chrome) -> El {
     let mail = &s.mail;
     let i = theme::ink(k.dark);
     let (h, top) = zen::head(chrome.height);
     let band = row().key("aside-band").w_full().h(h).pt(top).pr(chrome.trailing).window_drag().a11y_hidden();
-    let what = if zero { el().key("aside-zero") } else { crate::parts::tips::search(k, mail).unwrap_or_else(|| person(k, mail)) };
+    let what = crate::parts::tips::search(k, mail).unwrap_or_else(|| person(k, mail));
     let body = col().key("aside-body").w_full().grow(1.0).min_h(0.0).scroll(rune::ScrollSpec { stick_bottom: false }).scroll_edge_fade(16.0).child(what);
     col()
         .key("aside")
         .role("complementary")
         .label("Conversation details")
+        // It comes and goes whole in one frame (Inbox zero, hiding it), what's in it too: its
+        // Settings and the band's change places in one cut, never both on screen.
+        .transition(rune::Transition::none())
+        .instant_changes()
         .w(zen::arrange(s, chrome.width).side)
         .h_full()
         .min_h(0.0)
-        .fill(if zero { i.page } else { i.sidebar })
+        .fill(i.sidebar)
         .child(band)
         .child(body)
         .child(foot(s, k))
@@ -122,6 +124,7 @@ fn arrived(s: &App, k: &Kit, account: &str) -> Option<El> {
             .matched(crate::parts::mark::look_flight(look))
             .motion(crate::parts::reveal::FLIGHT)
             .transition(rune::Transition::opacity().springs(rune::SpringPair::new(crate::parts::reveal::REVEAL, rune::Spring::new(0.4, 0.0))))
+            .animated_changes()
             .a11y_hidden(),
     )
 }
@@ -179,5 +182,5 @@ fn foot(s: &App, k: &Kit) -> El {
         return foot;
     }
     // A new version ready: its line over the accounts, beside Settings.
-    col().key("aside-foot-update").w_full().child(row().w_full().pl(f::SIDE_PAD - REACH).child(crate::parts::bar::update_line::<App>(k, "update-restart", REACH, 8.0))).child(foot)
+    col().key("aside-foot-update").w_full().child(row().w_full().pl(f::SIDE_PAD - REACH).child(crate::parts::bar::update_line::<App>(k, "update-restart", REACH, 8.0).animated_changes())).child(foot)
 }

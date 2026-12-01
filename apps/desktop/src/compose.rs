@@ -2501,6 +2501,18 @@ impl Outbox {
         sends.chain(self.discarded.as_ref().map(|(_, until)| *until)).min()
     }
 
+    /// When (wall-clock ms) a message in its hold next shows a second less (N1: its card and row
+    /// count down with its notice, even once another notice has taken that one's place).
+    pub fn next_count_ms(&self, now_ms: i64) -> Option<i64> {
+        self.outgoing
+            .iter()
+            .filter_map(|o| match o.state {
+                SendState::Held { due_ms } if o.progress.is_none() && due_ms > now_ms => Some(due_ms - ((due_ms - now_ms) as u64).div_ceil(1000).saturating_sub(1) as i64 * 1000),
+                _ => None,
+            })
+            .min()
+    }
+
     /// What a conversation shows of its messages on their way. Once the engine has accepted
     /// one, the conversation has the message itself: it stays until the conversation shows that
     /// copy (`thread_view`; W5: for a frame between them the reply under it moved up into its

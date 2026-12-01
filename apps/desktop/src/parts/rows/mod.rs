@@ -17,7 +17,7 @@ pub struct RowLook {
     pub layout: Layout,
     pub density: Density,
     pub template: RowTemplate,
-    /// More than one account is in view, so rows carry the account.
+    /// More than one account is in view, so rows' labels and senders' tooltips name the account.
     pub marks: bool,
     /// The list's section and date headings show (Column hides date headings where its days
     /// already hang in the margin).
@@ -68,8 +68,7 @@ pub fn arrived_short(mail: &crate::mail::Mail, s: &Summary) -> Option<String> {
 }
 
 /// "Unread, starred, Marcus, Q3 plan, 09:14": what a screen reader says for a conversation's row.
-/// `marks`: the row shows its account's mark (several accounts in view), so its label names the
-/// account too ("…, unread, in beta").
+/// `marks`: several accounts are in view, so its label names the account too ("…, unread, in beta").
 pub fn thread_label(mail: &crate::mail::Mail, s: &Summary, marks: bool) -> String {
     // Short enough to hear row after row: who, the subject, when, then its state (Unread,
     // Starred, a draft, attachments). The preview is the row's description, read after a pause
@@ -98,15 +97,18 @@ pub fn thread_label(mail: &crate::mail::Mail, s: &Summary, marks: bool) -> Strin
     if let Some(to) = arrived_at(mail, s) {
         parts.push(crate::words::arrived_to(&to));
     }
-    if marks
-        && let Some(a) = mail.directory().account(&s.key.account)
-    {
-        // By its address when another account has the same name (two "Gmail"s).
-        let shared = mail.directory().accounts.iter().filter(|x| x.info.name.trim().eq_ignore_ascii_case(a.info.name.trim())).count() > 1;
-        let name = if shared { a.info.address.clone().unwrap_or_else(|| a.info.name.clone()) } else { a.info.name.clone() };
+    if marks && let Some(name) = account_named(mail, s) {
         parts.push(crate::words::in_account(&name));
     }
     parts.join(", ")
+}
+
+/// The account a conversation is in, as its row's label and tooltip name it: by its address when
+/// another account has the same name (two "Gmail"s).
+pub fn account_named(mail: &crate::mail::Mail, s: &Summary) -> Option<String> {
+    let a = mail.directory().account(&s.key.account)?;
+    let shared = mail.directory().accounts.iter().filter(|x| x.info.name.trim().eq_ignore_ascii_case(a.info.name.trim())).count() > 1;
+    Some(if shared { a.info.address.clone().unwrap_or_else(|| a.info.name.clone()) } else { a.info.name.clone() })
 }
 
 /// What a row's preview says, for assistive technology to read on request (its description).

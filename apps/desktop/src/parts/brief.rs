@@ -6,7 +6,7 @@
 use std::ops::Range;
 
 use inbox_api::know::{Morning, Named};
-use rune::{El, Link, LinkPaint, Span, Tx, icon, rich, row};
+use rune::{El, GrowthSpec, Link, LinkPaint, Span, SpringPair, Transition, Tx, col, icon, rich, row};
 use rune_kit::{Kit, glyphs};
 
 use crate::app::App;
@@ -144,6 +144,27 @@ fn words(m: &Morning, clock: &inbox_core::LocalClock) -> (String, Vec<(Range<usi
         });
     }
     (t, links)
+}
+
+/// The tab's page under the band: the brief, then the list. Everything in it lands at once (the
+/// brief and the selection line take each other's place in a frame), but for a Done that takes
+/// the brief's last name: then the brief fades in place as the row slides out, and its room is held
+/// and closes with the row's, so nothing above the row goes before it and the list doesn't jump
+/// (acceptance N5). The list keeps its own motion.
+pub fn page(s: &App, k: &Kit, body: El) -> El {
+    let page = col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .growth(GrowthSpec { spring: crate::shell::turn::GAP, edge: rune::edge::NO_MASK })
+        .children(block(s, k).map(El::arrives_whole))
+        .child(body.arrives_whole().animated_changes());
+    if s.mail.brief_leaving() {
+        let out = crate::shell::turn::ROW_OUT;
+        page.child_exit(Transition::opacity().springs(SpringPair::new(out, out)))
+    } else {
+        page.instant_changes()
+    }
 }
 
 /// Put away for today; the keys go back to the list the button leaves.

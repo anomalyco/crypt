@@ -134,7 +134,6 @@ fn entry_row<S: Host>(k: &Kit, mail: &Mail, n: usize, e: &SwitchEntry, open: boo
     // so, with Allow changes, where it happens; Settings has the account's state.
     let trailing = (e.unread > 0).then(|| count(k, e.unread, e.strong));
     let label = if e.unread > 0 && e.strong { format!("{}, {} unread", e.label, e.unread) } else { e.label.clone() };
-    let scope = e.scope.clone();
     // A label with labels under it: a chevron after its name opens them (closed until opened,
     // and kept as left).
     let disclose = e.kids.then(|| {
@@ -191,10 +190,8 @@ fn entry_row<S: Host>(k: &Kit, mail: &Mail, n: usize, e: &SwitchEntry, open: boo
     let r = nav_row(k, format!("nav-{n}"), lead, &e.label, current, trailing)
         .label(label)
         .pl(theme::frame::dot_x() - theme::frame::inset() - 9.0 + f32::from(e.depth) * NEST)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-            s.send_quiet(Event::CloseOverlay);
-            s.send(Event::SetScope(scope.clone()), tx);
-        })
+        // As ↩ does: the drawer goes with the chosen place's rows (N8).
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(Event::SwitcherPick(n), tx))
         .on_secondary_press(move |_s: &mut S, p, tx| {
             use rune::{PopupItem, PopupMenu};
             let mut menu = PopupMenu::new().item(PopupItem::new("read-all", crate::words::title(crate::words::MARK_ALL_READ, false)).enabled(can_read));

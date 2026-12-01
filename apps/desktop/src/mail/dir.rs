@@ -196,6 +196,19 @@ pub fn syncing_so_far(name: &str, added: usize) -> String {
     }
 }
 
+/// What the syncing lines call an account: its address while its name is still the one it had
+/// before it was named by that address (Google's "Google" or "Google-2", another's local part),
+/// so the line doesn't say "Syncing Google…" for the frames until the rename lands (O24).
+pub fn line_name(a: &Account) -> &str {
+    let name = a.info.name.as_str();
+    let Some(address) = a.info.address.as_deref().filter(|x| x.contains('@')) else { return name };
+    // "Google", "Google-2": the name the app gives a Google account before it knows the address.
+    let numbered = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+    let google = a.info.kind == "google" && (name.eq_ignore_ascii_case("google") || name.split_once('-').is_some_and(|(g, n)| g.eq_ignore_ascii_case("google") && numbered(n)));
+    let local = address.split_once('@').is_some_and(|(l, _)| l.eq_ignore_ascii_case(name));
+    if google || local { address } else { name }
+}
+
 /// How much of an account's mailbox is here while its older mail downloads, in the engine's
 /// own numbers: "3,200 of about 41,000 downloaded" (Gmail says how many it holds), "3,200
 /// downloaded so far" (IMAP doesn't). None once it's whole, or before anything has come.
@@ -287,6 +300,9 @@ pub struct Dir {
     /// Older mail downloads on a metered or Low Data Mode path anyway, this session
     /// (Command::DownloadAnyway).
     pub download_anyway: bool,
+    /// This Mac's own network path, as the engine was told it (DirectoryPage.network): Offline
+    /// only when the system says the network is gone, Unknown with no monitor.
+    pub network: inbox_api::NetworkPath,
     /// The engine is repairing the store in this session; this page is its last good one.
     pub repairing: bool,
     /// The last sign-in to add an account failed while there was none (round 8).
@@ -317,7 +333,7 @@ impl Dir {
     /// Takes a new page, keeping what the app saw of each account's syncs.
     pub fn replace(&mut self, page: DirectoryPage) {
         let progress = std::mem::take(&mut self.progress);
-        *self = Dir { revision: page.revision, accounts: page.accounts, boxes: page.boxes, unified: page.unified, inbox: page.inbox, starred: page.starred, provider_inbox: page.provider_inbox, provider_starred: page.provider_starred, progress, ready: true, disk_full: page.disk_full, damaged: page.damaged, unreadable: false, download_anyway: page.download_anyway, repairing: page.repairing, failed_sign_in: page.failed_sign_in.clone(), repair: match &page.repaired {
+        *self = Dir { revision: page.revision, accounts: page.accounts, boxes: page.boxes, unified: page.unified, inbox: page.inbox, starred: page.starred, provider_inbox: page.provider_inbox, provider_starred: page.provider_starred, progress, ready: true, disk_full: page.disk_full, damaged: page.damaged, unreadable: false, download_anyway: page.download_anyway, network: page.network, repairing: page.repairing, failed_sign_in: page.failed_sign_in.clone(), repair: match &page.repaired {
             None => RepairSay::None,
             Some(r) if let Some(words) = r.precious_lost.then(|| crate::words::repair_lost(r.tables.iter().map(|(name, _, _)| name.as_str()), r.resync)).flatten() => RepairSay::Lost(words),
             Some(r) if r.resync => RepairSay::Downloading,
@@ -507,14 +523,14 @@ impl Dir {
         // First syncs only: an account that synced before, on any run, isn't one.
         let first: Vec<&Account> = accounts.into_iter().filter(|a| self.never_synced(a)).collect();
         let named = |list: &[&Account]| match list {
-            [one] => one.info.name.clone(),
+            [one] => line_name(one).to_owned(),
             many => format!("{} accounts", many.len()),
         };
         let syncing: Vec<&Account> = first.iter().copied().filter(|a| matches!(a.sync, SyncState::Syncing { .. })).collect();
         if !syncing.is_empty() {
             // How far it is, so the wait for a first inbox visibly moves.
             return Some(match syncing.as_slice() {
-                [one] => syncing_so_far(&one.info.name, self.progress(&one.info.id).added),
+                [one] => syncing_so_far(line_name(one), self.progress(&one.info.id).added),
                 many => format!("Syncing {}…", named(many)),
             });
         }
