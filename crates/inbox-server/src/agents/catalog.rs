@@ -29,6 +29,7 @@ pub(super) enum Action {
     AgentList,
     Views,
     AttachmentBytes,
+    Message(super::messages::MailTool),
     MoveGoogleAccount,
     /// A fixed native UI action on the open desktop (OS dialogs keep their own consent).
     Desktop,
@@ -55,6 +56,7 @@ pub(super) fn commands() -> &'static [Spec] {
         all.extend(account_controls::commands());
         all.extend(mail_controls::commands());
         all.extend(super::native_controls::commands());
+        all.extend(super::messages::commands());
         all.extend(additional());
         all
     })
@@ -334,6 +336,10 @@ pub(super) async fn call(served: &Served, agents: &Agents, caller: &Caller, spec
                 None => refusal("No account with that id."),
             })
         }
+        Action::Desktop if spec.name == "latest_sign_in" => match agents.desktop.request(spec.name, &json!({"client":caller.client})).await {
+            Ok(value) => Ok(ok(value)),
+            Err(why) => Ok(refusal(why)),
+        },
         Action::Desktop => match agents.desktop.request(spec.name, arguments).await {
             Ok(value) => Ok(ok(value)),
             Err(why) => Ok(refusal(why)),
@@ -343,6 +349,7 @@ pub(super) async fn call(served: &Served, agents: &Agents, caller: &Caller, spec
             let client = arguments["client"].as_str().unwrap_or_default().to_owned();
             super::signin::begin(served, Command::MoveGoogleAccount { account: account.clone(), client, paste: false }, "google", account).await
         }
+        Action::Message(tool) => Ok(tool.run(served, arguments).await.unwrap_or_else(|failure| failure)),
         Action::AttachmentBytes => read_attachment(served, arguments).await,
         Action::Views => Ok(match agents.preferences.snapshot().await {
             Ok(snapshot) => ok(

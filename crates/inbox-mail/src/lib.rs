@@ -2,6 +2,8 @@
 pub mod facts;
 pub mod html_body;
 pub mod invite;
+pub mod links;
+pub mod trackers;
 pub mod markup;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use lettre::{

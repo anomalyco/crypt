@@ -888,10 +888,10 @@ impl Store {
     /// Select only a visible segment of the virtual list; totals come from bins, not these rows.
     /// How many of a segment's rows are dated at or after `cutoff` (UTC ms): the ordinal of
     /// the first row older than it, for "Go to date".
-    pub fn segment_newer(&self, scope: &str, facets: Option<&[Facet]>, span: Option<(i64, i64)>, cutoff: i64) -> Result<usize> {
+    pub fn segment_newer(&self, scope: &str, facets: Option<&[Facet]>, span: Option<(i64, i64)>, cutoff: i64, unread_only: bool) -> Result<usize> {
         use rusqlite::types::Value;
         let mut args = vec![Value::Text(scope.into()), Value::Integer(cutoff)];
-        let mut conditions = String::new();
+        let mut conditions = if unread_only { String::from(" AND x.u=1") } else { String::new() };
         let single = facets.and_then(|f| f.first().filter(|one| f.iter().all(|v| v.kind == one.kind)));
         if let Some(f) = single {
             conditions.push_str(" AND x.kind=?");
@@ -935,6 +935,7 @@ impl Store {
         span: Option<(i64, i64)>,
         skip: usize,
         limit: usize,
+        unread_only: bool,
     ) -> Result<Vec<(Card, bool)>> {
         use rusqlite::types::Value;
         let mut args = vec![
@@ -942,7 +943,7 @@ impl Store {
             Value::Integer(skip as i64),
             Value::Integer(limit as i64),
         ];
-        let mut conditions = String::new();
+        let mut conditions = if unread_only { String::from(" AND x.u=1") } else { String::new() };
         let single =
             facets.and_then(|f| f.first().filter(|one| f.iter().all(|v| v.kind == one.kind)));
         if let Some(f) = single {

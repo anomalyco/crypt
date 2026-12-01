@@ -29,7 +29,7 @@ pub(crate) fn definitions() -> Vec<Value> {
                     },
                     "action": {
                         "type": "string",
-                        "enum": ["done", "inbox", "read", "unread", "star", "unstar", "trash", "spam", "not_spam", "add_label", "remove_label", "move"],
+                        "enum": ["done", "inbox", "read", "unread", "star", "unstar", "trash", "spam", "not_spam", "untrash", "add_label", "remove_label", "move"],
                         "description": "What to do with every one of them."
                     },
                     "label": {
@@ -137,7 +137,7 @@ async fn update_conversations(served: &Served, arguments: &Value) -> Result<Valu
     // What every conversation gets; None for "inbox", which is each account's own inbox.
     let same = match name {
         "done" => Some(MailAction::Archive),
-        "inbox" => None,
+        "inbox" | "untrash" => None,
         "read" => Some(MailAction::Read(true)),
         "unread" => Some(MailAction::Read(false)),
         "star" => Some(MailAction::Star(true)),
@@ -153,7 +153,7 @@ async fn update_conversations(served: &Served, arguments: &Value) -> Result<Valu
                 _ => MailAction::Move { collection: label.to_owned() },
             })
         }
-        _ => return Err(CallError::Invalid("action must be done, inbox, read, unread, star, unstar, trash, spam, not_spam, add_label, remove_label or move.".into())),
+        _ => return Err(CallError::Invalid("action must be done, inbox, read, unread, star, unstar, trash, spam, not_spam, untrash, add_label, remove_label or move.".into())),
     };
     // Back to the inbox is a move to each account's own inbox (the app's shift-E); the engine
     // names no box for it, so the directory says where it is.
@@ -171,6 +171,7 @@ async fn update_conversations(served: &Served, arguments: &Value) -> Result<Valu
     let scope = match name {
         "done" => "@inboxes",
         "not_spam" => "@junk",
+        "untrash" => "@trash",
         _ => "@live",
     };
     let mut rev = match revision(served).await {
@@ -287,21 +288,19 @@ async fn write_draft(served: &Served, arguments: &Value) -> Result<Value, CallEr
         None => {
             let account = match account {
                 Some(account) => account.to_owned(),
-                None => match reply_to {
-                    // A message id starts with its account ("alpha:g:m:…"): the reply's own.
-                    Some(message) => message.split_once(':').map(|(account, _)| account.to_owned()).ok_or_else(|| CallError::Invalid("reply_to is not a message id from read_conversation.".into()))?,
-                    None => {
-                        let page = match ask(served, Command::Directory).await {
-                            Ok(Answer::Directory(page)) => page,
-                            Ok(_) => return Ok(refusal(fault_words(&Fault::Invalid))),
-                            Err(fault) => return Ok(refusal(fault_words(&fault))),
-                        };
-                        match page.accounts.iter().find(|a| a.rights.can_send).or_else(|| page.accounts.first()) {
-                            Some(account) => account.info.id.clone(),
-                            None => return Ok(refusal("Crypt has no account to write this draft in.")),
-                        }
-                    }
-                },
+                None => {
+                    let page = match ask(served, Command::Directory).await {
+                        Ok(Answer::Directory(page)) => page,
+                        Ok(_) => return Ok(refusal(fault_words(&Fault::Invalid))),
+                        Err(fault) => return Ok(refusal(fault_words(&fault))),
+                    };
+                    let account = match reply_to {
+                        Some(parent) => page.accounts.iter().filter(|a| parent.strip_prefix(&a.info.id).is_some_and(|rest| rest.starts_with(':'))).max_by_key(|a| a.info.id.len()),
+                        None => page.accounts.iter().find(|a| a.rights.can_send).or_else(|| page.accounts.first()),
+                    };
+                    let Some(account) = account else { return Ok(refusal("Specify the account to write this draft in.")); };
+                    account.info.id.clone()
+                }
             };
             let begun = match ask(served, Command::BeginDraft { from: from.map(str::to_owned), account, mode: compose, parent: reply_to.map(str::to_owned), id: None }).await {
                 Ok(Answer::Draft(draft)) => draft,

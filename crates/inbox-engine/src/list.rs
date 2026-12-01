@@ -331,7 +331,7 @@ fn buckets(
 ) -> Result<Vec<Bucket>, Fault> {
     let truth = |fixed: i64| clock.start_of_day(fixed + DAY_MS / 2);
     let count = |lo: i64, hi: i64| -> Result<usize, Fault> {
-        Ok(if lo < hi { st.segment(sc, f, Some((lo, hi)), 0, usize::MAX >> 1)?.len() } else { 0 })
+        Ok(if lo < hi { st.segment(sc, f, Some((lo, hi)), 0, usize::MAX >> 1, false)?.len() } else { 0 })
     };
     // Pieces newest first: (label, from, to, n).
     let mut pieces: Vec<(String, i64, i64, usize)> = vec![];
@@ -495,6 +495,12 @@ pub(crate) fn view(
         Ok::<(), Fault>(())
     };
     match q.preset.spec().presentation {
+        _ if q.unread_only => {
+            // Use the current scope tally, not section freshness (which can remain pinned
+            // while the user reads). The corresponding segment filters x.u before LIMIT.
+            let matches = if sent_scope { 0 } else { count.unread };
+            seg.push(many(None, None, matches, None));
+        }
         Presentation::Tabs => {
             if inbox && !q.route.all {
                 for x in &g.groups {
@@ -580,7 +586,7 @@ pub(crate) fn view(
                             && !q.route.more
                             && x.count.total > PREVIEW + 1
                         {
-                            let preview = st.segment(sc, f.as_deref(), None, 0, PREVIEW)?;
+                            let preview = st.segment(sc, f.as_deref(), None, 0, PREVIEW, false)?;
                             let visible = preview.iter().filter(|(c, _)| c.unread).count();
                             seg.push(Segment::Many {
                                 filter: f,
@@ -654,7 +660,7 @@ pub(crate) fn view(
         for (i, s) in seg.iter().enumerate() {
             let hit = match s {
                 Segment::Many { filter, span, n, .. } => {
-                    let k = st.segment_newer(sc, filter.as_deref(), *span, cutoff)?.min(*n);
+                    let k = st.segment_newer(sc, filter.as_deref(), *span, cutoff, q.unread_only)?.min(*n);
                     (k < *n).then_some(k)
                 }
                 // A bundle or a section's More row holds the day when any of its conversations is
@@ -665,14 +671,14 @@ pub(crate) fn view(
                     let reaches = b.newest < cutoff
                         || q.preset == PresetId::Column && g.groups.iter().find(|x| x.spec.id == b.id).is_some_and(|x| {
                             let f = filter(&x.facets, &g.all);
-                            st.segment_newer(sc, f.as_deref(), None, cutoff).is_ok_and(|k| k < b.count.total)
+                            st.segment_newer(sc, f.as_deref(), None, cutoff, false).is_ok_and(|k| k < b.count.total)
                         });
                     reaches.then_some(0)
                 }
                 Segment::One(Row::More { .. }) => match i.checked_sub(1).map(|p| &seg[p]) {
                     Some(Segment::Many { filter: f, .. }) => {
-                        let total = st.segment(sc, f.as_deref(), None, 0, usize::MAX >> 1).map(|v| v.len()).unwrap_or(0);
-                        let newer = st.segment_newer(sc, f.as_deref(), None, cutoff)?;
+                        let total = st.segment(sc, f.as_deref(), None, 0, usize::MAX >> 1, false).map(|v| v.len()).unwrap_or(0);
+                        let newer = st.segment_newer(sc, f.as_deref(), None, cutoff, false)?;
                         (newer < total).then_some(0)
                     }
                     _ => None,
@@ -727,7 +733,7 @@ pub(crate) fn view(
                     let take = (end - at).min(n) - skip;
                     let cards = match preview {
                         Some(rows) => rows.into_iter().skip(skip).take(take).collect(),
-                        None => st.segment(sc, filter.as_deref(), span, skip, take)?,
+                        None => st.segment(sc, filter.as_deref(), span, skip, take, q.unread_only)?,
                     };
                     if cards.len() != take {
                         return Err(Fault::Stale);
@@ -1009,6 +1015,7 @@ pub(crate) fn preview(
         None,
         0,
         limit.min(12),
+        false,
     )?;
     let owners = owners(st, &st.catalog()?.accounts)?;
     let mut addr = st.page_addresses(&cards)?;

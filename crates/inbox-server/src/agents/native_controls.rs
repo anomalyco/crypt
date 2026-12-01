@@ -43,6 +43,7 @@ pub(super) fn commands() -> Vec<Spec> {
             false,
             empty(),
         ),
+        command("Mail", "latest_sign_in", "Ask the person in the open Crypt window to share the newest unexpired sign-in shown in the strip. Returns the code and/or destination only after approval for this request.", Tier::Manage, false, empty()),
         command("Appearance", "reset_appearance", "Restore Crypt's appearance defaults in the open desktop.", Tier::Manage, true, empty()),
         command("Views", "current_mailbox", "Read the open desktop's mailbox scope.", Tier::Read, false, empty()),
         command(
@@ -83,7 +84,8 @@ impl Desktop {
         SystemRandom::new().fill(&mut random).map_err(|_| "Couldn't start a desktop request.")?;
         let id = u64::from_le_bytes(random);
         let (answer, rx) = oneshot::channel();
-        let expires_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64 + 10_000;
+        let wait = Duration::from_secs(if name == "latest_sign_in" { 60 } else { 10 });
+        let expires_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64 + wait.as_millis() as u64;
         {
             let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
             if slot.as_ref().is_some_and(|r| r.deadline > Instant::now() && !r.answer.is_closed()) {
@@ -91,13 +93,13 @@ impl Desktop {
             }
             *slot = Some(Request {
                 id,
-                deadline: Instant::now() + Duration::from_secs(10),
+                deadline: Instant::now() + wait,
                 message: Some(json!({"id":id,"name":name,"arguments":args,"expires_ms":expires_ms})),
                 answer,
             });
         }
         self.ready.notify_one();
-        if let Ok(Ok(result)) = tokio::time::timeout(Duration::from_secs(10), rx).await {
+        if let Ok(Ok(result)) = tokio::time::timeout(wait, rx).await {
             return result;
         }
         let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
