@@ -554,6 +554,9 @@ pub struct SentLook {
     /// Its date: a match was sent after it.
     pub after_ms: i64,
 }
+/// Folder, UID locator, unread, starred and (on Gmail) the stable entry it addresses.
+pub type ImapKnown = (String, String, bool, bool, Option<String>);
+
 #[derive(Debug)]
 pub enum Change {
     /// Round 12: the provider's own count for a place, read while older mail is still to come
@@ -613,6 +616,9 @@ pub enum Change {
         conversation: String,
         related: Vec<String>,
     },
+    /// A Gmail message's folder-local address, observed together with its stable entry.
+    ImapLocation { location: String, entry: String, folder: String },
+    ForgetImapLocation(String),
     RemoveEntry(String),
     RemoveConversation(String),
     /// The message could only be read in part: a typed reason the reader shows beside it
@@ -769,6 +775,8 @@ pub enum Evidence {
 /// anywhere in the message, the from:, to: and subject: values, dates (UTC ms), read and starred.
 #[derive(Clone, Debug, Default)]
 pub struct RemoteQuery {
+    /// The person selected this collection (rather than searching across folders).
+    pub collection_scope: bool,
     pub text: Vec<String>,
     pub from: Vec<String>,
     pub to: Vec<String>,

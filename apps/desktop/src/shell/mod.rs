@@ -7,7 +7,7 @@ pub mod splits;
 pub mod turn;
 pub mod zen;
 
-use rune::{Cx, El, Titlebar, Tx, col};
+use rune::{Cx, El, Tx, col};
 
 use crate::app::App;
 use crate::parts::{commands, notice, settings};
@@ -37,7 +37,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     crate::parts::sidebar::begin_frame();
     let settings = mail.settings();
     let dark = settings.appearance.dark(cx.system_dark());
-    let look = theme::begin(cx, dark, settings.accent, mail.clock());
+    let look = theme::begin(cx, dark, &settings.theme, settings.accent, mail.clock());
     let k = theme::kit(look);
     cx.caption_color(k.c.text_base);
     // Text size scales the whole view, type and rows and controls together, as a browser's
@@ -65,8 +65,11 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     // window's band is one row with them in its middle.
     let (head, top) = zen::head(height);
     theme::frame::set_body(height - head);
-    let strip = if top < 20.0 { head } else { theme::LIGHTS } * zoom;
-    cx.set_titlebar(Titlebar::new(strip).traffic_lights(18.0, ((strip - 14.0) / 2.0).round()));
+    // Windows caption buttons keep their 46 × 32 window points, independent of text zoom.
+    if !cfg!(windows) {
+        let strip = if top < 20.0 { head } else { theme::LIGHTS } * zoom;
+        cx.set_titlebar(rune::Titlebar::new(strip).traffic_lights(18.0, ((strip - 14.0) / 2.0).round()));
+    }
     let chrome = Chrome { lights: if test_full_screen() { 0.0 } else { cx.titlebar_inset() }, trailing: cx.chrome_insets().trailing, width, height };
     s.window_width.set(width);
     // The reader's height, for the opened message's first tiles (App::sync_html).
@@ -98,6 +101,15 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         Some(f) => fault_view(dark, f, s.profile_path(), s.profile_is_test()),
         // The store is being checked at launch (native/launch.rs): not an empty app meanwhile.
         None if crate::native::checking(s) => checking_view(dark),
+        None if !matches!(s.native.mail_upgrade, crate::native::MailUpgrade::None) => {
+            layer.clear();
+            let mut page = col().w_full().h_full().center();
+            if matches!(s.native.mail_upgrade, crate::native::MailUpgrade::Showing) {
+                let words = crate::words::UPDATING_MAIL;
+                page = page.child(rune::text(words).key("mail-upgrade").role("status").label(words).font(theme::ty::UI).color(theme::ink(dark).muted));
+            }
+            page
+        }
         None => body,
     };
     // The window coming forward asks every account for new mail (at most every 30 s; 2W7).

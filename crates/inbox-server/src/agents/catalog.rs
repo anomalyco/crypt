@@ -31,6 +31,10 @@ pub(super) enum Action {
     AttachmentBytes,
     Message(super::messages::MailTool),
     MoveGoogleAccount,
+    /// The person's own themes: list them with the built-ins, or install one file (`theme_controls`).
+    Themes {
+        install: bool,
+    },
     /// A fixed native UI action on the open desktop (OS dialogs keep their own consent).
     Desktop,
 }
@@ -239,6 +243,11 @@ fn valid_pattern(text: &str, pattern: &str) -> bool {
                 && text.chars().all(|c| c.is_ascii_alphanumeric() || punctuation.contains(c))
         }
         "^s_[0-9a-f]{16}$" => text.strip_prefix("s_").is_some_and(hex),
+        inbox_core::themes::ID_PATTERN => {
+            (1..=48).contains(&text.len())
+                && text.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+                && text.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        }
         "^[0-9a-f]{16}$" => hex(text),
         "^s[1-9][0-9]{0,17}$" => {
             text.strip_prefix('s').is_some_and(|n| (1..=18).contains(&n.len()) && !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit()))
@@ -358,6 +367,24 @@ pub(super) async fn call(served: &Served, agents: &Agents, caller: &Caller, spec
             Err(why) => refusal(why),
         }),
         Action::AgentList => Ok(ok(json!({"clients":agents.clients.list()}))),
+        Action::Themes { install } => {
+            let folder = agents.preferences.themes().to_path_buf();
+            let selected = if *install {
+                Value::Null
+            } else {
+                match agents.preferences.snapshot().await {
+                    Ok(snapshot) => snapshot["values"].get("theme").cloned().unwrap_or_else(|| json!("slate")),
+                    Err(why) => return Ok(refusal(why)),
+                }
+            };
+            let install = *install;
+            let arguments = arguments.clone();
+            let answer = tokio::task::spawn_blocking(move || {
+                if install { super::theme_controls::install(&folder, &arguments) } else { super::theme_controls::list(&folder, selected) }
+            })
+            .await;
+            Ok(answer.unwrap_or_else(|_| refusal("Crypt couldn't read its themes folder.")))
+        }
         Action::Engine(build) => {
             let shape = build(arguments);
             super::setup::run_command(served, agents, caller, &json!({"command":shape,"confirm":arguments["confirm"]})).await

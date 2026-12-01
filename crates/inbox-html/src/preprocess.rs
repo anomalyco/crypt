@@ -20,10 +20,16 @@ pub enum EmailAppearance {
 pub(crate) struct PreprocessedHtml {
     pub html: String,
     pub blocked_img_urls: Vec<String>,
-    /// The blocked pictures nobody would see: tracking pixels (2 px or less) and hidden ones.
+    /// The blocked pictures the app's verdict named trackers, by their address's key
+    /// (`inbox_domain::url_key`): never handed to the downloader, images shown or not.
     pub tracker_urls: Vec<String>,
     pub expects_text_or_alts: bool,
     pub missing_picture_only: bool,
+    /// The services that serve them (the registrable domains of their hosts), each once.
+    pub tracker_services: Vec<String>,
+    /// The addresses the message's `<a>` tags name, entities decoded once: what the byline counts
+    /// a redirector's service from.
+    pub link_hrefs: Vec<String>,
 }
 
 /// The `>` that ends the tag starting at `start`, as the HTML tokenizer finds it: a quote opens a
@@ -177,6 +183,83 @@ pub(crate) fn is_safe_link_url(url: &str) -> bool {
         || starts_ci(t, "mailto:")
         || starts_ci(t, "tel:")
         || crate::guard::reader_link(t)
+}
+
+/// A value as a browser reads it in an attribute: its character references decoded once, with
+/// HTML's rule for a name written without its semicolon (`&amp;` and `&amp` are `&`, `&ampy` and
+/// `&copy=1` are as written), so `&amp;amp;` is `&amp;`.
+fn decode_attribute(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut i = 0;
+    while let Some(rest) = value.get(i..) {
+        let Some(at) = rest.find('&') else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..at]);
+        i += at;
+        match character_reference(&value[i..]) {
+            Some((text, len)) => {
+                out.push_str(&text);
+                i += len;
+            }
+            None => {
+                out.push('&');
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// What the character reference at the start of `rest` (an `&`) stands for, and how many bytes it
+/// takes; None when it stands for nothing or an attribute leaves it as written.
+fn character_reference(rest: &str) -> Option<(String, usize)> {
+    let body = rest.strip_prefix('&')?;
+    if let Some(number) = body.strip_prefix('#') {
+        let (radix, digits) = match number.strip_prefix(['x', 'X']) {
+            Some(hex) => (16, hex),
+            None => (10, number),
+        };
+        let end = digits.find(|c: char| c.to_digit(radix).is_none()).unwrap_or(digits.len());
+        if end == 0 {
+            return None;
+        }
+        let n = u32::from_str_radix(&digits[..end], radix).unwrap_or(0x11_0000);
+        let c = match n {
+            0 | 0xD800..=0xDFFF | 0x11_0000.. => '\u{FFFD}',
+            0x80..=0x9F => markup5ever::data::C1_REPLACEMENTS[(n - 0x80) as usize].unwrap_or(char::from_u32(n).unwrap_or('\u{FFFD}')),
+            _ => char::from_u32(n).unwrap_or('\u{FFFD}'),
+        };
+        let prefix = body.len() - digits.len();
+        let semicolon = usize::from(digits[end..].starts_with(';'));
+        return Some((c.to_string(), 1 + prefix + end + semicolon));
+    }
+    // The longest name html5ever's table knows: the scan stops at the first character that cannot
+    // extend one (`&notit;` matches `&not`, then `i` stops it).
+    let mut matched: Option<((u32, u32), usize)> = None;
+    let mut at = 0;
+    while at < body.len() {
+        let c = body[at..].chars().next()?;
+        at += c.len_utf8();
+        match markup5ever::data::NAMED_ENTITIES.get(&body[..at]) {
+            Some(&(0, 0)) => {}
+            Some(&found) => matched = Some((found, at)),
+            None => break,
+        }
+    }
+    let ((first, second), end) = matched?;
+    // `&copy=1` and `&ampy` are as written: a name without its semicolon is text again when an
+    // attribute goes on with `=` or a letter or digit.
+    if !body[..end].ends_with(';') && body[end..].starts_with(|c: char| c == '=' || c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let mut text = String::with_capacity(8);
+    text.push(char::from_u32(first)?);
+    if second != 0 {
+        text.push(char::from_u32(second)?);
+    }
+    Some((text, 1 + end))
 }
 
 fn decode_basic_entities(s: &str) -> String {
@@ -1223,6 +1306,7 @@ pub(crate) fn preprocess_for_blitz(
     raw: &str,
     block_remote: &dyn Fn(&str) -> bool,
     images_allowed: bool,
+    verdict: Option<&crate::PictureVerdict>,
     dark_chip: bool,
 ) -> PreprocessedHtml {
     // The reader's own markers (`data-inbox-…`: a blocked picture's stand-in, a rule) are only
@@ -1236,7 +1320,11 @@ pub(crate) fn preprocess_for_blitz(
     out.push_str("<!DOCTYPE html>\n");
 
     let mut blocked_img_urls = Vec::new();
-    let mut tracker_urls = Vec::new();
+    let mut tracker_urls: Vec<String> = Vec::new();
+    let mut tracker_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut tracker_services: Vec<String> = Vec::new();
+    let mut service_set: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut link_hrefs: Vec<String> = Vec::new();
     let mut expected_text_chars = 0usize;
     let mut expected_alt_count = 0usize;
     let mut missing_visible_picture = false;
@@ -1392,11 +1480,23 @@ pub(crate) fn preprocess_for_blitz(
         // described by it (`<a title="Open the order"><img></a>` was hidden as a logo while
         // blocked, and so missing for sight and VoiceOver alike).
         if tag_name == "a" {
-            link_title = if is_close { None } else { attr_val(&parse_attrs(attr_str), "title").map(|t| decode_basic_entities(t).trim().to_string()).filter(|t| !t.is_empty()) };
+            if is_close {
+                link_title = None;
+            } else {
+                let attrs = parse_attrs(attr_str);
+                link_title = attr_val(&attrs, "title").map(|t| decode_basic_entities(t).trim().to_string()).filter(|t| !t.is_empty());
+                // The links the byline counts services for, read as a browser reads the href.
+                if let Some(href) = attr_val(&attrs, "href") {
+                    link_hrefs.push(decode_attribute(href));
+                }
+            }
         }
         if !is_close && tag_name == "img" {
             let attrs = parse_attrs(attr_str);
-            let src = attr_val(&attrs, "src").unwrap_or("");
+            // The address as a browser reads it and as the list would request it: its entities
+            // decoded once, trimmed once. The string judged below is the string requested.
+            let src = decode_attribute(attr_val(&attrs, "src").unwrap_or("")).trim().to_string();
+            let src = src.as_str();
             let alt_raw = attr_val(&attrs, "alt").unwrap_or("");
             let mut alt_clean = decode_basic_entities(alt_raw).trim().to_string();
             // A template's unfilled description says nothing.
@@ -1409,8 +1509,7 @@ pub(crate) fn preprocess_for_blitz(
             if !alt_clean.is_empty() {
                 expected_alt_count += 1;
             }
-            if is_remote_url(src) && block_remote(src.trim()) {
-                blocked_img_urls.push(src.trim().to_string());
+            if is_remote_url(src) && block_remote(src) {
                 let style_lower = attr_val(&attrs, "style").unwrap_or("").to_ascii_lowercase();
                 let attr_w = parse_px_dim(attr_val(&attrs, "width"));
                 let attr_h = parse_px_dim(attr_val(&attrs, "height"));
@@ -1434,15 +1533,35 @@ pub(crate) fn preprocess_for_blitz(
                         || attr_h.is_some_and(|v| v <= 2)
                         || css_px("width:").is_some_and(|v| v <= 2.0)
                         || css_px("height:").is_some_and(|v| v <= 2.0));
-                if is_tiny_tracker || style_compact.contains("display:none") {
-                    tracker_urls.push(src.trim().to_string());
-                } else if hidden_stack.is_empty() && !rule && !style_compact.contains("visibility:hidden") {
-                    missing_visible_picture = true;
+                // The mark is the pass's own rule as it always was, or the app's verdict. A
+                // marked picture is not put in the list at all, whatever key its address makes;
+                // one with no key is still marked, just not counted (it has no service).
+                let width = decode_attribute(attr_val(&attrs, "width").unwrap_or(""));
+                let height = decode_attribute(attr_val(&attrs, "height").unwrap_or(""));
+                let style_attr = decode_attribute(attr_val(&attrs, "style").unwrap_or(""));
+                let app = verdict.map(|verdict| verdict(src, &width, &height, &style_attr));
+                let marked = is_tiny_tracker || style_compact.contains("display:none") || app.as_ref().is_some_and(|v| v.tracker);
+                if marked {
+                    if let Some(key) = inbox_domain::url_key(src)
+                        && tracker_keys.insert(key.clone())
+                    {
+                        tracker_urls.push(key);
+                    }
+                    if let Some(service) = app.and_then(|v| v.service)
+                        && service_set.insert(service.clone())
+                    {
+                        tracker_services.push(service);
+                    }
+                } else {
+                    blocked_img_urls.push(src.to_owned());
+                    if hidden_stack.is_empty() && !rule && !style_compact.contains("visibility:hidden") {
+                        missing_visible_picture = true;
+                    }
                 }
                 // When images are allowed (Show was pressed) and this image still could not be
                 // fetched (404, broken URL, offline, refused), degrade cleanly to its alt text.
                 if images_allowed {
-                    if is_tiny_tracker || rule {
+                    if marked || rule {
                         out.push_str(HIDDEN_PICTURE);
                     } else {
                         out.push_str(&with_sender_hooks(&attrs, broken_alt_box(&attrs, &alt_clean)));
@@ -1549,6 +1668,8 @@ pub(crate) fn preprocess_for_blitz(
         tracker_urls,
         expects_text_or_alts: expected_text_chars >= 40 || expected_alt_count >= 3,
         missing_picture_only: missing_visible_picture && expected_text_chars == 0 && expected_alt_count == 0,
+        tracker_services,
+        link_hrefs,
     }
 }
 

@@ -5,9 +5,11 @@
 //! main thread (a menu action, `poll`), except [`activate`] and [`info`], which any thread may.
 
 pub mod print;
+mod contacts;
 mod keys;
 mod quicklook;
 mod status;
+pub use contacts::{ContactsAccess, ask_contacts_access, contact_picture, contacts_access};
 pub use keys::{Chord, ChordKey, beep, on_key_equivalent, repost_key};
 pub use quicklook::{QuickLook, quick_look, quick_look_safe, quick_look_close, quick_look_key_for_test, quick_look_report, quick_look_shown};
 pub use status::{StatusKey, StatusLine, status_hide, status_on_pick, status_pick_for_test, status_report, status_show};

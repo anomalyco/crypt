@@ -23,6 +23,35 @@ use crate::app::App;
 use crate::words as w;
 
 #[derive(Default)]
+pub(crate) enum MailUpgrade {
+    #[default]
+    None,
+    Waiting(Instant),
+    Showing,
+}
+
+impl MailUpgrade {
+    pub(super) fn poll(&mut self, finished: bool, tx: &mut Tx) -> bool {
+        if matches!(self, Self::None) {
+            return false;
+        }
+        if finished {
+            *self = Self::None;
+            return true;
+        }
+        if let Self::Waiting(started) = self {
+            let delay = std::time::Duration::from_secs(1).saturating_sub(started.elapsed());
+            if delay.is_zero() {
+                *self = Self::Showing;
+                return true;
+            }
+            tx.wake_at(tx.clock() + delay.as_secs_f64());
+        }
+        false
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct Launch {
     /// A window has been shown: nothing more from here this run.
     said: bool,

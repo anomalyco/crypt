@@ -121,7 +121,7 @@ pub struct AppPassword {
 }
 
 /// Google's page for making an app password.
-const GOOGLE_APP_PASSWORDS: &str = "https://myaccount.google.com/apppasswords";
+const GOOGLE_APP_PASSWORDS: &str = inbox_api::GOOGLE_APP_PASSWORDS;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Discovery {
@@ -617,7 +617,10 @@ impl Form {
         if user.is_empty() {
             return Err((Field::Username, "Fill in the username."));
         }
-        if self.password.text.is_empty() {
+        // Gmail or Google Workspace: Google shows the app password in groups of four.
+        let google = matches!(self.discovery.as_ref().map(|d| &d.provider), Some(Provider::Google));
+        let password = password_letters(google, &self.password.text);
+        if password.is_empty() {
             return Err((Field::Password, NO_PASSWORD));
         }
         if fixture && !source_is_loopback(&host) {
@@ -642,7 +645,7 @@ impl Form {
             user,
             port,
             tls: self.security.tls(),
-            password: Zeroizing::new(self.password.text.clone()),
+            password,
             test_ca: ca.filter(|_| fixture),
             fixture_secret_file: fixture,
             receive_only: smtp.is_none() && !known,
@@ -735,6 +738,20 @@ impl Form {
         self.redirect = TextEdit::new("");
         self.client_secret = TextEdit::new("").secure();
     }
+}
+
+/// The password as the server takes it: Google shows an app password as four groups of four
+/// letters, and IMAP takes the sixteen letters alone, so a Gmail or Workspace one (`google`) loses
+/// its spaces; any other is kept as typed (a password may have spaces of its own). Copied once, into
+/// memory that's wiped when it's dropped.
+pub fn password_letters(google: bool, typed: &str) -> Zeroizing<String> {
+    let mut out = String::with_capacity(typed.len());
+    if google {
+        out.extend(typed.chars().filter(|c| !c.is_whitespace()));
+    } else {
+        out.push_str(typed);
+    }
+    Zeroizing::new(out)
 }
 
 /// Whether the person pastes the address a sign-in ended on: a browser that isn't on the service's

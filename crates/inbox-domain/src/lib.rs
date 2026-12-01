@@ -153,6 +153,64 @@ pub fn web_target(s: &str) -> Option<WebTarget> {
     Some(WebTarget { url: u.to_string(), host, registrable })
 }
 
+/// The one form two addresses are compared in: RFC 3986's syntax-based normalisation (section
+/// 6.2.2: the scheme and host in lower case, a percent-escape's hex in upper case with the
+/// escapes of unreserved characters decoded, the path's dot segments removed), the scheme's
+/// default port gone, the fragment dropped and the host's trailing dots dropped. None for
+/// anything but http(s) that parses.
+///
+/// Left distinct, as RFC 3986 leaves them: a path's letter case, an empty query as against none,
+/// "+" as against "%20", a reserved character's escape as against the character itself ("%2F" is
+/// not "/"), and a user name or password in the authority.
+pub fn url_key(url: &str) -> Option<String> {
+    let mut link = url::Url::parse(url).ok()?;
+    if !matches!(link.scheme(), "http" | "https") {
+        return None;
+    }
+    link.set_fragment(None);
+    if let Some(host) = link.host_str().map(str::to_owned) {
+        let bare = host.trim_end_matches('.');
+        if bare.len() != host.len() && !bare.is_empty() {
+            link.set_host(Some(bare)).ok()?;
+        }
+    }
+    // The parser writes the path's dot segments out and percent-escapes the text as it reads it;
+    // an escape naming an unreserved character is decoded here, which can make a dot segment
+    // ("/a/%2E%2E/b" is "/b"), so the written form is parsed once more.
+    let written = percent_normal(link.as_ref());
+    let mut link = url::Url::parse(&written).ok()?;
+    link.set_fragment(None);
+    Some(percent_normal(link.as_ref()))
+}
+
+/// `url` with every percent-escape's hex in upper case and the escapes of unreserved characters
+/// decoded (RFC 3986 sections 6.2.2.2 and 2.1).
+fn percent_normal(url: &str) -> String {
+    let b = url.as_bytes();
+    let digit = |at: usize| b.get(at).copied().and_then(|c| (c as char).to_digit(16).map(|v| v as u8));
+    let mut out = String::with_capacity(url.len());
+    let mut at = 0;
+    while at < b.len() {
+        if b[at] == b'%' && let (Some(h), Some(l)) = (digit(at + 1), digit(at + 2)) {
+            let c = h * 16 + l;
+            if c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.' | b'_' | b'~') {
+                out.push(c as char);
+            } else {
+                out.push('%');
+                out.push(b[at + 1].to_ascii_uppercase() as char);
+                out.push(b[at + 2].to_ascii_uppercase() as char);
+            }
+            at += 3;
+        } else if let Some(c) = url[at..].chars().next() {
+            out.push(c);
+            at += c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
 /// Where a message may make the app connect (round 10: one rule for the reader's pictures and the
 /// engine's one-click unsubscribe; the HTML crate's `fetch_allowed`, moved here so both use it):
 /// https only, on the standard port, with no user name or password, to a named public host or a

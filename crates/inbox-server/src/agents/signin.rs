@@ -54,7 +54,7 @@ pub(crate) fn definitions() -> Vec<Value> {
         json!({
             "name": "add_account",
             "title": "Add an account",
-            "description": "Starts adding a Google or Microsoft account, as Crypt's own Add account does. It answers the sign-in link at once: give it to the person to open in a browser on this Mac and sign in, then call sign_in_status with the request. It only works when the person allowed changing the setup for this agent.",
+            "description": "Starts adding a Google or Microsoft account, as Crypt's own Add account does. It answers the sign-in link at once: give it to the person to open in a browser on this Mac and sign in, then call sign_in_status with the request. New Gmail and Google Workspace accounts are added with an app password: for google it answers that route (add_imap_account with Gmail's servers) instead of a link, unless Google sign-in is switched on for new accounts or name is an account already signed in with Google (signed in again). It only works when the person allowed changing the setup for this agent.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -151,6 +151,17 @@ async fn add_account(served: &Served, agents: &Agents, caller: &Caller, argument
     if (app_id.is_some() || tenant.is_some()) && kind != "microsoft" || tenant.is_some() && app_id.is_none() {
         return Err(CallError::Invalid("app_id and tenant are for a Microsoft registration.".into()));
     }
+    // Google's own sign-in is off for new accounts unless CRYPT_GOOGLE_SIGN_IN=1: Gmail and Google
+    // Workspace are added with an app password. A name already signed in with Google signs in
+    // again either way.
+    if kind == "google" && !inbox_api::google_sign_in_offered() {
+        match signed_in_with_google(served, &name).await {
+            Ok(true) => {}
+            Ok(false) => return Ok(ok(app_password_route())),
+            // Not known either way: said, rather than taking an existing account for a new one.
+            Err(fault) => return Ok(refusal(fault_words(&fault))),
+        }
+    }
     let account = name.clone();
     // The browser comes back to the engine's own loopback.
     let input = if kind == "google" {
@@ -177,6 +188,25 @@ async fn add_account(served: &Served, agents: &Agents, caller: &Caller, argument
         AccountInput::Microsoft(input)
     };
     begin(served, Command::Add(input), kind, account).await
+}
+
+/// An account already signed in with Google, by this name or id; or why the accounts couldn't be read.
+async fn signed_in_with_google(served: &Served, name: &str) -> Result<bool, Fault> {
+    match super::ask(served, Command::Directory).await? {
+        Answer::Directory(page) => Ok(page.accounts.iter().any(|a| a.info.kind == "google" && (a.info.name == name || a.info.id == name))),
+        _ => Err(Fault::Invalid),
+    }
+}
+
+/// How a Gmail or Google Workspace account is added while Google's sign-in is off for new ones.
+fn app_password_route() -> Value {
+    json!({
+        "state": "use_app_password",
+        "why": "Google sign-in is off for new accounts in Crypt: Gmail and Google Workspace are added with IMAP and an app password.",
+        "app_password_page": inbox_api::GOOGLE_APP_PASSWORDS,
+        "needs": "2-Step Verification on the Google account. At work or school the admin may have turned app passwords off: the person asks them to allow app passwords and IMAP for the account.",
+        "next": "Ask the person to make an app password on that page, then call add_imap_account with host imap.gmail.com, port 993, tls Implicit, user the full address, that app password, and smtp {host smtp.gmail.com, port 465, tls Implicit}.",
+    })
 }
 
 /// Both adding a mailbox and changing its sign-in client use the engine's authorization flow.

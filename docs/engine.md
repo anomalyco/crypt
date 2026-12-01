@@ -610,6 +610,8 @@ and look for: `pass` on all eight lines (plain, file, non-ASCII and reply, each 
 
 ### Google sign-in (B5)
 
+- The engine keeps all of this. The app, `inboxctl` and the agents' add_account offer it for new accounts only with `CRYPT_GOOGLE_SIGN_IN=1` (`inbox_api::google_sign_in_offered`); without it new Gmail and Workspace accounts are added with IMAP and an app password. Signing an existing Google account in again and `AuthorizeGoogleModify` are offered either way.
+
 - Adding (or signing in again) asks for gmail.modify alone, the scope the app is verified for (before google/scopes it asked gmail.readonly with it). A grant that lists only gmail.readonly, from an earlier consent to this client, adds the account read-only (`write_rights.upgrade`; `AuthorizeGoogleModify` asks again) and the reply is `Answer::ConnectedReadOnly`, not a failure. Accounts that granted both refresh as before, with no new consent. Nothing ticked: Provider Permission "readDenied". An organisation's block that comes back to Inbox (admin_policy_enforced, org_internal): "adminPolicy". A refusal: "consentDenied".
 - `Engine::subscribe_sign_in()` -> `SignInProgress { request, stage: Finishing }` once the browser has come back (or the address was pasted) and the code is being exchanged: "Finishing sign-in…". CancelGoogle still stops it at once. (A subscription, not an Event: the app matches Event exhaustively.)
 - The loopback page in plain words, each ending "You can close this page": signed in (Inbox is finishing), refused, an organisation's block, the sheet closed in Inbox (a stopped flow keeps the address up to two minutes for a late browser, and hands it to the next sign-in at once), and any other path ("Inbox isn't waiting for this page", 404). "Invalid callback" is gone.

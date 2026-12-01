@@ -20,6 +20,7 @@ use tokio_rustls::TlsConnector;
 
 pub(crate) struct Reply {
     pub data: Vec<Data<'static>>,
+    pub gmail: Vec<GmailMessage>,
     pub codes: Vec<Code<'static>>,
     /// Untagged responses no parser could read, even after repair; skipped, not fatal.
     pub skipped: usize,
@@ -91,6 +92,7 @@ pub(crate) struct Wire {
     stream: Stream,
     client: Client,
     reply_items: usize,
+    _gmail_slot: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 fn options(discard: bool, preview: bool) -> Options {
     let mut o = Options::default();
@@ -247,6 +249,71 @@ fn value_end(raw: &[u8]) -> Option<usize> {
     }
     (depth == 0 && i > 0).then_some(i)
 }
+#[derive(Debug)]
+pub(super) struct GmailMessage {
+    pub uid: u32,
+    pub message: u64,
+    pub thread: u64,
+    pub labels: Vec<String>,
+    pub unread: bool,
+    pub starred: bool,
+}
+
+fn gmail_labels(raw: &[u8]) -> Option<Vec<String>> {
+    let mut list = raw.strip_prefix(b"(")?.strip_suffix(b")")?;
+    let mut labels = Vec::new();
+    while !list.is_empty() {
+        let n = value_end(list)?;
+        let text = match &list[..n] {
+            [b'"', quoted @ .., b'"'] => {
+                let mut bytes = Vec::new();
+                let mut chars = quoted.iter().copied();
+                while let Some(b) = chars.next() {
+                    bytes.push(if b == b'\\' { chars.next()? } else { b });
+                }
+                String::from_utf8(bytes).ok()?
+            }
+            literal @ [b'{', ..] => {
+                let end = literal.iter().position(|b| *b == b'\n')?;
+                std::str::from_utf8(&literal[end+1..]).ok()?.to_owned()
+            }
+            atom => std::str::from_utf8(atom).ok()?.to_owned(),
+        };
+        labels.push(text);
+        list = &list[n..];
+        if !list.is_empty() { list = list.strip_prefix(b" ")?; }
+    }
+    Some(labels)
+}
+
+// The codec doesn't model Gmail FETCH items. Its framer still owns literal boundaries and
+// response size limits. Read only complete top-level fields (and require all five).
+fn gmail_fetch(raw: &[u8]) -> Option<GmailMessage> {
+    let open = raw.iter().take(32).position(|b| *b == b'(')?;
+    if !raw[..open].to_ascii_uppercase().ends_with(b" FETCH ") { return None }
+    let mut rest = raw[open+1..].strip_suffix(b")\r\n")?;
+    let (mut uid, mut message, mut thread, mut labels, mut flags) = (None,None,None,None,None);
+    while !rest.is_empty() {
+        let space = rest.iter().take(64).position(|b| *b == b' ')?;
+        let name = &rest[..space];
+        let tail = &rest[space+1..];
+        let n = value_end(tail)?;
+        let value = &tail[..n];
+        let number = || std::str::from_utf8(value).ok()?.parse::<std::num::NonZeroU64>().ok().map(|v|v.get());
+        if name.eq_ignore_ascii_case(b"UID") { uid = u32::try_from(number()?).ok(); }
+        else if name.eq_ignore_ascii_case(b"X-GM-MSGID") { message = number(); }
+        else if name.eq_ignore_ascii_case(b"X-GM-THRID") { thread = number(); }
+        else if name.eq_ignore_ascii_case(b"X-GM-LABELS") { labels = gmail_labels(value); }
+        else if name.eq_ignore_ascii_case(b"FLAGS") { flags = Some(value.strip_prefix(b"(")?.strip_suffix(b")")?); }
+        rest = &tail[n..];
+        if !rest.is_empty() { rest = rest.strip_prefix(b" ")?; }
+    }
+    let flags = flags?;
+    let has = |flag: &[u8]| flags.split(|b|*b == b' ').any(|f| f.eq_ignore_ascii_case(flag));
+    Some(GmailMessage { uid: uid?, message: message?, thread: thread?, labels: labels?,
+        unread: !has(br"\Seen"), starred: has(br"\Flagged") })
+}
+
 // The RFC spells an absent address/parameter list NIL; old servers also use ().
 // No empty parenthesized list is valid inside a BODYSTRUCTURE or ENVELOPE.
 fn empty_lists(raw: &[u8]) -> Option<Vec<u8>> {
@@ -325,7 +392,7 @@ fn inventory_fetch(raw: &[u8]) -> (Option<Data<'static>>, Option<&'static str>) 
 
 // Tell the inventory scheduler the number of decrypted bytes before the next socket read.
 // Returning a synthetic event lets it yield without discarding the codec's partial frame.
-struct Metered<'a> { client: &'a mut Client, bytes: usize }
+struct Metered<'a> { client: &'a mut Client, bytes: usize, extension: Option<Vec<u8>> }
 impl imap_next::State for Metered<'_> {
     type Event = std::result::Result<Event, usize>;
     type Error = imap_next::client::Error;
@@ -334,6 +401,7 @@ impl imap_next::State for Metered<'_> {
         self.bytes += bytes.len();
     }
     fn next(&mut self) -> std::result::Result<Self::Event, imap_next::Interrupt<Self::Error>> {
+        if let Some(line) = self.extension.take() { return Err(imap_next::Interrupt::Io(imap_next::Io::Output(line))) }
         if self.bytes != 0 { return Ok(Err(std::mem::take(&mut self.bytes))) }
         self.client.next().map(Ok)
     }
@@ -419,9 +487,16 @@ impl Wire {
         }
     }
     pub async fn connect(c: &Config, password: &str, preview: bool) -> Result<(Self, Vec<String>)> {
+        // Gmail permits 15 simultaneous IMAP connections per account. Bound the whole
+        // client's use of its two documented hosts (inventory, IDLE, previews and writes).
+        static SLOTS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
+            std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(6)));
+        let slot = if ["imap.gmail.com", "imap.googlemail.com"].iter().any(|h| c.host.trim_end_matches('.').eq_ignore_ascii_case(h)) {
+            Some(timeout(Duration::from_secs(15), SLOTS.clone().acquire_owned()).await.map_err(|_| slow_down())?.map_err(|_| Error::Offline)?)
+        } else { None };
         let connected = std::sync::atomic::AtomicBool::new(false);
         match timeout(Duration::from_secs(15), Self::open(c, password, preview, &connected)).await {
-            Ok(r) => r,
+            Ok(result) => result.map(|(mut w,caps)| { w._gmail_slot = slot; (w,caps) }),
             // The server took the connection, then said nothing (no greeting, TLS or reply):
             // not "offline", and worth saying apart.
             Err(_) if connected.load(std::sync::atomic::Ordering::Relaxed) => {
@@ -447,7 +522,8 @@ impl Wire {
         if upgrade {
             let mut clear = Wire {
                 stream: Stream::insecure(tcp),
-                reply_items: if preview { 128 } else { 100_000 },
+                _gmail_slot: None,
+            reply_items: if preview { 128 } else { 100_000 },
                 client: Client::new(options(false, preview)),
             };
             clear.welcome().await?;
@@ -496,6 +572,7 @@ impl Wire {
         secure.get_mut().1.set_buffer_limit(None);
         let mut w = Wire {
             stream: Stream::tls(secure.into()),
+            _gmail_slot: None,
             reply_items: if preview { 128 } else { 100_000 },
             client: Client::new(options(upgrade, preview)),
         };
@@ -742,25 +819,60 @@ impl Wire {
     }
 
     async fn command_inner(&mut self, body: CommandBody<'static>, mode: QueryMode) -> Result<Reply> {
+        self.run_command(Some(body), mode, None).await
+    }
+
+    async fn gmail_command(&mut self, line: String) -> Result<Reply> {
+        if line.contains(['\r','\n','\0']) || line.len() > 65536 { return Err(Error::Protocol) }
+        self.run_command(None, QueryMode::Inventory, Some(format!("G {line}\r\n").into_bytes())).await
+    }
+    pub async fn gmail_messages(&mut self, uids: &[u32]) -> Result<Vec<GmailMessage>> {
+        if uids.is_empty() { return Ok(vec![]) }
+        Ok(self.gmail_command(format!("UID FETCH {} (UID FLAGS X-GM-MSGID X-GM-THRID X-GM-LABELS)", super::uid_set(uids))).await?.gmail)
+    }
+    pub async fn gmail_archive_search(&mut self, criteria: &str) -> Result<Vec<u32>> {
+        self.gmail_command(format!(r#"UID SEARCH X-GM-RAW "-in:inbox -in:spam -in:trash -in:sent -in:drafts" {criteria}"#)).await?.uids()
+    }
+    pub async fn gmail_search(&mut self, message: u64) -> Result<Option<u32>> {
+        let ids = self.gmail_command(format!("UID SEARCH X-GM-MSGID {message}")).await?.uids()?;
+        match ids.as_slice() { [] => Ok(None), [uid] => Ok(Some(*uid)), _ => Err(Error::Protocol) }
+    }
+    pub async fn gmail_store(&mut self, uid: u32, add: bool, labels: &[String]) -> Result<()> {
+        if labels.is_empty() { return Ok(()) }
+        let mut args = Vec::new();
+        for label in labels {
+            if !label.is_ascii() || label.bytes().any(|b| b.is_ascii_control()) { return Err(Error::Protocol) }
+            args.push(if label.starts_with('\\') && label[1..].bytes().all(|b| b.is_ascii_alphabetic()) {
+                label.clone()
+            } else { format!("\"{}\"", label.replace('\\', "\\\\").replace('"', "\\\"")) });
+        }
+        self.gmail_command(format!("UID STORE {uid} {}X-GM-LABELS ({})", if add { "+" } else { "-" }, args.join(" "))).await?;
+        Ok(())
+    }
+    async fn run_command(&mut self, body: Option<CommandBody<'static>>, mode: QueryMode, extension: Option<Vec<u8>>) -> Result<Reply> {
+        let gmail = extension.is_some();
         let inventory = matches!(mode, QueryMode::Inventory);
         let message_id_search = matches!(mode, QueryMode::MessageId);
-        let search = inventory && matches!(body, CommandBody::Search { uid: true, .. });
+        let search = inventory && (matches!(body, Some(CommandBody::Search { uid: true, .. }))
+            || extension.as_ref().is_some_and(|line| line.starts_with(b"G UID SEARCH ")));
         let partial =
-            self.reply_items == 128 && matches!(body, CommandBody::Fetch { uid: true, .. });
+            self.reply_items == 128 && matches!(body, Some(CommandBody::Fetch { uid: true, .. }));
         let sync = crate::INVENTORY_READ.try_with(Clone::clone).ok();
         let download = sync.as_ref().and_then(Option::as_ref);
         if let Some(d) = download { d.wait(0).await; }
-        let cmd = Command::new("G", body).map_err(|_| Error::Protocol)?;
-        self.client.enqueue_command(cmd);
+        if let Some(body) = body {
+            self.client.enqueue_command(Command::new("G", body).map_err(|_| Error::Protocol)?);
+        }
         let work = async {
             let mut first = Some(std::time::Instant::now());
-            let mut meter = Metered { client: &mut self.client, bytes: 0 };
+            let mut meter = Metered { client: &mut self.client, bytes: 0, extension };
             let mut unexpected = None;
             let mut search_ids = None;
             let mut search_lines = 0;
             let mut reply = Reply {
                 data: vec![],
                 codes: vec![],
+                gmail: vec![],
                 skipped: 0,
                 first_issue: None,
             };
@@ -775,13 +887,22 @@ impl Wire {
                         }
                         Err(e) => Err(e),
                     }
-                } else { self.stream.next(&mut *meter.client).await };
+                } else {
+                    match self.stream.next(&mut meter).await {
+                        Ok(Ok(ev)) => Ok(ev), Ok(Err(_)) => continue, Err(e) => Err(e),
+                    }
+                };
                 let ev = match next {
                     Ok(ev) => ev,
                     Err(imap_next::stream::Error::State(
                         imap_next::client::Error::MalformedMessage { discarded_bytes },
                     )) => {
                         let raw = discarded_bytes.declassify();
+                        if gmail && let Some(message) = gmail_fetch(raw) {
+                            if reply.gmail.len() >= self.reply_items { return Err(Error::Limit) }
+                            reply.gmail.push(message);
+                            continue;
+                        }
                         // Partial fetches: GreenMail omits the space before a partial literal.
                         let bound = if partial { 16 * 1024 } else { 9 * 1024 * 1024 };
                         let esearch = message_id_search && raw.split(|b| b.is_ascii_whitespace()).nth(1)
@@ -875,5 +996,21 @@ impl Wire {
             }
         };
         if download.is_some() { work.await } else { timeout(Duration::from_secs(30), work).await.map_err(|_| Error::Offline)? }
+    }
+}
+
+#[cfg(test)]
+mod gmail_tests {
+    use super::*;
+
+    #[test]
+    fn reads_all_gmail_fields_without_treating_label_contents_as_protocol() {
+        let raw = b"* 8 FETCH (X-GM-LABELS (\\Inbox \"two words\" \"a\\\"b\" {7}\r\na) UID ) X-GM-THRID 18446744073709551615 FLAGS (\\Seen \\Flagged) UID 7 X-GM-MSGID 9223372036854775810)\r\n";
+        let Some(m) = gmail_fetch(raw) else { panic!("Gmail FETCH not decoded") };
+        assert_eq!((m.uid, m.message, m.thread), (7, 9223372036854775810, u64::MAX));
+        assert_eq!(m.labels, [r"\Inbox", "two words", "a\"b", "a) UID "]);
+        assert!(!m.unread && m.starred);
+        assert!(gmail_fetch(b"* 1 FETCH (UID 7 X-GM-MSGID 1 FLAGS ())\r\n").is_none());
+        assert_eq!(gmail_labels(b"()"), Some(vec![]));
     }
 }

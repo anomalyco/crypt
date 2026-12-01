@@ -59,6 +59,10 @@ tempfile = "=3.27.0"
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "=1.1.6", features = ["fs", "process"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
+x11rb = "0.13"
+
 [features]
 # Test mode: test profiles and what they relax, loopback servers, file credentials, INBOX_TEST_*
 # and INBOX_FIXTURE_*. On in every development build; scripts/bundle-mac.sh builds the release

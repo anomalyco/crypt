@@ -335,8 +335,14 @@ fn buckets(
     };
     // Pieces newest first: (label, from, to, n).
     let mut pieces: Vec<(String, i64, i64, usize)> = vec![];
+    let mut prev: Option<(i64, i64)> = None;
     for (&d, c) in days.iter().rev() {
-        let (lo, hi) = (truth(d), truth(d + DAY_MS));
+        let hi = match prev {
+            Some((pd, plo)) if pd == d + DAY_MS => plo,
+            _ => truth(d + DAY_MS),
+        };
+        let lo = truth(d);
+        prev = Some((d, lo));
         let label = date_heading(clock, d + DAY_MS / 2);
         let mut n = c.total;
         let mut top = None;

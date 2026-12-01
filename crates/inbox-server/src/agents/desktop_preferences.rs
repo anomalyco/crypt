@@ -8,7 +8,7 @@ use axum::{
     http::{HeaderMap, Method, StatusCode},
     response::Response,
 };
-use inbox_core::settings::Badge;
+use inbox_core::settings::{Badge, Theme};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -23,6 +23,7 @@ use tokio::sync::{Mutex, watch};
 const LIMIT: usize = 512 * 1024;
 const UNREADABLE: &str = "Crypt couldn't read its saved desktop preferences.";
 const UNSAVED: &str = "Crypt couldn't save its desktop preferences.";
+const NO_THEME: &str = "No theme with that id; list_themes lists them.";
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Snapshot {
@@ -44,6 +45,8 @@ impl Snapshot {
 
 pub(crate) struct Preferences {
     file: PathBuf,
+    /// The person's own theme files (`inbox_core::themes::folder`), which a chosen theme must name.
+    themes: PathBuf,
     state: Mutex<Result<Snapshot, &'static str>>,
     revision: watch::Sender<u64>,
 }
@@ -57,7 +60,11 @@ impl Preferences {
             _ => Err(UNREADABLE),
         };
         let (revision, _) = watch::channel(snapshot.as_ref().map_or(0, |s| s.revision));
-        Self { file, revision, state: Mutex::new(snapshot) }
+        Self { file, themes: inbox_core::themes::folder(profile), revision, state: Mutex::new(snapshot) }
+    }
+
+    pub(super) fn themes(&self) -> &Path {
+        &self.themes
     }
 
     pub(super) async fn snapshot(&self) -> Result<Value, &'static str> {
@@ -69,8 +76,14 @@ impl Preferences {
         let mut locked = self.state.lock().await;
         let current = locked.as_mut().map_err(|e| *e)?;
         let mut next = current.clone();
+        // A desktop from before themes kept no theme here: its accent moved with its new
+        // default theme, so a seed naming a theme brings its accent too.
+        let theme_arrives = only_unset && fields.contains_key("theme") && !current.values.contains_key("theme");
         for (name, value) in fields {
-            if only_unset && let Some(stored) = next.values.get(name) {
+            if only_unset
+                && let Some(stored) = next.values.get(name)
+                && !(theme_arrives && name == "accent")
+            {
                 // A legacy disabled badge stays off. For an enabled badge the desktop
                 // kept the Important/All bit locally. A newer explicit choice always wins.
                 if name == "badge"
@@ -96,6 +109,9 @@ impl Preferences {
                         .is_some_and(|map| map.keys().all(|address| !address.is_empty() && address == &address.trim().to_lowercase())),
                     _ => true,
                 };
+            if valid && !only_unset && name == "theme" && !self.theme_exists(value.as_str().unwrap_or_default()) {
+                return Err(NO_THEME);
+            }
             if !valid {
                 // A malformed legacy collection must not prevent other keys from attaching.
                 if only_unset {
@@ -119,6 +135,11 @@ impl Preferences {
         *current = next;
         self.revision.send_replace(current.revision);
         Ok(current.wire())
+    }
+
+    /// A built-in's id, or a user theme file that reads without a problem.
+    fn theme_exists(&self, id: &str) -> bool {
+        Theme::from_id(id).is_some() || super::theme_controls::load(&self.themes, id).is_ok()
     }
 }
 

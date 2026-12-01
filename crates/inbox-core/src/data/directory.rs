@@ -99,7 +99,7 @@ pub(crate) fn mailbox_id(account: &str, key: &str) -> MailboxId {
     MailboxId::new(format!("{account}:{key}"))
 }
 
-const PEOPLE: [(&str, &str, &str); 33] = [
+const PEOPLE: [(&str, &str, &str); 34] = [
     // Work, Fieldnote
     ("priya", "Priya Raman", "priya@fieldnote.example"),
     ("marcus", "Marcus Bell", "marcus@fieldnote.example"),
@@ -138,6 +138,7 @@ const PEOPLE: [(&str, &str, &str); 33] = [
     ("theo", "Theo Brandt", "theo@brandtcycles.example"),
     ("amara", "Amara Nwosu", "amara@nwosu-architects.example"),
     ("oskar", "Oskar Feld", "oskar@inkwellprint.example"),
+    ("mira", "Mira Castell", "mira@castellbakehouse.example"),
 ];
 
 /// A person in the directory by their short id. Unknown ids are a bug in the scripts; they

@@ -617,6 +617,7 @@ fn dispatch(cl: &mut Client, c: &[&str], path: &Path) -> Result<()> {
             println!("cancelled=2 same_name_reusable=true saved=false");
         }
         ["account", verb @ ("add" | "test"), "google", args @ ..] => {
+            google::app_password_instead(cl, args)?;
             google::auth(cl, *verb == "add", args, None)?
         }
         // Round 12: a Microsoft account with the person's own app registration.

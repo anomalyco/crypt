@@ -41,9 +41,9 @@ pub fn in_message(html: &str) -> Found {
 
 /// Whether a picture's address is a known open-tracking address (by host and path alone).
 pub fn is_tracker(url: &str) -> bool {
-    let Some(link) = parts(url) else { return false };
-    let host = link.host.to_ascii_lowercase();
-    let path = link.path.to_ascii_lowercase();
+    let Ok(link) = url::Url::parse(url) else { return false };
+    let host = link.host_str().unwrap_or_default().to_ascii_lowercase();
+    let path = link.path().to_ascii_lowercase();
     let (host, path) = (host.as_str(), path.as_str());
     TRACKING_HOSTS.iter().any(|domain| under(host, domain))
         || (under(host, "list-manage.com") && path.contains("/track/open"))
@@ -135,9 +135,12 @@ const TRACKING_HOSTS: [&str; 22] = [
 /// The path endings that make a picture a tracker on any host.
 const TRACKING_PATHS: [&str; 11] = ["/open", "/open.php", "/open.gif", "/o.gif", "/pixel", "/pixel.gif", "/pixel.png", "/track/open", "/tracking/open", "/beacon", "/beacon.gif"];
 
+/// How much of a message's HTML the byline's count reads: its first mebibyte.
+pub const FIRST_MIB: usize = 1 << 20;
+
 /// The first mebibyte of the HTML, where a character isn't cut in two.
-fn first_mib(html: &str) -> &str {
-    let mut end = html.len().min(1 << 20);
+pub fn first_mib(html: &str) -> &str {
+    let mut end = html.len().min(FIRST_MIB);
     while !html.is_char_boundary(end) {
         end -= 1;
     }
@@ -240,10 +243,14 @@ fn attribute<'a>(tag: &'a str, want: &str) -> Option<&'a str> {
 fn picture(tag: &str) -> Option<(String, String)> {
     let src = decoded(attribute(tag, "src").or_else(|| attribute(tag, "href")).or_else(|| attribute(tag, "xlink:href"))?);
     let link = parts(&src)?;
-    let tiny = attribute(tag, "width").is_some_and(small) && attribute(tag, "height").is_some_and(small);
-    let tracked = is_tracker(&src) || tiny || attribute(tag, "style").is_some_and(hidden);
+    let tracked = is_tracker(&src) || pixel_attributes(attribute(tag, "width").unwrap_or(""), attribute(tag, "height").unwrap_or(""), attribute(tag, "style").unwrap_or(""));
     let domain = registrable(link.host);
     tracked.then_some((src, domain))
+}
+
+/// Whether the declared dimensions or style mark a picture as a tracker, regardless of host.
+pub fn pixel_attributes(width: &str, height: &str, style: &str) -> bool {
+    (small(width) && small(height)) || hidden(style)
 }
 
 /// A value with the entities mail writes decoded once: "&amp;", the quotes, and numeric
@@ -358,6 +365,20 @@ fn redirector(href: &str) -> Option<String> {
     parts(href).map(|link| registrable(link.host))
 }
 
+/// The services of the links a message writes, each once: the redirector a link goes through
+/// when `unwrap` opens it. The byline counts these with its pictures' services.
+pub fn link_services(hrefs: &[String]) -> Vec<String> {
+    let mut services: Vec<String> = Vec::new();
+    for href in hrefs {
+        if let Some(domain) = redirector(href)
+            && !services.contains(&domain)
+        {
+            services.push(domain);
+        }
+    }
+    services
+}
+
 /// A query's parameter, as written (still encoded).
 fn parameter<'a>(query: &'a str, name: &str) -> Option<&'a str> {
     query.split('&').filter_map(|pair| pair.split_once('=')).find_map(|(key, value)| (key == name).then_some(value))
@@ -394,4 +415,86 @@ fn destination(dest: &str, from: &str) -> Option<String> {
         return None;
     }
     Some(link.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_list_manage_pixel_is_a_tracking_picture() {
+        let found = in_message(r#"<img src="https://us1.list-manage.com/track/open.php?u=1&id=2" width="1" height="1">"#);
+        assert_eq!(found.pictures, ["https://us1.list-manage.com/track/open.php?u=1&id=2"]);
+        assert_eq!(found.services, 1);
+    }
+
+    #[test]
+    fn a_one_by_one_picture_is_a_tracking_picture_wherever_it_is_served_from() {
+        let found = in_message(r#"<img width="1" height="1" src="https://open.mailtrack.example/o/abc.gif" alt="">"#);
+        assert_eq!(found.pictures, ["https://open.mailtrack.example/o/abc.gif"]);
+    }
+
+    #[test]
+    fn a_picture_of_a_size_is_not_one() {
+        let found = in_message(r#"<img src="https://cdn.shop.example/logo.png" width="120" height="40">"#);
+        assert!(found.pictures.is_empty());
+        assert_eq!(found.services, 0);
+    }
+
+    #[test]
+    fn a_hidden_picture_is_a_tracking_picture() {
+        let found = in_message(r#"<img style="display:none" src="https://x.example/p.gif">"#);
+        assert_eq!(found.pictures, ["https://x.example/p.gif"]);
+    }
+
+    #[test]
+    fn a_known_tracking_address_is_one_whatever_its_size() {
+        let found = in_message(r#"<img src='https://x.sendgrid.net/wf/open?upn=abc'>"#);
+        assert_eq!(found.pictures, ["https://x.sendgrid.net/wf/open?upn=abc"]);
+    }
+
+    #[test]
+    fn a_picture_is_kept_as_decoded() {
+        let found = in_message(r#"<img src="https://us1.list-manage.com/track/open.php?u=1&amp;id=2" width=1 height=1>"#);
+        assert_eq!(found.pictures, ["https://us1.list-manage.com/track/open.php?u=1&id=2"]);
+    }
+
+    #[test]
+    fn a_picture_twice_is_kept_once() {
+        let pixel = r#"<img src="https://x.sendgrid.net/wf/open?upn=abc">"#;
+        let found = in_message(&format!("{pixel}{pixel}"));
+        assert_eq!(found.pictures, ["https://x.sendgrid.net/wf/open?upn=abc"]);
+        assert_eq!(found.services, 1);
+    }
+
+    #[test]
+    fn services_are_counted_across_pictures_and_links() {
+        let html = r#"<img src="https://us1.list-manage.com/track/open.php?u=1&id=2"><a href="https://www.google.com/url?q=https%3A%2F%2Fa.example">one</a><a href="https://www.google.com/url?q=https%3A%2F%2Fa.example">two</a>"#;
+        let found = in_message(html);
+        assert_eq!(found.pictures.len(), 1);
+        assert_eq!(found.services, 2);
+    }
+
+    #[test]
+    fn hostile_html_is_read_without_panicking() {
+        let endless = "<img".repeat(1 << 18);
+        assert!(in_message(&endless).pictures.is_empty());
+        let mut many = String::from("<img");
+        for n in 0..10_000 {
+            many.push_str(&format!(" a{n}=\"v\""));
+        }
+        many.push('>');
+        assert!(in_message(&many).pictures.is_empty());
+        let wide = r#"<img alt="é—ü" src="https://x.example/é—ü.png" style="width:1px; height:1px;">"#;
+        assert_eq!(in_message(wide).pictures, ["https://x.example/é—ü.png"]);
+    }
+
+    #[test]
+    fn a_start_tag_that_never_ends_is_read_once() {
+        for html in ["<img ".repeat(40_000), "<a ".repeat(40_000)] {
+            let found = in_message(&html);
+            assert!(found.pictures.is_empty());
+            assert_eq!(found.services, 0);
+        }
+    }
 }

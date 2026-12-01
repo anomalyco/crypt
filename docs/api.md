@@ -138,6 +138,10 @@ registration it uses; no refresh token is sent to it. Redirects to a customer's 
 for web-application Google registrations aren't supported; register the documented loopback
 URI or use a Desktop app client. Gmail's app-password path uses IMAP/SMTP and requires an
 app password issued by Google (2-Step Verification and account policy permitting it).
+Clients offer Google's sign-in for new accounts only with `CRYPT_GOOGLE_SIGN_IN=1`
+(`inbox_api::google_sign_in_offered`); without it new Gmail and Workspace accounts are added
+with `Add(Imap)` and an app password. The engine's Google commands are unchanged, and accounts
+already signed in with Google keep signing in again with them.
 
 ## The socket
 
@@ -697,7 +701,7 @@ MCP `tools/list` and `inboxctl help GROUP --json` are projections of the same re
 | `status` | read | each account's state, OpenCode, the Macs, and what this agent may do |
 | `run_command` | by command | any engine command, in this document's shape; each needs the tier of what it does |
 | `service` | by route | the routes Settings uses for Macs, remote access and devices; never `/api/password` or `/api/agents` |
-| `add_account` | manage | Google or Microsoft: answers the sign-in link for the person to open, at once |
+| `add_account` | manage | Microsoft, and Google with `CRYPT_GOOGLE_SIGN_IN=1` or for an account already signed in with Google: answers the sign-in link for the person to open, at once. Otherwise Google answers the app-password route (`add_imap_account` with Gmail's servers) |
 | `sign_in_status` | read | how that sign-in went |
 | `list_hooks`, `set_hooks` | read, manage | what runs when new mail comes in (below) |
 | `list_actions`, `set_actions` | read, manage | the person's own buttons in the app (below) |

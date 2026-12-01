@@ -160,11 +160,15 @@ impl Store {
                 // Moves need UIDPLUS (COPYUID and UID EXPUNGE); MOVE is used where the server has
                 // it, else COPY, and only what COPYUID confirms is removed (round 13: was MOVE
                 // and UIDPLUS both, so a server without MOVE had no moves at all).
-                if caps.split_whitespace().any(|x| x == "UIDPLUS") {
+                let gmail = caps.split_whitespace().any(|x| x.eq_ignore_ascii_case("X-GM-EXT-1"));
+                if gmail || caps.split_whitespace().any(|x| x == "UIDPLUS") {
                     r.folders = r.flag_folders.iter().map(|v| v.id.clone()).collect();
                     r.archive = ar.or(roles("archive")?).filter(|b| r.folders.contains(b));
                     r.trash = tr.or(roles("trash")?).filter(|b| r.folders.contains(b));
-                    if caps.split_whitespace().any(|x| x.eq_ignore_ascii_case("X-GM-EXT-1")) {
+                    if gmail {
+                        r.labels = self.db.prepare("SELECT id FROM collections WHERE a=?1 AND role='custom' ORDER BY id")?
+                            .query_map([a], |r| r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                        r.labels.retain(|b| r.folders.contains(b));
                         r.archive_from = roles("inbox")?.filter(|b| r.folders.contains(b));
                     }
                 }
@@ -290,7 +294,9 @@ impl Store {
     /// The account's next job to send: Gmail with its modify grant on, IMAP (and Microsoft) with a
     /// write policy, the person's "Allow changes" (round 12: on any profile, not only a test one).
     pub fn next_write(&self, a: &str, after: i64) -> Result<Option<Job>> {
-        let id=self.db.query_row("SELECT j.j FROM write_job j JOIN write_group g ON g.id=j.op JOIN accounts ac ON ac.id=g.a WHERE g.a=?1 AND ((ac.kind='google' AND EXISTS(SELECT 1 FROM modify_grant WHERE a=g.a AND enabled)) OR (ac.kind='imap' AND EXISTS(SELECT 1 FROM write_policy WHERE a=g.a))) AND j.j>?2 AND j.state IN ('queued','uncertain') AND NOT EXISTS(SELECT 1 FROM write_job k JOIN write_group h ON h.id=k.op WHERE h.a=g.a AND k.entry=j.entry AND k.j<j.j AND k.state IN ('uncertain','sending','waiting','queued','handed')) ORDER BY j.j LIMIT 1",params![a,after],|r|r.get(0)).optional()?;
+        // Reconcile a v23 Gmail folder copy before sending its queued write: folding its
+        // UID rebinds the journal to the Gmail ID. A missing original can settle as gone.
+        let id=self.db.query_row("SELECT j.j FROM write_job j JOIN write_group g ON g.id=j.op JOIN accounts ac ON ac.id=g.a WHERE g.a=?1 AND ((ac.kind='google' AND EXISTS(SELECT 1 FROM modify_grant WHERE a=g.a AND enabled)) OR (ac.kind='imap' AND EXISTS(SELECT 1 FROM write_policy WHERE a=g.a))) AND NOT (ac.kind='imap' AND ac.filing='labels' AND substr(j.entry,length(g.a)+1,5)=':box:' AND EXISTS(SELECT 1 FROM entries WHERE a=g.a AND id=j.entry)) AND j.j>?2 AND j.state IN ('queued','uncertain') AND NOT EXISTS(SELECT 1 FROM write_job k JOIN write_group h ON h.id=k.op WHERE h.a=g.a AND k.entry=j.entry AND k.j<j.j AND k.state IN ('uncertain','sending','waiting','queued','handed')) ORDER BY j.j LIMIT 1",params![a,after],|r|r.get(0)).optional()?;
         id.map(|n| self.job(n)).transpose()
     }
     /// Jobs that can go to Gmail in one messages.batchModify: the next job (as next_write picks
@@ -837,9 +843,6 @@ fn queue_into(
     rights: &WriteRights,
     google: bool,
 ) -> Result<Queued> {
-    let inbox = format!("{a}:g:l:INBOX");
-    let trash = format!("{a}:g:l:TRASH");
-    let spam_label = format!("{a}:g:l:SPAM");
     // A folder account's Junk and Inbox, where Spam goes and Not spam comes back to.
     let folder_role = |role: &str| -> Result<Option<String>> {
         Ok(tx
@@ -851,6 +854,11 @@ fn queue_into(
             .optional()?
             .filter(|id| rights.folders.contains(id)))
     };
+    let gmail_imap = !google && !ids.is_empty() && ids.iter().all(|e| e.strip_prefix(a).is_some_and(|s| s.starts_with(":gm:")));
+    let labels = google || gmail_imap;
+    let inbox = rights.archive_from.clone().unwrap_or_else(|| format!("{a}:g:l:INBOX"));
+    let trash = if gmail_imap { rights.trash.clone().unwrap_or_default() } else { format!("{a}:g:l:TRASH") };
+    let spam_label = if gmail_imap { folder_role("junk")?.unwrap_or_default() } else { format!("{a}:g:l:SPAM") };
     let (junk, folder_inbox) = if !google && matches!(act, MailAction::Spam(_)) {
         (folder_role("junk")?, folder_role("inbox")?)
     } else {
@@ -860,7 +868,7 @@ fn queue_into(
     // Sent's) stays where it is; in Trash or Spam it is refused, as on Gmail's own accounts.
     let inbox_copies: Vec<String>;
     let ids = match (act, rights.archive_from.as_deref()) {
-        (MailAction::Archive, Some(from)) => {
+        (MailAction::Archive, Some(from)) if !gmail_imap => {
             let all_in = |b: Option<&str>| b.is_some() && !ids.is_empty() && ids.iter().all(|e| e.rsplitn(3, ':').nth(2) == b);
             if all_in(rights.trash.as_deref()) {
                 return Ok(Queued { jobs: 0, refused: Some(ARCHIVE_IN_TRASH) });
@@ -904,9 +912,9 @@ fn queue_into(
         // Gmail's Trash and Spam are labels over every other: mail in one is nowhere else, so an
         // action that would leave it there does nothing to see. Archive is refused there, Trash
         // in Trash; what files it somewhere else takes it out too.
-        let (in_trash, in_spam) = if google { (value(tx, a, e, &format!("box:{trash}"), true)?, value(tx, a, e, &format!("box:{spam_label}"), true)?) } else { (rights.trash.as_deref() == Some(original), false) };
+        let (in_trash, in_spam) = if labels { (value(tx, a, e, &format!("box:{trash}"), true)?, value(tx, a, e, &format!("box:{spam_label}"), true)?) } else { (rights.trash.as_deref() == Some(original), false) };
         match act {
-            MailAction::Archive if google && (in_trash || in_spam) => {
+            MailAction::Archive if labels && (in_trash || in_spam) => {
                 refused = Some(if in_trash { ARCHIVE_IN_TRASH } else { ARCHIVE_IN_SPAM });
                 continue;
             }
@@ -918,13 +926,13 @@ fn queue_into(
         }
         // In the same change as the label it goes to: no half can be refused alone.
         let out_of = |fs: &mut Vec<(String, bool)>| {
-            fs.push((format!("box:{trash}"), false));
-            fs.push((format!("box:{spam_label}"), false));
+            if !trash.is_empty() { fs.push((format!("box:{trash}"), false)); }
+            if !spam_label.is_empty() { fs.push((format!("box:{spam_label}"), false)); }
         };
         let verb = match act {
             MailAction::Read(read)
                 if rights.read
-                    && (google
+                    && (labels
                         || rights
                             .flag_folders
                             .iter()
@@ -938,7 +946,7 @@ fn queue_into(
             }
             MailAction::Star(star)
                 if rights.star
-                    && (google
+                    && (labels
                         || rights
                             .flag_folders
                             .iter()
@@ -950,25 +958,35 @@ fn queue_into(
                 }
                 "flag"
             }
-            MailAction::Archive if google && rights.archive.is_some() => {
+            MailAction::Archive if labels && rights.archive.is_some() => {
                 fs.push((format!("box:{inbox}"), false));
                 "labels"
             }
-            MailAction::Trash if google && rights.trash.is_some() => {
+            MailAction::Trash if labels && rights.trash.is_some() => {
                 fs.push((format!("box:{trash}"), true));
                 fs.push((format!("box:{inbox}"), false));
+                if gmail_imap {
+                    // Trash can clear Gmail's Starred and Important memberships as well as
+                    // custom labels. Journal each prior value so undo can restore it.
+                    for label in &rights.labels {
+                        fs.push((format!("box:{label}"), false));
+                    }
+                    for role in ["flagged", "important"] {
+                        if let Some(label) = folder_role(role)? {
+                            fs.push((format!("box:{label}"), false));
+                        }
+                    }
+                }
                 // From Spam: out of it in the same change (messages.trash alone leaves SPAM on,
                 // and the mail in both).
                 if in_spam {
                     fs.push((format!("box:{spam_label}"), false));
-                    "labels"
-                } else {
-                    "trash"
                 }
+                if gmail_imap || in_spam { "labels" } else { "trash" }
             }
             // Spam is a label too: SPAM added and Inbox taken off (Not spam the reverse), one
             // messages.modify per message and one batchModify for many, as Archive.
-            MailAction::Spam(spam) if google && rights.archive.is_some() => {
+            MailAction::Spam(spam) if labels && rights.archive.is_some() && !spam_label.is_empty() => {
                 if *spam {
                     fs.push((format!("box:{spam_label}"), true));
                     fs.push((format!("box:{inbox}"), false));
@@ -981,21 +999,21 @@ fn queue_into(
             }
             // Move to Inbox (and archive's undo from a label view): the Inbox label added or
             // taken off, on Gmail as on any label; from Trash or Spam, out of it too.
-            MailAction::Label { collection, apply } if google && *collection == inbox && rights.archive.is_some() => {
+            MailAction::Label { collection, apply } if labels && *collection == inbox && rights.archive.is_some() => {
                 fs.push((format!("box:{inbox}"), *apply));
                 if *apply {
                     out_of(&mut fs);
                 }
                 "labels"
             }
-            MailAction::Move { collection } if google && *collection == inbox && rights.archive.is_some() => {
+            MailAction::Move { collection } if labels && *collection == inbox && rights.archive.is_some() => {
                 fs.push((format!("box:{inbox}"), true));
                 out_of(&mut fs);
                 "labels"
             }
             // A move on Gmail (round 9, the frame's note): the label added and the Inbox taken off
             // in one job, so one messages.batchModify: one half can never be refused alone.
-            MailAction::Move { collection } if google && rights.labels.contains(collection) && rights.archive.is_some() => {
+            MailAction::Move { collection } if labels && rights.labels.contains(collection) && rights.archive.is_some() => {
                 fs.push((format!("box:{collection}"), true));
                 fs.push((format!("box:{inbox}"), false));
                 out_of(&mut fs);
@@ -1005,7 +1023,7 @@ fn queue_into(
                 fs.push((format!("box:{collection}"), *apply));
                 "labels"
             }
-            MailAction::Move { .. } | MailAction::Archive | MailAction::Trash | MailAction::Spam(_) if !google => {
+            MailAction::Move { .. } | MailAction::Archive | MailAction::Trash | MailAction::Spam(_) if !labels => {
                 dest = match act {
                     MailAction::Move { collection } => Some(collection.clone()),
                     MailAction::Archive => rights.archive.clone(),
@@ -1037,6 +1055,19 @@ fn queue_into(
             }
             _ => return Err(Error::Invalid("action not available")),
         };
+        if gmail_imap && verb == "labels" && let Some(archive) = &rights.archive {
+            let mut archived = true;
+            for role in ["inbox","junk","trash","drafts","sent"] {
+                if let Some(b) = folder_role(role)? {
+                    let field = format!("box:{b}");
+                    archived &= !match fs.iter().find(|(f,_)| f == &field) {
+                        Some((_,desired)) => *desired,
+                        None => value(tx, a, e, &field, true)?,
+                    };
+                }
+            }
+            fs.push((format!("box:{archive}"),archived));
+        }
         let mut patches = vec![];
         for (f, v) in fs {
             let before = value(tx, a, e, &f, true)?;

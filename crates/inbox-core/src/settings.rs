@@ -107,6 +107,74 @@ impl Accent {
     }
 }
 
+/// The built-in themes: surfaces, greys and an accent tuned together, each in light and dark (the
+/// client has the numbers). A person's own theme files extend one of them (`crate::themes`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum Theme {
+    /// Cool slate greys and a sky blue, the shape of Superhuman's classic themes: the default.
+    #[default]
+    #[serde(rename = "slate")]
+    Slate,
+    /// OpenCode's own neutral greys and blue.
+    #[serde(rename = "opencode")]
+    OpenCode,
+}
+
+impl Theme {
+    pub const ALL: [Theme; 2] = [Theme::Slate, Theme::OpenCode];
+
+    /// Its id in settings, files and controls.
+    pub fn id(self) -> &'static str {
+        match self {
+            Theme::Slate => "slate",
+            Theme::OpenCode => "opencode",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Theme> {
+        Theme::ALL.into_iter().find(|t| t.id() == id)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Theme::Slate => "Slate",
+            Theme::OpenCode => "OpenCode",
+        }
+    }
+
+    /// The accent the theme comes with.
+    pub fn accent(self) -> Accent {
+        match self {
+            Theme::Slate | Theme::OpenCode => Accent::Blue,
+        }
+    }
+}
+
+/// The theme chosen: a built-in's id, or a user theme's (its file's name without `.json`). One
+/// that names a file no longer there reads as the default until it's back.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ThemeId(pub String);
+
+impl Default for ThemeId {
+    fn default() -> Self {
+        ThemeId::of(Theme::default())
+    }
+}
+
+impl ThemeId {
+    pub fn of(t: Theme) -> ThemeId {
+        ThemeId(t.id().to_owned())
+    }
+    /// The built-in it names, if it names one.
+    pub fn built_in(&self) -> Option<Theme> {
+        Theme::from_id(&self.0)
+    }
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 /// How large everything is drawn: type, rows and controls together.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -154,7 +222,11 @@ pub struct Settings {
     pub changes: BTreeMap<PresetId, PresetChanges>,
     #[serde(default)]
     pub appearance: Appearance,
+    /// The colours; a profile from before themes has none stored, and reads as the default
+    /// (`adopt_themes`).
     #[serde(default)]
+    pub theme: ThemeId,
+    #[serde(default = "theme_accent")]
     pub accent: Accent,
     #[serde(default)]
     pub text_size: TextSize,
@@ -178,6 +250,28 @@ pub struct Settings {
     /// profile from before it was a choice has none stored, and reads as off.
     #[serde(default)]
     pub morning_brief: bool,
+    /// How a conversation between people reads: as turns (each person's own words under their
+    /// face and name) or as the classic stack of messages. Turns unless chosen otherwise.
+    #[serde(default)]
+    pub reader: ReaderStyle,
+    /// People's pictures from the Mac's Contacts beside their names (macOS asks once, when it's
+    /// turned on); off by default.
+    #[serde(default)]
+    pub contact_pictures: bool,
+    /// People's pictures from Gravatar (it's told whose mail is read); off by default.
+    #[serde(default)]
+    pub gravatar: bool,
+}
+
+/// How a conversation between people reads (Settings › Inbox › Conversations).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReaderStyle {
+    /// Each person's own words under their face and name, a run from one person as one turn.
+    #[default]
+    Turns,
+    /// Every message with its header, earlier ones folded to a line.
+    Classic,
 }
 
 /// A saved reply: its name, as typed after ";", and what it says ({first name} and {name} are
@@ -225,6 +319,11 @@ fn version() -> u32 {
     1
 }
 
+/// The default theme's accent: the accent of a profile that never chose one.
+fn theme_accent() -> Accent {
+    Theme::default().accent()
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Settings {
@@ -232,7 +331,8 @@ impl Default for Settings {
             preset: PresetId::default(),
             changes: BTreeMap::new(),
             appearance: Appearance::default(),
-            accent: Accent::default(),
+            theme: ThemeId::default(),
+            accent: theme_accent(),
             text_size: TextSize::default(),
             spellcheck: true,
             signatures: BTreeMap::new(),
@@ -240,6 +340,9 @@ impl Default for Settings {
             trusted_senders: std::collections::BTreeSet::new(),
             snippets: Vec::new(),
             morning_brief: false,
+            reader: ReaderStyle::Turns,
+            contact_pictures: false,
+            gravatar: false,
         }
     }
 }
@@ -269,19 +372,36 @@ impl Settings {
         !self.changes.contains_key(&self.preset)
     }
 
-    /// The appearance as it comes: following the system, with the default accent, text
-    /// size and the layout's own density.
+    /// The appearance as it comes: following the system, in the default theme with its accent,
+    /// the default text size and the layout's own density.
     pub fn is_appearance_default(&self) -> bool {
         self.appearance == Appearance::default()
-            && self.accent == Accent::default()
+            && self.theme == ThemeId::default()
+            && self.accent == theme_accent()
             && self.text_size == TextSize::default()
             && self.changes.get(&self.preset).is_none_or(|c| c.density.is_none())
     }
 
-    /// Puts the appearance back: mode, accent, text size, and the layout's density.
+    /// Picks a theme, and the accent it comes with (a built-in's own, or the one its file names).
+    pub fn set_theme(&mut self, theme: ThemeId, accent: Accent) {
+        self.theme = theme;
+        self.accent = accent;
+    }
+
+    /// Settings saved before themes (no `theme` kept): they open in the default theme, and the old
+    /// default accent (Indigo) moves to the theme's own. An accent the person chose stays.
+    pub fn adopt_themes(&mut self) {
+        self.theme = ThemeId::default();
+        if self.accent == Accent::Indigo {
+            self.accent = theme_accent();
+        }
+    }
+
+    /// Puts the appearance back: mode, theme and its accent, text size, and the layout's density.
     pub fn reset_appearance(&mut self) {
         self.appearance = Appearance::default();
-        self.accent = Accent::default();
+        self.theme = ThemeId::default();
+        self.accent = theme_accent();
         self.text_size = TextSize::default();
         self.change(|c| c.density = None);
     }

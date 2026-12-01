@@ -233,6 +233,10 @@ impl Mail {
         let pictures: Vec<(Key, String, String)> = tiles
             .clone()
             .filter_map(|i| place.files.get(i))
+            // Fetch-ahead obeys the reader's gate (fetch_ahead): nothing comes down on a metered,
+            // paused or offline account, but a file already here is shown (a person's own Open
+            // or Space still fetches too).
+            .filter(|h| h.cached || self.fetch_ahead(&h.key.account))
             .filter(|h| (picture(h) && h.size <= PICTURE_MAX) || (lookable(h) && h.size <= LOOK_AHEAD_MAX))
             .filter(|h| self.files.state(&h.message, &h.part).is_none() && !self.browse.tried.contains(&(h.message.clone(), h.part.clone())))
             .map(|h| (h.key.clone(), h.message.clone(), h.part.clone()))
@@ -428,7 +432,8 @@ impl Mail {
                 // Messages whose files can't be listed until their content is here: download
                 // them (as the reader does a message it opens), and list again as they come.
                 for (key, message) in page.unlisted {
-                    if self.browse.fetched.insert(message.clone()) {
+                    // The same gate as read-ahead: Files doesn't download then.
+                    if self.fetch_ahead(&key.account) && self.browse.fetched.insert(message.clone()) {
                         self.browse.downloading.insert(message.clone());
                         let want = (key, message);
                         if !self.hydrate.contains(&want) && !self.hydrating.contains(&want) {
@@ -454,28 +459,33 @@ impl Mail {
         self.revs.list += 1;
     }
     /// A file the person asked the browser to open (`look`: show in Quick Look) has been
-    /// fetched to `path`: what to do with it. None when the browser didn't ask for it.
-    pub(super) fn browse_landed(&mut self, at: &files::Part, path: std::path::PathBuf, detected: Option<String>, look: bool) -> Option<Effect> {
+    /// fetched to `path`: what to do with it, as the reader decides it (files::hand). Nothing
+    /// when the browser didn't ask for it.
+    pub(super) fn browse_landed(&mut self, at: &files::Part, path: std::path::PathBuf, detected: Option<String>, look: bool, now: f64) -> Effects {
+        let mut fx = Effects::new();
         if self.browse.place.is_none() || !self.browse.asked.remove(&(at.message.clone(), at.part.clone())) {
-            return None;
+            return fx;
         }
-        let h = self.browse.place.as_ref()?.files.iter().find(|h| h.message == at.message && h.part == at.part)?.clone();
-        if look {
-            // Space asked for it: Quick Look now it's here.
-            if files::quick_look_ok(&h.name, &h.mime, detected.as_deref(), Some(&path)) {
-                return self.browse_quick_look(&h);
+        let Some(h) = self.browse.place.as_ref().and_then(|place| place.files.iter().find(|h| h.message == at.message && h.part == at.part)).cloned() else { return fx };
+        match files::hand(&h.name, &h.mime, detected.as_deref(), Some(&path), look, self.file_trusted.contains(&(h.message.clone(), h.part.clone()))) {
+            files::Hand::Nothing => {}
+            // Space asked for it: Quick Look now it's here (the panel's, or Inbox's own).
+            files::Hand::Look | files::Hand::Show => fx.extend(self.browse_quick_look(&h)),
+            files::Hand::Save => {
+                self.browse.saving = Some((h.message.clone(), h.part.clone()));
+                fx.push(Effect::SaveDialog { message: h.message.clone(), part: h.part.clone(), name: files::safe_file_name(&h.name) });
             }
-            // Web content and shortcuts open nothing from Space.
-            if files::web_like(&h.mime, &h.name, detected.as_deref(), Some(&path)) || files::shortcut(&h.name, &h.mime) {
-                return None;
+            // A page asks before it opens: its conversation opens at the message it came with,
+            // with the reader's question in the foot.
+            files::Hand::Ask => {
+                fx.extend(self.step_inner(Event::Activate(Item::Thread(h.key.clone())), now));
+                self.reader.arrive = Some(Arrive::Message(h.message.clone()));
+                // After the conversation is the reader's: opening it clears the question.
+                self.file_ask = Some((h.message.clone(), h.part.clone()));
             }
-            return Some(Effect::OpenFile { path, name: h.name, detected });
+            _ => fx.push(Effect::OpenFile { path, name: h.name, detected }),
         }
-        // A page asks before it opens: its conversation opens at the message it came with.
-        if files::page_like(&h.mime, &h.name, detected.as_deref(), Some(&path)) {
-            return None;
-        }
-        Some(Effect::OpenFile { path, name: h.name, detected: detected.or(h.detected) })
+        fx
     }
     /// The Save dialog's answer for the browser's file (message, part): fetch it and save it
     /// there. False when the dialog wasn't the browser's.
@@ -574,53 +584,71 @@ impl Mail {
     /// Space).
     fn browse_here(&mut self, look: bool, now: f64) -> Effects {
         let Some(h) = self.browse_current() else { return Effects::new() };
-        if look { self.browse_look(&h, now) } else { self.browse_open(&h, now) }
+        if look { self.browse_look(&h) } else { self.browse_open(&h, now) }
     }
-    /// Opens a file of the place's, as the reader's row opens one: a shortcut or Outlook's
-    /// wrapper is saved instead, a web page goes to its conversation first (the reader asks
-    /// before it opens), a file that's here opens, and one that isn't comes.
+    /// Opens a file of the place's, as the reader decides it (files::hand) with the file's bytes
+    /// when they're here: a shortcut or Outlook's wrapper is saved, a page asks first, a file
+    /// that's here opens, and one that isn't comes.
     fn browse_open(&mut self, h: &FileHit, now: f64) -> Effects {
         let mut fx = Effects::new();
-        // An internet shortcut follows its address in any scheme, and Outlook's wrapper opens in
-        // nothing: Save instead.
-        if files::shortcut(&h.name, &h.mime) || files::outlook_wrapper(&h.name, &h.mime) {
-            self.browse.saving = Some((h.message.clone(), h.part.clone()));
-            fx.push(Effect::SaveDialog { message: h.message.clone(), part: h.part.clone(), name: files::safe_file_name(&h.name) });
-            return fx;
-        }
-        // A page a browser would show: its conversation opens at the message it came with, and
-        // the reader asks before it opens.
-        if files::page_like(&h.mime, &h.name, h.detected.as_deref(), None) {
-            return self.browse_message(now);
-        }
-        match self.files.state(&h.message, &h.part) {
-            Some(files::State::Ready { path, detected, .. }) => fx.push(Effect::OpenFile { path: path.clone(), name: h.name.clone(), detected: detected.clone().or(h.detected.clone()) }),
+        let ready = match self.files.state(&h.message, &h.part) {
+            Some(files::State::Ready { path, detected, .. }) => Some((path.clone(), detected.clone().or(Some(h.mime.clone())))),
+            _ => None,
+        };
+        let detected = ready.as_ref().and_then(|(_, d)| d.as_deref());
+        match files::hand(&h.name, &h.mime, detected, ready.as_ref().map(|(p, _)| p.as_path()), false, self.file_trusted.contains(&(h.message.clone(), h.part.clone()))) {
+            // A page a browser would show asks first, as the reader's Return does: its
+            // conversation opens at the message it came with, with the reader's question.
+            files::Hand::Ask => {
+                let fx = self.browse_message(now);
+                // After the conversation is the reader's: opening it clears the question.
+                self.file_ask = Some((h.message.clone(), h.part.clone()));
+                fx
+            }
+            // An internet shortcut follows its address in any scheme, and Outlook's wrapper
+            // opens in nothing: Save instead.
+            files::Hand::Save => {
+                self.browse.saving = Some((h.message.clone(), h.part.clone()));
+                fx.push(Effect::SaveDialog { message: h.message.clone(), part: h.part.clone(), name: files::safe_file_name(&h.name) });
+                fx
+            }
             _ => {
-                self.files.want(&h.key, files::Part { message: h.message.clone(), part: h.part.clone() }, files::Want::Open);
-                self.browse.asked.insert((h.message.clone(), h.part.clone()));
-                self.revs.reader += 1;
+                match ready {
+                    Some((path, detected)) => fx.push(Effect::OpenFile { path, name: h.name.clone(), detected }),
+                    None => {
+                        self.files.want(&h.key, files::Part { message: h.message.clone(), part: h.part.clone() }, files::Want::Open);
+                        self.browse.asked.insert((h.message.clone(), h.part.clone()));
+                        self.revs.reader += 1;
+                    }
+                }
+                fx
             }
         }
-        fx
     }
     /// Shows a file of the place's in Quick Look, as the reader's row does: web content and
-    /// shortcuts open nothing from Space, a file the panel wouldn't draw opens as Return does,
-    /// and one that isn't here comes for it.
-    fn browse_look(&mut self, h: &FileHit, now: f64) -> Effects {
-        if files::web_like(&h.mime, &h.name, h.detected.as_deref(), None) || files::shortcut(&h.name, &h.mime) {
-            return Effects::new();
-        }
-        match self.files.state(&h.message, &h.part) {
-            Some(files::State::Ready { path, detected, .. }) if files::quick_look_ok(&h.name, &h.mime, detected.as_deref(), Some(path)) => {
-                self.browse_quick_look(h).into_iter().collect()
+    /// shortcuts open nothing from Space, what the panel wouldn't draw shows in Inbox's own
+    /// preview, and one that isn't here comes for it.
+    fn browse_look(&mut self, h: &FileHit) -> Effects {
+        let ready = match self.files.state(&h.message, &h.part) {
+            Some(files::State::Ready { path, detected, .. }) => Some((path.clone(), detected.clone().or(Some(h.mime.clone())))),
+            _ => None,
+        };
+        let detected = ready.as_ref().and_then(|(_, d)| d.as_deref());
+        match files::hand(&h.name, &h.mime, detected, ready.as_ref().map(|(p, _)| p.as_path()), true, false) {
+            files::Hand::Nothing => Effects::new(),
+            files::Hand::Save => {
+                self.browse.saving = Some((h.message.clone(), h.part.clone()));
+                vec![Effect::SaveDialog { message: h.message.clone(), part: h.part.clone(), name: files::safe_file_name(&h.name) }]
             }
-            Some(files::State::Ready { .. }) => self.browse_open(h, now),
-            _ => {
-                self.files.want(&h.key, files::Part { message: h.message.clone(), part: h.part.clone() }, files::Want::Look);
-                self.browse.asked.insert((h.message.clone(), h.part.clone()));
-                self.revs.reader += 1;
-                Effects::new()
-            }
+            _ => match ready {
+                Some(_) => self.browse_quick_look(h).into_iter().collect(),
+                None => {
+                    self.files.want(&h.key, files::Part { message: h.message.clone(), part: h.part.clone() }, files::Want::Look);
+                    self.browse.asked.insert((h.message.clone(), h.part.clone()));
+                    self.revs.reader += 1;
+                    Effects::new()
+                }
+            },
         }
     }
     /// Opens the conversation the cursor's file came with, at its message: the place stays under
@@ -631,15 +659,24 @@ impl Mail {
         self.reader.arrive = Some(Arrive::Message(h.message));
         fx
     }
-    /// Quick Look over the place's files that are here and safe for its panel, in the place's
-    /// order, starting at `pressed`: None when it isn't one of them.
+    /// Quick Look over the place's files that are here and safe to show, in the place's order,
+    /// starting at `pressed`: None when it isn't one of them.
     fn browse_quick_look(&self, pressed: &FileHit) -> Option<Effect> {
         let place = self.browse.place.as_ref()?;
+        // The pressed file's panel: the system's, which draws the kinds it draws, or Inbox's own.
+        let panel = match self.files.state(&pressed.message, &pressed.part) {
+            Some(files::State::Ready { path, detected, .. }) => files::hand(&pressed.name, &pressed.mime, detected.as_deref(), Some(path), true, false) == files::Hand::Look,
+            _ => false,
+        };
         let mut at = None;
         let mut out = Vec::new();
         for h in &place.files {
             if let Some(files::State::Ready { path, detected, .. }) = self.files.state(&h.message, &h.part)
-                && files::quick_look_ok(&h.name, &h.mime, detected.as_deref(), Some(path))
+                && match files::hand(&h.name, &h.mime, detected.as_deref(), Some(path), true, false) {
+                    files::Hand::Look => true,
+                    files::Hand::Show => !panel,
+                    _ => false,
+                }
             {
                 if h.message == pressed.message && h.part == pressed.part {
                     at = Some(out.len());

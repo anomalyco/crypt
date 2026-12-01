@@ -176,16 +176,18 @@ fn time(k: &Kit, mail: &Mail, t: &Summary, headed: bool) -> El {
 /// headings (day_start), so it holds across midnight and a clock change.
 pub fn row_date(clock: &inbox_core::time::LocalClock, date: i64) -> String {
     thread_local! {
-        static BOUNDS: std::cell::Cell<(i64, i32, i64, i64)> = const { std::cell::Cell::new((i64::MIN, 0, 0, 0)) };
+        static BOUNDS: std::cell::Cell<(i64, i32, inbox_core::time::Zone, u64, i64, i64)> =
+            const { std::cell::Cell::new((i64::MIN, 0, inbox_core::time::Zone::System, u64::MAX, 0, 0)) };
     }
+    let epoch = inbox_core::time::generation();
     let (yesterday, today) = BOUNDS.with(|c| {
-        let (now, off, y, t) = c.get();
-        if now == clock.now_ms && off == clock.offset_s {
+        let (now, off, zone, g, y, t) = c.get();
+        if now == clock.now_ms && off == clock.offset_s && zone == clock.zone && g == epoch {
             (y, t)
         } else {
             let y = clock.day_start(clock.now_ms, -1);
             let t = clock.day_start(clock.now_ms, 0);
-            c.set((clock.now_ms, clock.offset_s, y, t));
+            c.set((clock.now_ms, clock.offset_s, clock.zone, epoch, y, t));
             (y, t)
         }
     });
@@ -241,7 +243,7 @@ fn time_column<S: Host>(k: &Kit, mail: &Mail, t: &Summary, headed: bool, state: 
     let (done, remind) = (mail.rights(&t.key).archive, !mail.picking() && mail.can_remind(&t.key));
     // A fresh sign-in code's row offers Copy code in Remind me's place (parts/glance.rs).
     // Not where the row already shows its sign-in's action (parts/signin.rs).
-    let copy = crate::parts::glance::copy_quick::<S>(k, mail, t).filter(|_| mail.signin_of_row(&t.key).is_none());
+    let copy = crate::parts::glance::copy_quick::<S>(k, mail, t).filter(|_| !mail.signin_row_state(&t.key).1);
     let remind = remind && copy.is_none();
     // Contributed commands shown under the pointer (contributed.rs), before Done and Remind me.
     let more = crate::parts::agents::hover_buttons::<S>(k, mail, &t.key);
@@ -275,6 +277,27 @@ pub fn arrival_column(mail: &Mail) -> bool {
 pub fn one_line_room(arrival: bool) -> f32 {
     let arrival = if arrival { ARRIVED + 12.0 } else { 0.0 };
     f::width() - f::text_x() - f::sender() - GAP - 16.0 - TIME - 12.0 - 48.0 - arrival - f::end()
+}
+
+/// Returns `true` only when `subject` is strictly bounded to be narrower than `need_room` pt
+/// across platform UI fonts (SF Pro, Segoe UI, Inter); returns `false` to fall back to exact
+/// `rune::text::measure` for long subjects or scripts outside the bounded set.
+fn subject_clearly_fits(subject: &str, sz: f32, need_room: f32) -> bool {
+    let mut upper = 0.0f32;
+    for ch in subject.chars() {
+        let w = match ch {
+            ' ' | 'i' | 'l' | 'j' | 't' | 'f' | 'r' | 'I' | '.' | ',' | ':' | ';' | '!' | '\'' | '|' => sz * 0.55,
+            'a'..='z' if !matches!(ch, 'm' | 'w') => sz * 0.78,
+            c if c.is_ascii() => sz * 1.10,
+            c if matches!(c as u32, 0x00A0..=0x024F | 0x2000..=0x2BFF | 0x3000..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF | 0x1F300..=0x1FAFF) => sz * 1.45,
+            _ => return false,
+        };
+        upper += w;
+        if upper > need_room {
+            return false;
+        }
+    }
+    true
 }
 
 pub fn thread_row<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLook, state: RowState) -> El {
@@ -426,14 +449,15 @@ pub fn thread_row_marked<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLo
         // it's left out rather than cut to a word ("Merg", "Th": appearance 61).
         let arrival = arrival_column(mail);
         let room = one_line_room(arrival);
-        // Fast-path avoids full HarfRust/Parley shaping for subjects clearly shorter than the
-        // threshold (conservative upper bound of 1.0 * font_size per ASCII char guarantees fit).
+        // Conservative upper bound avoids shaping `subject` twice (at 1x in view, then 2x in
+        // layout) whenever it clearly leaves >= 120 pt for the preview across SF Pro / Segoe UI /
+        // Inter; anything near the threshold or with unfamiliar scripts falls back to exact measure.
         let need_room = room - SNIPPET_GAP - 120.0;
         let preview_fits = if room <= 0.0 || subject.is_empty() {
             true
         } else if need_room <= 0.0 {
             false
-        } else if subject.is_ascii() && (subject.len() as f32) * subject_font.size <= need_room {
+        } else if subject_clearly_fits(&subject, subject_font.size, need_room) {
             true
         } else {
             let subject_w = rune::text::measure(&subject, &[], subject_font, None).0;

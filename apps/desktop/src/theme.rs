@@ -3,12 +3,18 @@
 //! share. Each layout's own row type lives with its rows (`parts::rows`); `docs/style.md` has
 //! the reasoning behind each number.
 //!
-//! The person's appearance (mode, accent, and the system's Increase Contrast) is a
+//! The person's appearance (theme, mode, accent, and the system's Increase Contrast) is a
 //! [`Look`]. The view sets it once per run with [`begin`], and every part reads its colours from
 //! [`ink`]; memos that cache drawn parts key on [`look`] so a change redraws them (the look also
 //! carries the day and the clock's settings, so a list's dates redraw at midnight).
 //!
-//! Contrast targets, on the page in light and dark and on every fill text sits on (rows
+//! A built-in theme ([`Theme`]: Slate, the default, and OpenCode) sets the surfaces, the greys and
+//! its own accent's tuning for light and dark ([`tones`]); everything else is derived the same way
+//! for each. A person's theme file (`crate::themes`, docs/themes.md) extends one and sets any of the
+//! [`Ink`] tokens by name: page, sidebar and raised feed the derivation, the rest replace the
+//! derived colour.
+//!
+//! Contrast targets, in both built-ins, on the page in light and dark and on every fill text sits on (rows
 //! under the cursor, the sidebar, raised sheets, chips): text and body at least 7:1, muted and
 //! faint 4.5:1 (faint never the only way to read something a person must act on), the accent 4.5:1 as
 //! text and 3:1 as a dot on any row fill. Row fills step clearly by lightness: hover, the open
@@ -17,16 +23,32 @@
 
 use std::cell::Cell;
 
-use inbox_core::{Accent, LocalClock};
+use inbox_core::themes::Token;
+use inbox_core::{Accent, LocalClock, Theme, ThemeId};
 use rune::{Color, Cx, El, TextStyle, el, oklch, oklcha, row, text};
 use rune_kit::{Kit, PaletteFocus, PaletteSeed};
 
-/// How the app looks right now: light or dark, its accent, whether the system
+/// The theme a look draws in: a built-in, or a person's theme over the built-in it extends (its
+/// place among the loaded files and that load's generation, so a changed file redraws).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ThemeRef {
+    pub base: Theme,
+    pub user: Option<(u32, u32)>,
+}
+
+impl ThemeRef {
+    pub const fn built_in(base: Theme) -> ThemeRef {
+        ThemeRef { base, user: None }
+    }
+}
+
+/// How the app looks right now: light or dark, its theme and accent, whether the system
 /// asks for more contrast, and the dates' day and settings (`dates`) so memos of drawn dates
 /// redraw when they read differently.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Look {
     pub dark: bool,
+    pub theme: ThemeRef,
     pub accent: Accent,
     /// The system's Increase Contrast (macOS Accessibility › Display).
     pub contrast: bool,
@@ -35,7 +57,7 @@ pub struct Look {
 }
 
 thread_local! {
-    static LOOK: Cell<Look> = const { Cell::new(Look { dark: false, accent: Accent::Indigo, contrast: false, dates: (0, 0) }) };
+    static LOOK: Cell<Look> = const { Cell::new(Look { dark: false, theme: ThemeRef::built_in(Theme::Slate), accent: Accent::Blue, contrast: false, dates: (0, 0) }) };
 }
 
 /// Sets the look the parts draw in; the view calls it before building anything.
@@ -43,15 +65,15 @@ pub fn set(look: Look) {
     LOOK.with(|l| l.set(look));
 }
 
-/// The look for this run of the view, set for the parts: the person's mode and accent,
+/// The look for this run of the view, set for the parts: the person's mode, theme and accent,
 /// the system's Increase Contrast, and the day the list's dates are read on (`clock`). Headless
 /// runs reduce motion with `INBOX_REDUCE_MOTION=1` (Rune reads the system's Reduce Motion in a
 /// window, and has no switch for it in captures).
-pub fn begin<S>(cx: &mut Cx<S>, dark: bool, accent: Accent, clock: &LocalClock) -> Look {
+pub fn begin<S>(cx: &mut Cx<S>, dark: bool, theme: &ThemeId, accent: Accent, clock: &LocalClock) -> Look {
     if reduce_motion_switch() {
         cx.reduced_motion(true);
     }
-    let look = Look { dark, accent, contrast: cx.system_increased_contrast(), dates: (clock.today(), inbox_core::time::generation()) };
+    let look = Look { dark, theme: crate::themes::resolve(theme), accent, contrast: cx.system_increased_contrast(), dates: (clock.today(), inbox_core::time::generation()) };
     set(look);
     // Whether the window is short for the composer (73), read in every view so key handlers and
     // the first reveal of a reply know it before any composer has been drawn (96).
@@ -119,21 +141,73 @@ pub struct Ink {
     pub primary_edge: Color,
 }
 
-/// The page: a warm off-white, a neutral graphite in dark mode (lightness, chroma, hue), and
-/// the hue and chroma its greys take so they sit on it.
-const PAGE_LIGHT: (f32, f32, f32) = (0.988, 0.0015, 95.0);
-const PAGE_DARK: (f32, f32, f32) = (0.178, 0.003, 285.0);
-const GREY: (f32, f32) = (0.004, 285.0);
+/// One mode of a built-in: its surfaces and greys as oklch (lightness, chroma, hue), and its accent.
+#[derive(Clone, Copy, Debug)]
+struct Tones {
+    page: (f32, f32, f32),
+    /// The right column's ground (and the drawer's).
+    sidebar: (f32, f32, f32),
+    /// Overlays: menus, Settings, the notice.
+    raised: (f32, f32, f32),
+    /// The greys' chroma and hue, so they sit on the page.
+    grey: (f32, f32),
+    text: f32,
+    body: f32,
+    muted: f32,
+    faint: f32,
+    /// What row fills, hairlines and chips are made of, laid over their ground at the alphas in
+    /// [`palette`]: ink in light, white in dark.
+    over: (f32, f32, f32),
+    /// The tuning of the accent the theme comes with.
+    own: (f32, f32, f32),
+    /// How far any other accent's lightness moves on these grounds to hold its contrast.
+    shift: f32,
+}
+
+/// A built-in's tones in a mode. Each meets the module's contrast targets on every ground (the
+/// themes kit's design.py models these numbers; the app's own trees confirm them).
+fn tones(theme: Theme, dark: bool) -> Tones {
+    let t = |page, sidebar, raised, grey, [text, body, muted, faint]: [f32; 4], over, own, shift| Tones { page, sidebar, raised, grey, text, body, muted, faint, over, own, shift };
+    match (theme, dark) {
+        // Superhuman's classic pair, measured (ref-superhuman/live): a white list and a blue-white
+        // side, a sky blue; in dark the #27292d list over a deeper #18191a side, the blue at #72c0ea.
+        (Theme::Slate, false) => t((1.0, 0.0, 0.0), (0.988, 0.004, 255.0), (1.0, 0.0, 0.0), (0.006, 260.0), [0.24, 0.25, 0.46, 0.50], (0.22, 0.02, 262.0), (0.51, 0.12, 242.0), -0.015),
+        (Theme::Slate, true) => t((0.28, 0.008, 265.0), (0.205, 0.004, 260.0), (0.325, 0.012, 262.0), (0.006, 265.0), [0.955, 0.925, 0.835, 0.755], (1.0, 0.0, 0.0), (0.80, 0.10, 235.0), 0.07),
+        // OpenCode's desktop theme (oc-2): white and #fafafa, #161616 ink, its blue-600; in dark
+        // #161616 over a deeper #0a0a0a side, #a2bcff. Its faint grey (#808080) is raised to 4.5:1.
+        (Theme::OpenCode, false) => t((1.0, 0.0, 0.0), (0.985, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0), [0.2, 0.2, 0.47, 0.50], (0.16, 0.0, 0.0), (0.53, 0.22, 266.0), -0.015),
+        (Theme::OpenCode, true) => t((0.2, 0.0, 0.0), (0.145, 0.0, 0.0), (0.245, 0.0, 0.0), (0.0, 0.0), [0.965, 0.93, 0.77, 0.685], (1.0, 0.0, 0.0), (0.80, 0.10, 268.0), 0.02),
+    }
+}
 
 /// An accent, tuned for each mode: deep enough to read as text (links, "2 unread") at 4.5:1 on
 /// the light page and to hold 3:1 as the unread dot on any row fill; light enough to
-/// glow a little on a dark one; at about the same visual weight across hues.
+/// glow a little on a dark one; at about the same visual weight across hues. In the current
+/// look's theme, which tunes its own accent (a theme file may set it) and moves the others to
+/// suit its grounds.
 pub fn accent(accent: Accent, dark: bool) -> Color {
-    let (l, c, h) = accent_lch(accent, dark);
+    accent_in(look().theme, accent, dark)
+}
+
+/// [`accent`] in a given theme.
+pub fn accent_in(theme: ThemeRef, accent: Accent, dark: bool) -> Color {
+    if let Some(c) = crate::themes::with_user(theme, |u| if accent == u.accent { u.tokens(dark).get(&Token::Accent).copied() } else { None }).flatten() {
+        return c;
+    }
+    let (l, c, h) = accent_lch(theme.base, accent, dark);
     oklch(l, c, h)
 }
 
-fn accent_lch(accent: Accent, dark: bool) -> (f32, f32, f32) {
+fn accent_lch(theme: Theme, accent: Accent, dark: bool) -> (f32, f32, f32) {
+    let t = tones(theme, dark);
+    if accent == theme.accent() {
+        return t.own;
+    }
+    let (l, c, h) = base_accent(accent, dark);
+    ((l + t.shift).clamp(0.2, 0.92), c, h)
+}
+
+fn base_accent(accent: Accent, dark: bool) -> (f32, f32, f32) {
     match (accent, dark) {
         (Accent::Indigo, false) => (0.515, 0.15, 268.0),
         (Accent::Indigo, true) => (0.72, 0.12, 268.0),
@@ -156,102 +230,201 @@ fn accent_lch(accent: Accent, dark: bool) -> (f32, f32, f32) {
     }
 }
 
-/// The page colour in a mode.
+/// The page colour in a mode, in the current look's theme.
 pub fn page(dark: bool) -> Color {
-    let (l, c, h) = if dark { PAGE_DARK } else { PAGE_LIGHT };
-    oklch(l, c, h)
+    palette(Look { dark, ..look() }).page
+}
+
+/// A colour as oklch (lightness, chroma, hue), for a theme file's page to feed the derivation.
+fn lch_of(c: Color) -> (f32, f32, f32) {
+    let [l, a, b, _] = c.to_oklab();
+    let chroma = (a * a + b * b).sqrt();
+    (l, chroma, if chroma < 1e-4 { 0.0 } else { b.atan2(a).to_degrees().rem_euclid(360.0) })
 }
 
 /// The colours for a look. The numbers meet the targets in the module's notes;
 /// `docs/style.md` has the table, and the ratios were measured from the app's own trees.
 pub fn palette(look: Look) -> Ink {
-    let (gc, gh) = GREY;
-    let grey = |l: f32| oklch(l, gc, gh);
-    let (pl, pc, ph) = if look.dark { PAGE_DARK } else { PAGE_LIGHT };
+    crate::themes::with_user(look.theme, |u| derive(look, Some(u.tokens(look.dark)), u.accent)).unwrap_or_else(|| derive(look, None, look.theme.base.accent()))
+}
+
+/// A theme file's palette in a mode, as drawn (for its contrast check).
+pub(crate) fn file_ink(base: Theme, tokens: &std::collections::BTreeMap<Token, Color>, own: Accent, dark: bool) -> Ink {
+    derive(Look { dark, theme: ThemeRef::built_in(base), accent: own, contrast: false, dates: (0, 0) }, Some(tokens), own)
+}
+
+/// The palette of `look`'s built-in, with a theme file's tokens (`file`, for the look's mode) over
+/// it: page, sidebar and raised before the derivation; text also carries body, primary and dark's
+/// on_primary unless they're set; every other token replaces its derived colour. `own` is the
+/// accent the theme comes with: the file's accent token stands for it. Increase Contrast moves the
+/// built-in's numbers only; a file's colours are drawn as written.
+fn derive(look: Look, file: Option<&std::collections::BTreeMap<Token, Color>>, own: Accent) -> Ink {
+    let mut m = tones(look.theme.base, look.dark);
+    let set = |t: Token| file.and_then(|f| f.get(&t).copied());
+    if let Some(c) = set(Token::Page) {
+        m.page = lch_of(c);
+    }
+    let (gc, gh) = m.grey;
+    let grey = |l: f32| oklch(l.clamp(0.0, 1.0), gc, gh);
+    let (pl, pc, ph) = m.page;
     let tinted = |l: f32| oklch(l.clamp(0.0, 1.0), pc, ph);
+    let lch = |(l, c, h): (f32, f32, f32)| oklch(l, c, h);
     // Increase Contrast: the second of each pair.
     let v = |base: f32, more: f32| if look.contrast { more } else { base };
-    let (al, ac, ah) = accent_lch(look.accent, look.dark);
+    let (ol, oc, oh) = m.over;
+    let fill = |a: f32| oklcha(ol, oc, oh, a);
+    let (al, ac, ah) = accent_lch(look.theme.base, look.accent, look.dark);
     let accent = if look.contrast {
         // A step further from the page, chroma kept inside sRGB by the lightness move.
         if look.dark { oklch((al + 0.06).min(0.92), ac * 0.9, ah) } else { oklch((al - 0.06).max(0.2), ac, ah) }
     } else {
         oklch(al, ac, ah)
     };
-    if look.dark {
-        let over = |a: f32| oklcha(1.0, 0.0, 0.0, a);
+    let mut ink = if look.dark {
         Ink {
             page: tinted(pl),
-            sidebar: tinted(pl + 0.025),
+            sidebar: lch(m.sidebar),
             // Overlays a clear step up from the scrimmed page, with an edge to match (D5).
-            raised: tinted(pl + 0.062),
-            text: grey(v(0.94, 0.985)),
-            // 0.76: a keycap's letters on the command menu's chosen row, 4.6:1 (was 4.47 at 0.75).
-            muted: grey(v(0.76, 0.82)),
-            // Superhuman's quiet text is white at 50%; 0.66 is the least lightness that holds
-            // 4.5:1 on the cursor's row (white at 11%, 4.5:1 there; 0.635 read 4.1:1). With
-            // Increase Contrast 4.5:1 even on a pressed row over a raised panel (the switcher's
-            // count, 70): 4.86:1 there.
-            faint: grey(v(0.66, 0.78)),
-            body: grey(v(0.9, 0.96)),
-            rule: over(v(0.08, 0.17)),
-            edge: over(v(0.13, 0.24)),
-            hover: over(v(0.045, 0.06)),
-            selected: over(v(0.075, 0.105)),
-            list_cursor: over(v(0.11, 0.145)),
-            cursor: over(v(0.095, 0.13)),
-            selection: over(v(0.125, 0.17)),
-            pressed: over(v(0.13, 0.18)),
-            chip: over(v(0.07, 0.09)),
-            tray: over(v(0.035, 0.06)),
+            raised: lch(m.raised),
+            text: grey(v(m.text, (m.text + 0.045).min(0.985))),
+            // Muted holds 4.5:1 for a keycap's letters on the command menu's chosen row.
+            muted: grey(v(m.muted, m.muted + 0.06)),
+            // Superhuman's quiet text is white at 50%; each theme's faint is the least lightness that
+            // holds 4.5:1 on the cursor's row (white at 11%). With Increase Contrast 4.5:1 even on a
+            // pressed row over a raised panel (the switcher's count, 70).
+            faint: grey(v(m.faint, m.faint + 0.12)),
+            body: grey(v(m.body, (m.body + 0.06).min(0.97))),
+            rule: fill(v(0.08, 0.17)),
+            edge: fill(v(0.13, 0.24)),
+            hover: fill(v(0.045, 0.06)),
+            selected: fill(v(0.075, 0.105)),
+            list_cursor: fill(v(0.11, 0.145)),
+            cursor: fill(v(0.095, 0.13)),
+            selection: fill(v(0.125, 0.17)),
+            pressed: fill(v(0.13, 0.18)),
+            chip: fill(v(0.07, 0.09)),
+            tray: fill(v(0.035, 0.06)),
             avatar: tinted(pl + v(0.112, 0.16)),
             avatar_text: grey(v(0.82, 0.92)),
             accent,
             track: tinted(pl - v(0.033, 0.038)),
             chosen: tinted(pl + v(0.132, 0.152)),
-            chosen_edge: over(v(0.18, 0.40)),
-            primary: tinted(pl + v(0.182, 0.222)),
-            on_primary: grey(v(0.94, 0.985)),
-            primary_edge: over(v(0.10, 0.22)),
+            chosen_edge: fill(v(0.18, 0.40)),
+            // Capped, so its 72% keycaps hold 4.5:1 on a lighter dark page (Slate's).
+            primary: tinted((pl + v(0.182, 0.222)).min(v(0.41, 0.45))),
+            on_primary: grey(v(m.text, (m.text + 0.045).min(0.985))),
+            primary_edge: fill(v(0.10, 0.22)),
         }
     } else {
-        let over = |a: f32| oklcha(0.2, 0.01, if gc > 0.0 { gh } else { 285.0 }, a);
         Ink {
             page: tinted(pl),
-            sidebar: tinted(pl - 0.016),
-            raised: oklch(1.0, 0.0, 0.0),
-            text: grey(v(0.235, 0.17)),
-            muted: grey(v(0.455, 0.40)),
-            // 4.5:1 on the cursor's row (ink at 11%; 0.565 read 3.5:1 there and 4.4:1 on the page).
-            faint: grey(v(0.505, 0.47)),
-            body: grey(v(0.235, 0.17)),
-            rule: over(v(0.085, 0.17)),
-            edge: over(v(0.09, 0.22)),
-            hover: over(v(0.04, 0.055)),
-            selected: over(v(0.075, 0.10)),
-            list_cursor: over(v(0.11, 0.14)),
-            cursor: over(v(0.09, 0.125)),
-            selection: over(v(0.125, 0.16)),
-            pressed: over(v(0.13, 0.17)),
-            chip: over(v(0.05, 0.08)),
-            tray: over(v(0.03, 0.05)),
+            sidebar: lch(m.sidebar),
+            raised: lch(m.raised),
+            text: grey(v(m.text, m.text - 0.065)),
+            muted: grey(v(m.muted, m.muted - 0.055)),
+            // 4.5:1 on the cursor's row (ink at 11%).
+            faint: grey(v(m.faint, m.faint - 0.035)),
+            body: grey(v(m.body, m.body - 0.065)),
+            rule: fill(v(0.085, 0.17)),
+            edge: fill(v(0.09, 0.22)),
+            hover: fill(v(0.04, 0.055)),
+            selected: fill(v(0.075, 0.10)),
+            list_cursor: fill(v(0.11, 0.14)),
+            cursor: fill(v(0.09, 0.125)),
+            selection: fill(v(0.125, 0.16)),
+            pressed: fill(v(0.13, 0.17)),
+            chip: fill(v(0.05, 0.08)),
+            tray: fill(v(0.03, 0.05)),
             avatar: tinted(pl - v(0.048, 0.08)),
             avatar_text: grey(v(0.47, 0.36)),
             accent,
-            track: over(v(0.07, 0.08)),
-            chosen: oklch(1.0, 0.0, 0.0),
-            chosen_edge: over(v(0.35, 0.62)),
-            primary: grey(v(0.235, 0.17)),
+            track: fill(v(0.07, 0.08)),
+            chosen: lch(m.raised),
+            chosen_edge: fill(v(0.35, 0.62)),
+            primary: grey(v(m.text, m.text - 0.065)),
             on_primary: tinted(pl),
             primary_edge: rune::Color::TRANSPARENT,
         }
+    };
+    let Some(file) = file else { return ink };
+    // A file's text carries the words that follow it, unless the file sets them too.
+    if let Some(c) = set(Token::Text) {
+        for (t, slot) in [(Token::Body, &mut ink.body), (Token::Primary, &mut ink.primary)] {
+            if !file.contains_key(&t) && (t != Token::Primary || !look.dark) {
+                *slot = c;
+            }
+        }
+        if look.dark && !file.contains_key(&Token::OnPrimary) {
+            ink.on_primary = c;
+        }
     }
+    if let Some(c) = set(Token::Raised)
+        && !look.dark
+        && !file.contains_key(&Token::Chosen)
+    {
+        ink.chosen = c;
+    }
+    for (&t, &c) in file {
+        let slot = match t {
+            Token::Page => &mut ink.page,
+            Token::Sidebar => &mut ink.sidebar,
+            Token::Raised => &mut ink.raised,
+            Token::Text => &mut ink.text,
+            Token::Body => &mut ink.body,
+            Token::Muted => &mut ink.muted,
+            Token::Faint => &mut ink.faint,
+            // The file's accent stands for the theme's own; another chosen accent keeps its tuning.
+            Token::Accent if look.accent == own => &mut ink.accent,
+            Token::Accent => continue,
+            Token::Rule => &mut ink.rule,
+            Token::Edge => &mut ink.edge,
+            Token::Hover => &mut ink.hover,
+            Token::Selected => &mut ink.selected,
+            Token::ListCursor => &mut ink.list_cursor,
+            Token::Cursor => &mut ink.cursor,
+            Token::Selection => &mut ink.selection,
+            Token::Pressed => &mut ink.pressed,
+            Token::Chip => &mut ink.chip,
+            Token::Tray => &mut ink.tray,
+            Token::Avatar => &mut ink.avatar,
+            Token::AvatarText => &mut ink.avatar_text,
+            Token::TurnTint => continue, // Resolved per person in turn_tint.
+            Token::Track => &mut ink.track,
+            Token::Chosen => &mut ink.chosen,
+            Token::ChosenEdge => &mut ink.chosen_edge,
+            Token::Primary => &mut ink.primary,
+            Token::OnPrimary => &mut ink.on_primary,
+            Token::PrimaryEdge => &mut ink.primary_edge,
+        };
+        *slot = c;
+    }
+    ink
 }
 
 /// The colours for the current look in light or dark (`dark` is the kit's, which always
 /// matches the look the view set).
 pub fn ink(dark: bool) -> Ink {
     palette(Look { dark, ..look() })
+}
+
+/// A person's face in a conversation's turns (their initials when there's no picture): a flat
+/// fill and letters in the person's own hue, the letters at well over WCAG AA on the fill in
+/// either look (Turns; mail/faces.rs gives the hue).
+pub fn face(dark: bool, hue: f32) -> (Color, Color) {
+    let (fill, letters) = if dark { (oklch(0.42, 0.07, hue), oklch(0.94, 0.03, hue)) } else { (oklch(0.88, 0.06, hue), oklch(0.36, 0.09, hue)) };
+    crate::themes::with_user(look().theme, |theme| {
+        let tokens = theme.tokens(dark);
+        (tokens.get(&Token::Avatar).copied().unwrap_or(fill), tokens.get(&Token::AvatarText).copied().unwrap_or(letters))
+    })
+    .unwrap_or((fill, letters))
+}
+
+/// The light fill under the person's own turns, in their hue: a few percent over the page, so
+/// text keeps the page's contrast (Turns).
+pub fn turn_tint(dark: bool, hue: f32) -> Color {
+    crate::themes::with_user(look().theme, |theme| theme.tokens(dark).get(&Token::TurnTint).copied())
+        .flatten()
+        .unwrap_or_else(|| if dark { oklcha(0.82, 0.045, hue, 0.075) } else { oklcha(0.58, 0.08, hue, 0.07) })
 }
 
 /// One set of curves and durations for every motion in the app (80–180 ms, bounce 0,

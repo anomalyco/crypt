@@ -16,7 +16,7 @@ impl Worker {
         let clock = LocalClock::now();
         let p = inbox_store::search::parse(text, clock.now_ms, i64::from(clock.offset_s) * 1000);
         let cat = self.store.catalog()?;
-        let imap: Vec<String> = self.store.imap_accounts()?.into_iter().map(|c| c.name).collect();
+        let imap: BTreeMap<String,String> = self.store.imap_accounts()?.into_iter().map(|c| (c.name,c.caps)).collect();
         let mut not_searched: Vec<(String, String)> = vec![];
         // Accounts of the scope: a mailbox's own account, else every visible account.
         let own = cat.boxes.iter().find(|b| b.id == scope).map(|b| b.account.clone());
@@ -29,6 +29,7 @@ impl Worker {
             None
         };
         let q = s::RemoteQuery {
+            collection_scope: own.is_some(),
             text: p.terms.iter().map(|t| t.0.clone()).collect(),
             from: p.filters.from.clone(),
             to: p.filters.to.clone(),
@@ -43,14 +44,16 @@ impl Worker {
         };
         let mut plans: Vec<Plan> = vec![];
         for a in accounts {
-            if !imap.contains(&a) {
+            let Some(caps) = imap.get(&a) else {
                 not_searched.push((a, "notImap".into()));
                 continue;
-            }
+            };
             if let Some(w) = why {
                 not_searched.push((a, w.into()));
                 continue;
             }
+            let all_mail = caps.split_whitespace().any(|c| c.eq_ignore_ascii_case("X-GM-EXT-1"))
+                && cat.boxes.iter().any(|b| b.account == a && b.role == "archive" && !b.assigned);
             let role_of = |b: &inbox_store::projection::BoxInfo| b.role.clone();
             let folders: Vec<String> = cat
                 .boxes
@@ -58,6 +61,8 @@ impl Worker {
                 .filter(|b| b.account == a)
                 .filter(|b| match scope {
                     _ if own.is_some() => b.id == scope,
+                    "@everywhere" if all_mail => matches!(b.role.as_str(), "archive" | "junk" | "trash"),
+                    "@live" if all_mail => b.role == "archive",
                     "@everywhere" => true,
                     "@inboxes" | "@inbox" => role_of(b) == "inbox",
                     "@sent" => role_of(b) == "sent",
@@ -99,6 +104,8 @@ impl Worker {
                                 Err(e) => return Err(Fault::from(e)),
                             }
                         }
+                        let mut unique = std::collections::HashSet::new();
+                        keys.retain(|key| unique.insert(key.clone()));
                         // Not downloaded yet: read now, as a sync would (headers).
                         let mut changes = vec![];
                         for k in keys.iter().filter(|k| !known.contains(*k)).take(200) {

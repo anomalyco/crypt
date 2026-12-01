@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "windows")]
 mod win_desktop;
+#[cfg(windows)]
+pub use win_desktop::extend_caption;
 #[cfg(target_os = "windows")]
 mod win_fs;
 #[cfg(windows)]

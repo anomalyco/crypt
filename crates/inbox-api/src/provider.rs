@@ -2,6 +2,22 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// The variable that brings Google's own sign-in back to adding an account: `1` offers it again in
+/// the app's Add account, `inboxctl account add google` and the agents' add_account. Unset (the
+/// default), new Gmail and Google Workspace addresses are added with IMAP and an app password, and
+/// Google's sign-in isn't offered for them. Accounts already signed in with Google keep it either
+/// way: their sign-in again, allowing changes and their clients are unchanged.
+pub const GOOGLE_SIGN_IN_VAR: &str = "CRYPT_GOOGLE_SIGN_IN";
+
+/// Google's own sign-in is offered for new accounts (`GOOGLE_SIGN_IN_VAR` is `1`), read once a run.
+pub fn google_sign_in_offered() -> bool {
+    static OFFERED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFFERED.get_or_init(|| std::env::var_os(GOOGLE_SIGN_IN_VAR).is_some_and(|v| v == "1"))
+}
+
+/// Google's page for making an app password.
+pub const GOOGLE_APP_PASSWORDS: &str = "https://myaccount.google.com/apppasswords";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProviderKind {
     Google,

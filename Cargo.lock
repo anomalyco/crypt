@@ -2564,6 +2564,7 @@ name = "inbox-desktop"
 version = "0.1.0"
 dependencies = [
  "hex",
+ "image",
  "inbox-api",
  "inbox-client",
  "inbox-core",
@@ -2590,6 +2591,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "url",
+ "x11rb",
  "zeroize",
 ]
 

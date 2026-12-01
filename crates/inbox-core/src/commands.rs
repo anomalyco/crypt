@@ -4,7 +4,7 @@
 use crate::inbox::{Event, Inbox, Notice, Overlay, Reply, Selection};
 use crate::list::Item;
 use crate::mailbox::MailScope;
-use crate::settings::{Accent, Appearance, TextSize};
+use crate::settings::{Accent, Appearance, TextSize, Theme, ThemeId};
 use crate::views::{Density, NavigatorRule, Presentation, PresetId, Scope};
 
 type AppearanceKind = Appearance;
@@ -220,6 +220,9 @@ pub(crate) fn build(s: &Inbox) -> Vec<Command> {
     let settings = s.settings();
     for a in AppearanceKind::ALL {
         out.push(choice(Group::Appearance, a.name(), Event::SetAppearance(a), settings.appearance == a));
+    }
+    for t in Theme::ALL {
+        out.push(choice(Group::Appearance, format!("Theme: {}", t.name()), Event::SetTheme(ThemeId::of(t), t.accent()), settings.theme == ThemeId::of(t)));
     }
     for a in Accent::ALL {
         out.push(choice(Group::Appearance, format!("Accent: {}", a.name()), Event::SetAccent(a), settings.accent == a));

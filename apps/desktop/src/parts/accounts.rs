@@ -709,6 +709,11 @@ fn field<S: Host>(k: &Kit, form: &Form, key: &str, label: &str, edit: &TextEdit,
     if secure {
         input = input.secure();
     }
+    // The keys start here (a paste lands at once); without an app password yet, VoiceOver says
+    // where the link to make one is.
+    if which == Field::Password && form.step == crate::accounts::Step::Password && form.app_password().is_some_and(|p| !p.url.is_empty()) {
+        input = input.description(crate::words::APP_PASSWORD_WHERE);
+    }
     col()
         .key(format!("{key}-stack"))
         .w_full()
@@ -1249,8 +1254,11 @@ fn address_step<S: Host>(k: &Kit, accounts: &Accounts, body: El) -> El {
         .transition(rune::Transition::none())
         .children(look.map(|l| reveal::logo_in(mark::look_mark(k, Some(l), 22.0).key(format!("brand-{}", l.id)).motion(reveal::STEP))));
     let body = body.children(first.then(|| sentence_row(k, "first-words", crate::words::FIRST_WORDS, false))).child(address_field::<S>(k, f, slot));
+    // Google's own sign-in only where it's switched on for new accounts (else a Gmail or Workspace
+    // address goes on to its app password, as any provider's that takes one).
+    let google_sign_in = provider.is_some_and(|p| p.kind == inbox_api::providers::Kind::Google) && inbox_api::google_sign_in_offered();
     // Google's own page warns about Crypt's client first: the line says what to choose.
-    let warns = provider.is_some_and(|p| p.kind == inbox_api::providers::Kind::Google) && accounts.clients.by_id(crate::clients::BUILT_IN).is_some();
+    let warns = google_sign_in && accounts.clients.by_id(crate::clients::BUILT_IN).is_some();
     // A domain one letter from a provider's own is a typo, almost always: its own domain, offered.
     // Once the typing has paused (the address's lookup has gone out, or come back), never mid-word:
     // "gmail.co" on the way to "gmail.com" is one letter from it too.
@@ -1296,7 +1304,7 @@ fn address_step<S: Host>(k: &Kit, accounts: &Accounts, body: El) -> El {
     // doesn't promise what the next step can't do.
     let sign_in = provider
         .map(|p| p.kind)
-        .filter(|k| matches!(k, inbox_api::providers::Kind::Google) || (*k == inbox_api::providers::Kind::Microsoft && crate::microsoft::built_in_for(f.address.text.trim()).is_some()));
+        .filter(|k| (matches!(k, inbox_api::providers::Kind::Google) && google_sign_in) || (*k == inbox_api::providers::Kind::Microsoft && crate::microsoft::built_in_for(f.address.text.trim()).is_some()));
     let label = match sign_in {
         Some(inbox_api::providers::Kind::Google) => crate::words::continue_with("Google"),
         Some(_) => crate::words::continue_with("Microsoft"),
@@ -1325,7 +1333,7 @@ fn address_step<S: Host>(k: &Kit, accounts: &Accounts, body: El) -> El {
     if let Some(d) = fix {
         list.push(link::<S>(k, "fix-domain", &crate::words::use_domain(d), Action::FixDomain(d.to_owned())));
     }
-    if provider.is_some_and(|p| p.kind == inbox_api::providers::Kind::Google) && !f.busy() {
+    if google_sign_in && !f.busy() {
         list.push(button::<S>(k, "ways", crate::words::OTHER_WAYS, false, false, true, Action::WaysFirst));
     }
     if ms_blocked {
@@ -1440,7 +1448,9 @@ fn ways<S: Host>(k: &Kit, accounts: &Accounts, first: Vec<El>) -> Option<El> {
     }
     let way = |key: &str, label: &str, action: Action| button::<S>(k, key, label, false, false, true, action);
     let mut list = Vec::new();
-    let google = matches!(f.discovery.as_ref().map(|d| &d.provider), Some(Provider::Google)) || (f.reauth.is_some() && f.kind == Kind::Google);
+    // Google's sign-in ways for a new address only where they're switched on; an account already
+    // signed in with Google keeps them for signing in again.
+    let google = (inbox_api::google_sign_in_offered() && matches!(f.discovery.as_ref().map(|d| &d.provider), Some(Provider::Google))) || (f.reauth.is_some() && f.kind == Kind::Google);
     if google {
         for x in &accounts.clients.list {
             if f.step == Step::Google && f.client.as_deref() == Some(x.id.as_str()) {
@@ -1587,11 +1597,14 @@ fn imap_form<S: Host>(k: &Kit, accounts: &Accounts, body: El) -> El {
     // One sentence: which password it takes, or what wasn't found.
     let app = f.app_password();
     if let Some(p) = &app {
+        // Gmail or Google Workspace by an app password: why, then what making one needs.
+        let google = matches!(f.discovery.as_ref().map(|d| &d.provider), Some(crate::accounts::Provider::Google));
         // Named for its provider where Crypt knows it (Google's own words name Google already).
         let named = f.look.as_ref().filter(|l| inbox_api::providers::by_id(&l.id).is_none_or(|p| p.kind != inbox_api::providers::Kind::Google));
         // Its page was opened from here: it says so, and the field beside it takes the password.
         let words = if f.app_page_opened {
-            crate::words::app_password_opened(named.map(|l| l.name.as_str()))
+            // Google's: it doesn't say the page is open (it may have been closed since).
+            if google { crate::words::GOOGLE_OPENED.to_owned() } else { crate::words::app_password_opened(named.map(|l| l.name.as_str())) }
         } else {
             match named {
                 Some(l) => crate::words::app_password_from(&l.name, f.two_step()),
@@ -1600,7 +1613,15 @@ fn imap_form<S: Host>(k: &Kit, accounts: &Accounts, body: El) -> El {
         };
         // Its page, where the provider publishes one.
         let page = (!p.url.is_empty()).then(|| link::<S>(k, "app-password-page", crate::words::MAKE_APP_PASSWORD, Action::AppPasswordPage));
-        body = body.child(sentence_row(k, "app-password", words, false)).children(links("app-links", page.into_iter().collect())).child(el().h(6.0).a11y_hidden());
+        body = body.child(sentence_row(k, "app-password", words, false)).children(links("app-links", page.into_iter().collect()));
+        // Under Google's link: what to call it there, and what comes back.
+        body = body.children(google.then(|| sentence_row(k, "app-password-name", crate::words::GOOGLE_NAME_IT, false))).child(el().h(6.0).a11y_hidden());
+        if google {
+            // Google offers one only with 2-Step Verification on; at work or school, only where the
+            // admin allows it.
+            let workspace = f.discovery.as_ref().and_then(|d| d.id.as_deref()).or(f.look.as_ref().map(|l| l.id.as_str())) == Some("google-workspace");
+            body = body.child(sentence_row(k, "app-password-two-step", crate::words::GOOGLE_TWO_STEP, false)).children(workspace.then(|| sentence_row(k, "app-password-admin", crate::words::WORKSPACE_ADMIN, false)));
+        }
     }
     // What wasn't found, or the provider's note on the fields it leaves to the person.
     if let Some(note) = f.by_password().and_then(|d| d.note.clone()) {

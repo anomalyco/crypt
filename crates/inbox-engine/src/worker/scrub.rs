@@ -52,18 +52,15 @@ impl Worker {
         if !due || crate::api::DAMAGED.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
-        let push = self.push.clone();
-        self.jobs.spawn(async move {
-            let d = dir.clone();
-            let ok = tokio::task::spawn_blocking(move || inbox_store::salvage::whole_ok(&d)).await.unwrap_or(true);
-            if ok {
+        // Track the SQLite reader itself. Aborting an async wrapper on quit detached
+        // its blocking read, lost the completion stamp and raced the WAL checkpoint.
+        self.jobs.spawn_blocking(move || {
+            if inbox_store::salvage::whole_ok(&dir) {
                 crate::log::ok_or_note("marker not written", std::fs::write(&stamp, b""));
             } else {
                 crate::api::note_damage();
-                // Nothing to do if the other side has gone: no one waits for this.
-                let _unheard = push.send(Push::Damaged).await;
             }
-            Done::Scrubbed { ok: true }
+            Done::LaunchChecked
         });
     }
     /// Messages that carry schema.org facts but were synced before Authentication-Results was

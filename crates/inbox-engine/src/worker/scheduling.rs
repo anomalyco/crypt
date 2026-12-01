@@ -373,7 +373,8 @@ impl Worker {
             && expensive(path)
             && !matches!(self.accounts.get(a).map(|w| &w.state), Some(SyncState::SignInNeeded))
         {
-            return self.warm_imap(a, path);
+            self.warm_imap(a, path, true)?;
+            return Ok(());
         }
         if path != NetworkPath::Unmetered {
             let mut s = self
@@ -395,10 +396,10 @@ impl Worker {
             return Ok(());
         }
         if imap {
-            self.warm_imap(a, path)?;
             // Previews first; then the newest conversations' whole text, as for Gmail, so they
-            // open at once and read offline.
-            if self.snippets.contains_key(a) || self.accounts.get(a).is_some_and(|w| w.request.is_some()) {
+            // open at once and read offline. Only report snippet status while previews hold the
+            // slot, so warm() doesn't flip-flop warm_state between snippets and bodies on every call.
+            if self.warm_imap(a, path, false)? {
                 return Ok(());
             }
         }
@@ -527,7 +528,7 @@ impl Worker {
         }
         Ok((st, todo))
     }
-    fn warm_imap(&mut self, a: &str, path: NetworkPath) -> Result<()> {
+    fn warm_imap(&mut self, a: &str, path: NetworkPath, report_when_idle: bool) -> Result<bool> {
         // A batch under way runs to its end, in view or not (its reads are kept): one let go
         // when the rows in view or the list moved under it was read again and again.
         let (mut st, todo) = self.snippet_plan(a, path)?;
@@ -569,7 +570,11 @@ impl Worker {
             self.snippets.insert(a.into(), (serial, job));
         }
         st.active = self.snippets.contains_key(a);
-        self.warm_state(a, st)
+        let holding = st.active || self.accounts.get(a).is_some_and(|w| w.request.is_some());
+        if report_when_idle || holding {
+            self.warm_state(a, st)?;
+        }
+        Ok(holding)
     }
     pub(super) fn finish_snippet(
         &mut self,

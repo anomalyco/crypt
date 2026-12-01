@@ -642,6 +642,17 @@ pub(super) fn build(s: &Mail) -> Vec<Command> {
     for a in inbox_core::Appearance::ALL {
         out.push(choice(Group::Appearance, a.name(), Event::SetAppearance(a), settings.appearance == a));
     }
+    // Built-ins first, then the person's theme files.
+    for t in inbox_core::Theme::ALL {
+        let id = inbox_core::ThemeId::of(t);
+        out.push(choice(Group::Appearance, format!("Theme: {}", t.name()), Event::SetTheme(id.clone()), settings.theme == id));
+    }
+    for t in &crate::themes::loaded().themes {
+        let id = inbox_core::ThemeId(t.id.clone());
+        out.push(choice(Group::Appearance, format!("Theme: {}", t.name), Event::SetTheme(id.clone()), settings.theme == id));
+    }
+    out.push(cmd(Group::Appearance, crate::words::THEMES_FOLDER, Event::ThemesFolder, &[]));
+    out.push(cmd(Group::Appearance, crate::words::NEW_THEME, Event::NewTheme, &[]));
     for a in Accent::ALL {
         out.push(choice(Group::Appearance, format!("Accent: {}", a.name()), Event::SetAccent(a), settings.accent == a));
     }
@@ -1205,6 +1216,8 @@ fn alias(event: &Event) -> &'static str {
         Event::SetBundles(_) => "group newsletters bundle",
         Event::SetDensity(_) => "spacing compact comfortable rows",
         Event::SetAppearance(_) => "mode theme night",
+        Event::SetTheme(_) => "theme colours colors palette scheme look",
+        Event::ThemesFolder | Event::NewTheme => "theme colours colors custom file folder json make own",
         Event::SetAccent(_) => "colour color highlight",
         Event::SetTextSize(_) => "font zoom bigger smaller larger",
         Event::OpenSettings => "preferences options configure",

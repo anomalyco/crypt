@@ -9,7 +9,7 @@
 //! most, and what was used or put away is remembered for this session.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use inbox_api::{Answer, Fault, Key, Row, Summary, ViewQuery};
@@ -57,6 +57,36 @@ pub struct Found {
 /// list's versions, and the second.
 type Counted = Option<((u64, u64, i64), Rc<Vec<Found>>)>;
 
+/// FNV-1a over every field `of_row` reads, so a row is reclassified only when its content changes.
+fn row_stamp(t: &Summary) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for b in (bytes.len() as u64).to_le_bytes().iter().chain(bytes.iter()) {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    let f = &t.facts;
+    mix(&[u8::from(t.impostor.is_some())]);
+    mix(&f.date.to_le_bytes());
+    mix(f.subject.as_bytes());
+    mix(f.preview.as_bytes());
+    mix(f.sender.as_bytes());
+    match &t.signin {
+        Some(s) => {
+            mix(&[1, u8::from(s.link.is_some()), u8::from(s.expires.is_some())]);
+            if let Some(link) = &s.link {
+                mix(link.as_bytes());
+            }
+            if let Some(exp) = s.expires {
+                mix(&exp.to_le_bytes());
+            }
+        }
+        None => mix(&[0]),
+    }
+    h
+}
+
 /// The sign-ins' state in the mail model.
 #[derive(Default)]
 pub(super) struct SignIns {
@@ -71,6 +101,30 @@ pub(super) struct SignIns {
     rev: u64,
     /// What was offered at the last count, kept for the frame's readers.
     found: RefCell<Counted>,
+    /// Per-row classification cache keyed by conversation key and content stamp, so publishing
+    /// more rows or advancing the clock never reclassifies already-inspected rows.
+    classified: RefCell<HashMap<Key, (u64, Option<SignIn>)>>,
+}
+
+impl SignIns {
+    fn classify(&self, t: &Summary) -> Option<SignIn> {
+        if t.impostor.is_some() {
+            return None;
+        }
+        let at = row_stamp(t);
+        if let Some((s, cached)) = self.classified.borrow().get(&t.key)
+            && *s == at
+        {
+            return cached.clone();
+        }
+        let res = of_row(t);
+        let mut map = self.classified.borrow_mut();
+        if map.len() >= 4096 {
+            map.clear();
+        }
+        map.insert(t.key.clone(), (at, res.clone()));
+        res
+    }
 }
 
 /// A row's sign-in, read from its subject, its start and the engine's facts; None on mail the
@@ -136,10 +190,15 @@ impl Mail {
             _ => None,
         });
         for t in self.signins.page.iter().chain(held) {
+            // Sign-ins never count outside [-AHEAD_MS, LONGEST_MS): skip stale rows cheaply before
+            // hashing keys or running text classification.
+            if !(-words::AHEAD_MS..words::LONGEST_MS).contains(&now.saturating_sub(t.facts.date)) {
+                continue;
+            }
             if !seen.insert(&t.key) || self.signins.used.contains(&t.key) || self.list.removed.contains(&t.key) {
                 continue;
             }
-            if let Some(sign) = of_row(t).filter(|s| words::fresh(t.facts.date, s.stated.then_some(s.ends), now) && now < s.ends) {
+            if let Some(sign) = self.signins.classify(t).filter(|s| words::fresh(t.facts.date, s.stated.then_some(s.ends), now) && now < s.ends) {
                 out.push(Found { key: t.key.clone(), date_ms: t.facts.date, sign });
             }
         }
@@ -161,6 +220,18 @@ impl Mail {
     /// A row's sign-in while it's fresh, however many there are (its spoken label).
     pub fn signin_fresh(&self, key: &Key) -> Option<Found> {
         self.signins().iter().find(|f| f.key == *key).cloned()
+    }
+
+    /// Cached row classification shared with `smart::fresh_code`.
+    pub(super) fn classify_signin(&self, t: &Summary) -> Option<SignIn> {
+        self.signins.classify(t)
+    }
+
+    /// `(is_fresh, shows_row_action)` for `key` without cloning `Found` on virtual row builds.
+    pub fn signin_row_state(&self, key: &Key) -> (bool, bool) {
+        let all = self.signins();
+        let fresh = all.iter().any(|f| f.key == *key);
+        (fresh, fresh && all.len() >= 2)
     }
 
     /// What the list's rows show of sign-ins moved on (for the list's version).

@@ -38,6 +38,9 @@ use crate::mail::shield;
 use crate::parts::{keycap, notice};
 use crate::theme::{self, reading, ty, weight};
 
+/// A conversation between people as turns (the default; `Mail::turns`).
+pub mod turns;
+
 /// The reader's element key: it takes focus when a conversation opens.
 pub const KEY: &str = "reader";
 /// A long conversation opens with the message the engine reads first this far below the
@@ -384,6 +387,9 @@ fn attachments<S: Host>(k: &Kit, mail: &Mail, m: &ReaderMessage) -> Option<El> {
     // Nothing can come down now: the Mac is offline, or the account's server isn't answering.
     let offline = mail.unreachable(&account);
     let demo = mail.is_demo(&account);
+    // The demo's files: the few it has bytes for come with their type, the rest with none
+    // (source-synthetic), so only the rest stay facts with nothing behind them.
+    let byteless = |mime: &str| demo && mime == "application/octet-stream";
     // Gmail says a part's size as its file's; an IMAP server says it encoded, so how far a
     // download has got is shown in bytes with a bar that moves without measuring.
     let sized = mail.directory().account(&account).is_some_and(|a| a.info.kind == "google");
@@ -458,7 +464,7 @@ fn attachments<S: Host>(k: &Kit, mail: &Mail, m: &ReaderMessage) -> Option<El> {
             files::Special::Message => ("Forwarded message".to_owned(), &icons::ENVELOPE),
             _ => kind(mime, &a.name),
         };
-        let downloadable = a.downloadable && !demo;
+        let downloadable = a.downloadable && !byteless(&a.mime);
         // The engine refuses a file over its limit before fetching any of it; say so up front.
         let too_large = a.too_large && !demo;
         let busy = match st {
@@ -646,7 +652,7 @@ fn attachments<S: Host>(k: &Kit, mail: &Mail, m: &ReaderMessage) -> Option<El> {
             .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(Event::AllFiles(m_id.clone()), tx));
         list = list.child(k.interactive(more));
     }
-    if demo {
+    if files.iter().any(|a| byteless(&a.mime)) {
         list = list.child(row().key("demo-files").h(24.0).center_y().child(text(files::Why::Demo.sentence()).font(ty::META).color(i.faint)));
     }
     Some(list)
@@ -1927,7 +1933,7 @@ fn header<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, m: &ReaderMessa
     // leaving the list. It wraps rather than crowds a narrow column.
     let images = images_line::<S>(k, mail, html, key, m);
     // "1 tracker blocked" where its HTML carries any (parts/glance.rs).
-    let trackers = crate::parts::glance::trackers_mark(k, mail, &h.id);
+    let trackers = crate::parts::glance::trackers_mark(k, mail, &h.id, html.view(&h.id).map(|v| v.tracker_services()));
     let mut notes = usize::from(images.is_some()) + usize::from(trackers.is_some());
     let mut second = row().key("notes").gap(14.0).center_y().min_w(0.0).flex_wrap().children(images).children(trackers);
     // A list's mail says how to leave it: a quiet link, asked to confirm.
@@ -2308,6 +2314,15 @@ pub fn page_complete(mail: &Mail, html: &Html, key: &Key) -> bool {
 fn page_ready(mail: &Mail, html: &Html, key: &Key, look: ReaderLook) -> bool {
     let Some(page) = mail.reader().page.as_ref().filter(|p| p.key == *key) else { return false };
     let widths = message_widths(look, None);
+    // Turns show every message's own words (the last thirty), and the ones shown as they came.
+    if mail.turns() {
+        let n = page.messages.len();
+        let here = |m: &ReaderMessage| match m.content {
+            ContentState::Loaded | ContentState::Failed(_) => true,
+            _ => mail.text_wont_come(&key.account) || !m.header.fetchable || mail.download_failed(&m.header.id).is_some(),
+        };
+        return page.messages[n.saturating_sub(30)..].iter().all(here) && page.messages.iter().filter(|m| mail.turn_original(&m.header.id)).all(|m| message_ready(mail, html, key, m, &widths));
+    }
     (0..page.messages.len()).filter(|&i| mail.shows_in_full(page, i)).all(|i| message_ready(mail, html, key, &page.messages[i], &widths))
 }
 
@@ -2904,8 +2919,9 @@ fn page<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, summary: Option<&
         .child(text(subject.clone()).font(if subject.chars().count() > 90 || (short && subject.chars().count() > 40) { reading::TITLE_NARROW } else { look.title }).color(i.text).wrap().max_lines(if short { 2 } else { 4 }).help(if short || subject.chars().count() > 160 { subject.clone() } else { String::new() }).selectable(true).role("heading").level(1).label(subject.clone()))
         // Nothing to say under the title (one account, one message): no line.
         .children((has_byline && !short).then_some(byline))
-        // A long conversation's gist, with its messages (gist.rs).
-        .children(page.filter(|_| !short).and_then(|p| crate::parts::gist::of(mail, p)).map(|g| crate::parts::gist::line(k, g)));
+        // A long conversation's gist, with its messages (gist.rs); in turns, its overview, every
+        // line whole.
+        .children(page.filter(|_| !short).and_then(|p| if mail.turns() { turns::overview(k, mail, &key.account, p) } else { crate::parts::gist::of(mail, p).map(|g| crate::parts::gist::line(k, g)) }));
     // A short window (split view, a laptop's half): the subject is one line in the action line
     // instead of a title block, so the message starts in the window's top third (74).
     let mut title = Some(title);
@@ -2934,6 +2950,11 @@ fn page<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, summary: Option<&
     // laid out unseen, so formatted mail prepares for its place.
     let ready = page_ready(mail, html, key, look);
     let outer = doc;
+    // A conversation between people: as turns (turns.rs).
+    if mail.turns() {
+        let doc = col().w_full().children(earlier_row::<S>(k, mail, key)).child(turns::messages::<S>(k, mail, html, key, page, look));
+        return outer.child(if ready || mail.reader_stepped() { doc } else { doc.opacity(0.0).a11y_hidden() });
+    }
     let mut doc = col().key("conversation-messages").w_full();
     // Folded messages sit between hairlines; an open message gets air and a hairline above.
     // Everything is keyed by message, a run of folded ones by its last, so the reader's scroll
@@ -2975,47 +2996,7 @@ fn page<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, summary: Option<&
         }
         None => doc,
     };
-    // A long conversation opened on its window: the earlier messages, a press away.
-    if let Some(n) = mail.earlier_hidden() {
-        // On their way: it says so, and a press doesn't ask again.
-        let fetching = mail.earlier_fetching();
-        let words = match (n, fetching) {
-            (1, false) => "1 earlier message".to_owned(),
-            (n, false) => format!("{} earlier messages", thousands(n)),
-            (1, true) => "Getting 1 earlier message…".to_owned(),
-            (n, true) => format!("Getting {} earlier messages…", thousands(n)),
-        };
-        let b = row()
-            .key("earlier")
-            .role("button")
-            .label(if fetching { words.clone() } else { format!("{words}, show them") })
-            .busy(fetching)
-            .w_full()
-            .h(44.0)
-            .px(INSET)
-            .gap(10.0)
-            .center_y()
-            .radius(10.0)
-            .focusable(true)
-            .focus_ring(2.0, 1.0, i.accent)
-            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-            .cursor(rune::Cursor::Pointer)
-            .child(icon(&glyphs::CHEVRON_UP, 11.0).color(i.faint).a11y_hidden())
-            .child(text(words).font(reading::FOLDED).color(i.muted).a11y_hidden())
-            .on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::EarlierMessages, tx))
-            // Scrolled up to it (the person reading upward, not the page at rest where it
-            // opened): the next 200 come by themselves, above, nothing moving.
-            .on_layout_tx({
-                let here = crate::mail::key_str(key);
-                move |s: &mut S, _r: [f32; 4], tx: &mut Tx| {
-                // Only this conversation's own scroll (the last one's can still be recorded).
-                let near_top = SCROLL.with_borrow(|v| v.as_ref().is_some_and(|(k, y, max, _)| *k == here && *max > 0.0 && *y < 400.0 && *y < *max - 1.0));
-                if near_top && SCROLLED_UP.get() {
-                    s.send(Event::EarlierMessages, tx);
-                }
-            }});
-        doc = doc.child(k.interactive(b));
-    }
+    doc = doc.children(earlier_row::<S>(k, mail, key));
     // While the composer is open here, it is the draft: the kept draft steps out of its way.
     let composing = matches!(mail.reply(), Reply::Open { thread } if thread == key);
     for (idx, m) in page.messages.iter().enumerate() {
@@ -3058,6 +3039,51 @@ fn page<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, summary: Option<&
     // A first open waits unseen for its formatting; a step shows what's here with the quiet
     // loading state for what isn't.
     outer.child(if ready || mail.reader_stepped() { doc } else { doc.opacity(0.0).a11y_hidden() })
+}
+
+/// A long conversation opened on its window: the earlier messages, a press away (and, scrolled
+/// up to, on their way by themselves).
+fn earlier_row<S: Host>(k: &Kit, mail: &Mail, key: &Key) -> Option<El> {
+    let i = theme::ink(k.dark);
+    let n = mail.earlier_hidden()?;
+    // On their way: it says so, and a press doesn't ask again.
+    let fetching = mail.earlier_fetching();
+    let words = match (n, fetching) {
+        (1, false) => "1 earlier message".to_owned(),
+        (n, false) => format!("{} earlier messages", thousands(n)),
+        (1, true) => "Getting 1 earlier message…".to_owned(),
+        (n, true) => format!("Getting {} earlier messages…", thousands(n)),
+    };
+    let b = row()
+        .key("earlier")
+        .role("button")
+        .label(if fetching { words.clone() } else { format!("{words}, show them") })
+        .busy(fetching)
+        .w_full()
+        .h(44.0)
+        .px(INSET)
+        .gap(10.0)
+        .center_y()
+        .radius(10.0)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, i.accent)
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+        .cursor(rune::Cursor::Pointer)
+        .child(icon(&glyphs::CHEVRON_UP, 11.0).color(i.faint).a11y_hidden())
+        .child(text(words).font(reading::FOLDED).color(i.muted).a11y_hidden())
+        .on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::EarlierMessages, tx))
+        // Scrolled up to it (the person reading upward, not the page at rest where it
+        // opened): the next 200 come by themselves, above, nothing moving.
+        .on_layout_tx({
+            let here = crate::mail::key_str(key);
+            move |s: &mut S, _r: [f32; 4], tx: &mut Tx| {
+            // Only this conversation's own scroll (the last one's can still be recorded).
+            let near_top = SCROLL.with_borrow(|v| v.as_ref().is_some_and(|(k, y, max, _)| *k == here && *max > 0.0 && *y < 400.0 && *y < *max - 1.0));
+            if near_top && SCROLLED_UP.get() {
+                s.send(Event::EarlierMessages, tx);
+            }
+        }});
+Some(k.interactive(b))
 }
 
 /// A message shown in full, straight on the page: no card, edge or corners of its own (Ryan,
@@ -3204,7 +3230,8 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
     let look = fit(look, pane);
     let summary = mail.summary(key);
     let facts = summary.map(|s| (s.facts.starred, s.facts.unread));
-    let version = (crate::mail::key_str(key), mail.revisions().reader, facts, theme::look(), look.measure.to_bits(), look.body.size.to_bits(), shield::revision(), mail.directory().revision, html.revision);
+    // (Turns: photos and people's pictures draw again as they decode.)
+    let version = (crate::mail::key_str(key), mail.revisions().reader, facts, theme::look(), look.measure.to_bits(), look.body.size.to_bits(), shield::revision(), mail.directory().revision, html.revision, (mail.files().photos_ready(), crate::mail::faces::revision()));
     // (The reader's own revision covers its page, its focus and what's unfolded.)
     let open = matches!(mail.reply(), Reply::Open { thread } if thread == key);
     let to = mail

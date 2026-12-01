@@ -162,11 +162,75 @@ pub fn arrived_at(own: &[String], primary: Option<&str>, delivery: &[String], to
     to.iter().chain(cc).filter_map(|v| mine(v)).next().or_else(|| delivery.iter().filter_map(|v| mine(v)).next())
 }
 pub fn email_of(v: &str) -> Option<String> {
-    if let Ok(m) = v.trim().parse::<Mailbox>() {
+    if let Some(m) = mailbox_of(v) {
         return Some(m.email.to_string().to_ascii_lowercase());
     }
     let bare = v.trim().trim_start_matches('<').trim_end_matches('>').trim();
     (bare.contains('@') && !bare.contains(char::is_whitespace)).then(|| bare.to_ascii_lowercase())
+}
+/// The mailbox in "Name <a@b>" or "a@b": what lettre reads, else the last angle-bracketed
+/// address and the name before it read whole, so a stored name with structure lettre's parser
+/// wants quoted ("Doe, Jo <jo@x.example>") is one mailbox and not none. A header written from
+/// this keeps the name, quoted or encoded as lettre writes it.
+fn mailbox_of(v: &str) -> Option<Mailbox> {
+    let v = v.trim();
+    // Two addresses apart at a comma, semicolon or line end are not one mailbox: taking the
+    // last would send to it and quietly drop the rest ("a@x.example, Bob <b@y.example>",
+    // pasted or from an agent). A name with an at sign but no separator is still one
+    // ("jo@home <jo@x.example>"). Quotes and angle brackets keep their commas.
+    if address_pieces(v) > 1 {
+        return None;
+    }
+    if let Ok(m) = v.parse::<Mailbox>() {
+        return Some(m);
+    }
+    let open = v.rfind('<')?;
+    let close = open + 1 + v[open + 1..].find('>')?;
+    let (name, address) = (v[..open].trim(), &v[open + 1..close]);
+    if v[..open].contains('<') || !v[close + 1..].trim().is_empty() || address.contains(char::is_whitespace) {
+        return None;
+    }
+    let name = name.strip_prefix('"').and_then(|n| n.strip_suffix('"')).unwrap_or(name);
+    Some(Mailbox::new((!name.is_empty()).then(|| name.to_owned()), address.parse().ok()?))
+}
+/// How many of an address field's top-level pieces (at commas, semicolons and line ends outside
+/// quotes and angle brackets) are addresses themselves.
+fn address_pieces(v: &str) -> usize {
+    let (mut n, mut start, mut quoted, mut angle, mut esc) = (0usize, 0usize, false, 0i32, false);
+    for (i, c) in v.char_indices() {
+        if std::mem::take(&mut esc) {
+            continue;
+        }
+        match c {
+            '\\' if quoted => esc = true,
+            '"' => quoted = !quoted,
+            '<' if !quoted => angle += 1,
+            '>' if !quoted => angle = (angle - 1).max(0),
+            ',' | ';' | '\n' | '\r' if !quoted && angle == 0 => {
+                n += usize::from(is_address(v[start..i].trim()));
+                start = i + c.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    n + usize::from(is_address(v[start..].trim()))
+}
+/// Whether a piece of a name is itself an address: a bare one, or "Name <a@b>".
+fn is_address(part: &str) -> bool {
+    let part = part.trim().trim_matches('"').trim();
+    if part.parse::<lettre::Address>().is_ok() {
+        return true;
+    }
+    let Some(open) = part.rfind('<') else { return false };
+    let Some(close) = part[open + 1..].find('>').map(|i| open + 1 + i) else { return false };
+    part[open + 1..close].trim().parse::<lettre::Address>().is_ok()
+}
+/// The address in the last angle brackets of `v`, whatever its name reads like.
+fn last_bracketed(v: &str) -> Option<String> {
+    let v = v.trim();
+    let open = v.rfind('<')?;
+    let close = open + 1 + v[open + 1..].find('>')?;
+    v[open + 1..close].trim().parse::<lettre::Address>().ok().map(|a| a.to_string().to_ascii_lowercase())
 }
 /// One recipient per address across To, Cc and Bcc (To first, then Cc, then Bcc), keeping the
 /// form with a name ("Alex Kim <alex@…>" over "alex@…") in the first place it appeared.
@@ -317,10 +381,14 @@ pub fn make_draft_at(a: &str, own: &[String], mode: Mode, o: Option<Origin>, off
         .collect::<std::collections::BTreeSet<_>>();
     let mut seen = mine.clone();
     let mut add = |v: &str, out: &mut Vec<String>| {
-        if let Some(e) = email_of(v)
-            && seen.insert(e)
+        let token = v.trim();
+        // A stored name that reads as several addresses can't be sent as one (freeze says so,
+        // visibly), but it stays in the draft: the person sees it instead of losing it.
+        let key = email_of(token).or_else(|| last_bracketed(token).map(|_| token.to_lowercase()));
+        if let Some(key) = key
+            && seen.insert(key)
         {
-            out.push(v.trim().into())
+            out.push(token.into())
         }
     };
     if mode != Mode::Forward {
@@ -510,7 +578,7 @@ pub fn freeze_draft_at(d: &Draft, name: &str, addr: &str, now_ms: i64, offset_s:
         .into_iter()
         .enumerate()
     {
-        if draft && v.iter().any(|s| s.parse::<Mailbox>().is_err()) {
+        if draft && v.iter().any(|s| mailbox_of(s).is_none()) {
             let text = v.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", ");
             if !text.is_empty() {
                 b = b.raw_header(HeaderValue::new(HeaderName::new_from_ascii_str(["To", "Cc", "Bcc"][i]), text));
@@ -518,7 +586,7 @@ pub fn freeze_draft_at(d: &Draft, name: &str, addr: &str, now_ms: i64, offset_s:
             continue;
         }
         for s in v {
-            let m = s.parse::<Mailbox>().ok()?;
+            let m = mailbox_of(s)?;
             let e = m.email.to_string();
             if !envelope.iter().any(|a: &String| a.eq_ignore_ascii_case(&e)) {
                 envelope.push(e);
@@ -550,10 +618,19 @@ pub fn freeze_draft_at(d: &Draft, name: &str, addr: &str, now_ms: i64, offset_s:
             } else {
                 format!("=?UTF-8?B?{}?=", base64::engine::general_purpose::STANDARD.encode(fname.as_bytes()))
             };
-            let rfc822 = f.mime.eq_ignore_ascii_case("message/rfc822")
-                && f.bytes.split(|c| *c == b'\n').all(|l| l.len() <= 998)
-                && !f.bytes.contains(&0);
             let base = f.mime.split(';').next().unwrap_or("application/octet-stream").trim();
+            // A copy of the person's own sent mail keeps the Bcc they blind-copied on it; the
+            // original embedded here must not (RFC 5322 3.6.3), however it was attached: by
+            // message/rfc822 or message/global, or by its .eml name when a received part was
+            // labelled something else (an octet-stream, or sniffed as text). Only the part's
+            // bytes change: the file on disk is still the original's.
+            let message = base.eq_ignore_ascii_case("message/rfc822")
+                || base.eq_ignore_ascii_case("message/global")
+                || f.name.trim_end().to_ascii_lowercase().ends_with(".eml");
+            let bytes = if message { without_bcc(&f.bytes, 1) } else { f.bytes.clone() };
+            let rfc822 = f.mime.eq_ignore_ascii_case("message/rfc822")
+                && bytes.split(|c| *c == b'\n').all(|l| l.len() <= 998)
+                && !bytes.contains(&0);
             // Round 12: an iMIP part keeps its method (RFC 6047: "text/calendar; method=REPLY"
             // is what makes a calendar apply an answer); every other parameter is dropped.
             let method = if base.eq_ignore_ascii_case("text/calendar") {
@@ -568,10 +645,10 @@ pub fn freeze_draft_at(d: &Draft, name: &str, addr: &str, now_ms: i64, offset_s:
                 .header(ContentDisposition::attachment(&fname));
             let part = if rfc822 {
                 // A forwarded message goes as it is (RFC 2046: never base64).
-                let enc8 = if f.bytes.is_ascii() { ContentTransferEncoding::SevenBit } else { ContentTransferEncoding::EightBit };
-                part.body(Body::dangerous_pre_encoded(f.bytes.clone(), enc8))
+                let enc8 = if bytes.is_ascii() { ContentTransferEncoding::SevenBit } else { ContentTransferEncoding::EightBit };
+                part.body(Body::dangerous_pre_encoded(bytes.clone(), enc8))
             } else {
-                part.header(ContentTransferEncoding::Base64).body(Body::new_with_encoding(f.bytes.clone(), ContentTransferEncoding::Base64).ok()?)
+                part.header(ContentTransferEncoding::Base64).body(Body::new_with_encoding(bytes.clone(), ContentTransferEncoding::Base64).ok()?)
             };
             mixed = mixed.singlepart(part);
         }
@@ -652,6 +729,428 @@ fn fold_addresses(raw: Vec<u8>) -> Vec<u8> {
     v.truncate(v.len() - 2);
     v.extend_from_slice(&raw[end..]);
     v
+}
+/// A forwarded original's bytes without its Bcc and Resent-Bcc fields (RFC 5322 3.6.3: the
+/// copy a recipient sees doesn't carry them). The header block of the message, and of every
+/// message/rfc822 part inside it, is walked; folded continuations go with their field, a
+/// Bcc-like line in a body or a text part stays, and every other byte stays as it was, so a
+/// signature over the body still verifies. A Bcc more than 32 levels deep stays: the honest
+/// limit, about sixteen forwards inside each other (a forward is two levels, its multipart and
+/// the message in it), so a stranger's message nested a hundred thousand deep can't recurse the
+/// stack away.
+fn without_bcc(v: &[u8], depth: u32) -> Vec<u8> {
+    let (head, body) = head_and_body(v);
+    let mut out = without_bcc_fields(head);
+    out.extend(inside(head, body, depth));
+    out
+}
+/// The deepest message or multipart level the walk follows.
+const BCC_WALK_DEPTH: u32 = 32;
+/// A message's header block, through its blank line, and its body. Only an empty line ends the
+/// headers: a line that starts with a space or tab, even one of nothing but spaces, folds a
+/// field onto it (RFC 5322 2.2.3); before any field, or after a line that isn't one, it continues
+/// nothing, and the block is read no further (the rest is left as it is). LF, CRLF and a bare CR
+/// (old Mac mail) end a line.
+fn head_and_body(v: &[u8]) -> (&[u8], &[u8]) {
+    let mut at = 0;
+    // Whether the line being continued is a field.
+    let mut field = false;
+    while at < v.len() {
+        let end = header_line_end(v, at);
+        let line = &v[at..end];
+        let content = line.strip_suffix(b"\n").unwrap_or(line);
+        let content = content.strip_suffix(b"\r").unwrap_or(content);
+        if content.is_empty() {
+            return v.split_at(end);
+        }
+        if matches!(line[0], b' ' | b'\t') {
+            if !field {
+                return v.split_at(at);
+            }
+        } else {
+            field = field_name(line).is_some();
+        }
+        at = end;
+    }
+    (v, &[])
+}
+/// The end of the next header line: LF, CRLF, or a bare CR.
+fn header_line_end(v: &[u8], at: usize) -> usize {
+    match v[at..].iter().position(|b| *b == b'\n' || *b == b'\r') {
+        Some(i) => at + i + 1 + usize::from(v[at + i] == b'\r' && v.get(at + i + 1) == Some(&b'\n')),
+        None => v.len(),
+    }
+}
+/// The end of the next line of a MIME body, where only LF ends one.
+fn line_end(v: &[u8], at: usize) -> usize {
+    v[at..].iter().position(|b| *b == b'\n').map_or(v.len(), |i| at + i + 1)
+}
+/// The header block without its Bcc and Resent-Bcc fields.
+fn without_bcc_fields(head: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(head.len());
+    let mut skip = false;
+    let mut at = 0;
+    while at < head.len() {
+        let end = header_line_end(head, at);
+        let line = &head[at..end];
+        if line.first().is_some_and(|b| *b == b' ' || *b == b'\t') {
+            if !skip {
+                out.extend_from_slice(line);
+            }
+        } else {
+            skip = field_name(line).is_some_and(|n| n.eq_ignore_ascii_case(b"bcc") || n.eq_ignore_ascii_case(b"resent-bcc"));
+            if !skip {
+                out.extend_from_slice(line);
+            }
+        }
+        at = end;
+    }
+    out
+}
+/// A header field's name: before its colon, with the space some mail leaves there taken off.
+fn field_name(line: &[u8]) -> Option<&[u8]> {
+    let colon = line.iter().position(|b| *b == b':')?;
+    let name = line[..colon].trim_ascii_end();
+    (!name.is_empty() && name.iter().all(u8::is_ascii_graphic)).then_some(name)
+}
+/// What a message's or part's body holds for the same walk: a message/rfc822 body is a message,
+/// a multipart body's parts have types of their own, and anything else is left alone.
+fn inside(head: &[u8], body: &[u8], depth: u32) -> Vec<u8> {
+    if depth >= BCC_WALK_DEPTH {
+        return body.to_vec();
+    }
+    let Some((kind, boundary)) = content_type(head) else { return body.to_vec() };
+    if kind.eq_ignore_ascii_case("message/rfc822") || kind.eq_ignore_ascii_case("message/global") {
+        return nested(head, body, depth);
+    }
+    if !kind.starts_with("multipart/") {
+        return body.to_vec();
+    }
+    match boundary {
+        Some(b) => multipart(body, &b, kind.eq_ignore_ascii_case("multipart/digest"), depth + 1),
+        None => body.to_vec(),
+    }
+}
+/// A nested message's bytes, when its part leaves them as a message (RFC 2046: message/rfc822
+/// is 7bit, 8bit or binary; a part that says otherwise is encoded, and not a header block).
+fn nested(head: &[u8], body: &[u8], depth: u32) -> Vec<u8> {
+    if depth >= BCC_WALK_DEPTH {
+        return body.to_vec();
+    }
+    // No Content-Transfer-Encoding leaves the message standing as it is (RFC 2046); a value
+    // that reads as anything but 7bit, 8bit or binary is encoded, and left alone.
+    let identity = field_count(head, b"content-transfer-encoding") <= 1 && match field_value(head, b"content-transfer-encoding") {
+        None => true,
+        Some(v) => mime_token(&v, 0).is_some_and(|(t, _)| t.eq_ignore_ascii_case(b"7bit") || t.eq_ignore_ascii_case(b"8bit") || t.eq_ignore_ascii_case(b"binary")),
+    };
+    if identity { without_bcc(body, depth + 1) } else { body.to_vec() }
+}
+/// A header block's Content-Type: the media type, lowercased, and its boundary parameter, read
+/// as RFC 2045 writes them: tokens with folding white space and comments skipped (nested, with
+/// quoted pairs), parameters split at semicolons outside quotes and comments, values as tokens
+/// or quoted strings, and RFC 2231's boundary* and boundary*N forms.
+fn content_type(head: &[u8]) -> Option<(String, Option<Vec<u8>>)> {
+    // Two Content-Type fields are read differently by different readers (the first, the last): a
+    // part that has them is left alone.
+    if field_count(head, b"content-type") > 1 {
+        return None;
+    }
+    let value = field_value(head, b"content-type")?;
+    let (major, at) = mime_token(&value, 0)?;
+    let at = mime_space(&value, at);
+    if value.get(at) != Some(&b'/') {
+        return None;
+    }
+    let (minor, at) = mime_token(&value, at + 1)?;
+    // After the subtype, only white space and comments, then a semicolon or the end: anything else
+    // ("multipart/mixed boundary=m") is no type a MIME reader takes, and the part is left alone.
+    let at = mime_space(&value, at);
+    if at < value.len() && value[at] != b';' {
+        return None;
+    }
+    let kind = format!("{}/{}", String::from_utf8_lossy(&major).to_ascii_lowercase(), String::from_utf8_lossy(&minor).to_ascii_lowercase());
+    let mut params: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    for seg in mime_segments(&value[at..]) {
+        // A segment of nothing but white space and comments says nothing; one that isn't a
+        // parameter that can be read makes a type readers read differently: left alone.
+        if mime_space(seg, 0) < seg.len() {
+            params.push(mime_param(seg)?);
+        }
+    }
+    Some((kind, mime_boundary(&params).filter(|b| !b.is_empty())))
+}
+/// Folding white space and comments, skipped where they may stand: comments are nested and may
+/// hold quoted pairs; both are skipped outside quoted strings only.
+fn mime_space(v: &[u8], mut at: usize) -> usize {
+    loop {
+        while at < v.len() && matches!(v[at], b' ' | b'\t' | b'\r' | b'\n') {
+            at += 1;
+        }
+        if v.get(at) == Some(&b'(') {
+            at = comment_end(v, at);
+            continue;
+        }
+        return at;
+    }
+}
+/// The end of the comment starting at the parenthesis: past its closing one, or the end when it
+/// never closes; quoted pairs inside it are skipped.
+fn comment_end(v: &[u8], at: usize) -> usize {
+    let mut at = at + 1;
+    let mut depth = 1;
+    while at < v.len() && depth > 0 {
+        match v[at] {
+            b'\\' => at = (at + 2).min(v.len()),
+            b'(' => {
+                depth += 1;
+                at += 1;
+            }
+            b')' => {
+                depth -= 1;
+                at += 1;
+            }
+            _ => at += 1,
+        }
+    }
+    at
+}
+/// An RFC 2045 token: white space, tspecials and controls end it.
+fn mime_token(v: &[u8], at: usize) -> Option<(Vec<u8>, usize)> {
+    let start = mime_space(v, at);
+    let mut end = start;
+    while end < v.len() && v[end].is_ascii_graphic() && !matches!(v[end], b'(' | b')' | b'<' | b'>' | b'@' | b',' | b';' | b':' | b'\\' | b'"' | b'/' | b'[' | b']' | b'?' | b'=') {
+        end += 1;
+    }
+    (end > start).then(|| (v[start..end].to_vec(), end))
+}
+/// A quoted string, its quoted pairs unescaped.
+fn mime_quoted(v: &[u8], at: usize) -> Option<(Vec<u8>, usize)> {
+    if v.get(at) != Some(&b'"') {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut at = at + 1;
+    while at < v.len() {
+        match v[at] {
+            b'\\' if at + 1 < v.len() => {
+                out.push(v[at + 1]);
+                at += 2;
+            }
+            b'"' => return Some((out, at + 1)),
+            c => {
+                out.push(c);
+                at += 1;
+            }
+        }
+    }
+    None
+}
+/// The parameter segments of a Content-Type value, split at semicolons outside quotes and
+/// comments.
+fn mime_segments(v: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut at = 0;
+    while at < v.len() {
+        match v[at] {
+            b'(' => at = comment_end(v, at),
+            b'"' => at = quoted_end(v, at),
+            b';' => {
+                out.push(&v[start..at]);
+                start = at + 1;
+                at += 1;
+            }
+            _ => at += 1,
+        }
+    }
+    out.push(&v[start..]);
+    out
+}
+/// The end of the quoted string starting at the quote.
+fn quoted_end(v: &[u8], at: usize) -> usize {
+    let mut at = at + 1;
+    while at < v.len() {
+        match v[at] {
+            b'\\' => at = (at + 2).min(v.len()),
+            b'"' => return at + 1,
+            _ => at += 1,
+        }
+    }
+    v.len()
+}
+/// One attribute=value parameter. Comments and white space may stand around it and its equals
+/// sign; anything else after the value, or a missing value, is no parameter, so a boundary is never
+/// read out of a malformed one.
+fn mime_param(seg: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let (name, at) = mime_token(seg, 0)?;
+    let at = mime_space(seg, at);
+    if seg.get(at) != Some(&b'=') {
+        return None;
+    }
+    let at = mime_space(seg, at + 1);
+    let (value, end) = if seg.get(at) == Some(&b'"') { mime_quoted(seg, at)? } else { mime_token(seg, at)? };
+    (mime_space(seg, end) == seg.len()).then_some((name, value))
+}
+/// The boundary parameter's value: plain, or RFC 2231's boundary* and boundary*0, boundary*1 ...
+/// forms, percent-decoded.
+fn mime_boundary(params: &[(Vec<u8>, Vec<u8>)]) -> Option<Vec<u8>> {
+    let (mut plain, mut extended) = (None, None);
+    let mut parts: Vec<(u32, Vec<u8>)> = Vec::new();
+    for (name, value) in params {
+        let name = name.to_ascii_lowercase();
+        let name = name.as_slice();
+        if name == b"boundary" {
+            plain.get_or_insert_with(|| value.clone());
+        } else if name == b"boundary*" {
+            extended.get_or_insert_with(|| rfc2231(value, true));
+        } else if let Some(rest) = name.strip_prefix(b"boundary*") {
+            let (digits, encoded) = match rest.strip_suffix(b"*") {
+                Some(d) => (d, true),
+                None => (rest, false),
+            };
+            if let Some(n) = std::str::from_utf8(digits).ok().and_then(|d| d.parse().ok()) {
+                let v = if encoded { rfc2231(value, n == 0) } else { value.clone() };
+                parts.push((n, v));
+            }
+        }
+    }
+    if let Some(v) = extended {
+        return Some(v);
+    }
+    if !parts.is_empty() {
+        parts.sort_by_key(|p| p.0);
+        return Some(parts.into_iter().flat_map(|(_, v)| v).collect());
+    }
+    plain
+}
+/// An RFC 2231 extended value: an optional charset'language' prefix, then percent-encoded bytes.
+fn rfc2231(value: &[u8], prefixed: bool) -> Vec<u8> {
+    let value = if prefixed { strip_charset(value) } else { value };
+    percent_decode(value)
+}
+fn strip_charset(v: &[u8]) -> &[u8] {
+    let mut seen = 0;
+    for (i, b) in v.iter().enumerate() {
+        if *b == b'\'' {
+            seen += 1;
+            if seen == 2 {
+                return &v[i + 1..];
+            }
+        }
+    }
+    v
+}
+fn percent_decode(v: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(v.len());
+    let mut at = 0;
+    while at < v.len() {
+        if v[at] == b'%' && at + 2 < v.len()
+            && let (Some(h), Some(l)) = (hex_digit(v[at + 1]), hex_digit(v[at + 2]))
+        {
+            out.push(h << 4 | l);
+            at += 3;
+            continue;
+        }
+        out.push(v[at]);
+        at += 1;
+    }
+    out
+}
+fn hex_digit(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+/// How many fields with this name a header block has.
+fn field_count(head: &[u8], name: &[u8]) -> usize {
+    let mut n = 0;
+    let mut at = 0;
+    while at < head.len() {
+        let end = header_line_end(head, at);
+        let line = &head[at..end];
+        if !line.first().is_some_and(|b| *b == b' ' || *b == b'\t')
+            && let Some(colon) = line.iter().position(|b| *b == b':')
+            && line[..colon].trim_ascii_end().eq_ignore_ascii_case(name)
+        {
+            n += 1;
+        }
+        at = end;
+    }
+    n
+}
+/// A header block's first field with this name, its continuations joined by a space.
+fn field_value(head: &[u8], name: &[u8]) -> Option<Vec<u8>> {
+    let mut out: Option<Vec<u8>> = None;
+    let mut ours = false;
+    let mut at = 0;
+    while at < head.len() {
+        let end = header_line_end(head, at);
+        let line = &head[at..end];
+        if line.first().is_some_and(|b| *b == b' ' || *b == b'\t') {
+            if ours && let Some(v) = out.as_mut() {
+                v.push(b' ');
+                v.extend_from_slice(line.trim_ascii());
+            }
+        } else if let Some(colon) = line.iter().position(|b| *b == b':') {
+            ours = line[..colon].trim_ascii_end().eq_ignore_ascii_case(name);
+            if ours && out.is_none() {
+                out = Some(line[colon + 1..].trim_ascii().to_vec());
+            }
+        } else {
+            ours = false;
+        }
+        at = end;
+    }
+    out
+}
+/// A multipart body's parts, each walked as its own type asks; the boundary lines and every
+/// byte around them stay as they were. A digest's part with no Content-Type of its own is a message
+/// (RFC 2046 5.1.5), so its Bcc goes too; one whose Content-Type can't be read is not (RFC 2045
+/// 5.2: plain text), and is left alone.
+fn multipart(body: &[u8], boundary: &[u8], digest: bool, depth: u32) -> Vec<u8> {
+    let mut delims: Vec<(usize, usize, bool)> = vec![];
+    let mut at = 0;
+    while at < body.len() {
+        let end = line_end(body, at);
+        if let Some(close) = delimiter(&body[at..end], boundary) {
+            delims.push((at, end, close));
+        }
+        at = end;
+    }
+    let Some(&(first, _, _)) = delims.first() else { return body.to_vec() };
+    let mut out = body[..first].to_vec();
+    for (i, &(start, end, close)) in delims.iter().enumerate() {
+        out.extend_from_slice(&body[start..end]);
+        if close {
+            out.extend_from_slice(&body[end..]);
+            return out;
+        }
+        let next = delims.get(i + 1).map_or(body.len(), |d| d.0);
+        let (head, rest) = head_and_body(&body[end..next]);
+        out.extend_from_slice(head);
+        if digest && field_value(head, b"content-type").is_none() {
+            out.extend(nested(head, rest, depth));
+        } else {
+            out.extend(inside(head, rest, depth));
+        }
+    }
+    out
+}
+/// Whether a line is this boundary ("--b") or its close ("--b--"), with the spaces and tabs mail
+/// leaves after it (RFC 2046's transport padding); anything else after it, a stray CR included,
+/// makes it no delimiter.
+fn delimiter(line: &[u8], boundary: &[u8]) -> Option<bool> {
+    let line = line.strip_suffix(b"\n").unwrap_or(line);
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    let rest = line.strip_prefix(b"--")?.strip_prefix(boundary)?;
+    let (close, padding) = match rest.strip_prefix(b"--") {
+        Some(padding) => (true, padding),
+        None => (false, rest),
+    };
+    padding.iter().all(|b| *b == b' ' || *b == b'\t').then_some(close)
 }
 pub fn smtp_bytes(raw: &[u8]) -> Option<Vec<u8>> {
     let end = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
@@ -943,6 +1442,103 @@ mod tests {
         assert!(!is_reply_subject("Fwd: x"));
         assert!(!is_reply_subject("Review notes"));
         assert!(!is_reply_subject("Budget"));
+    }
+
+    #[test]
+    fn a_display_name_with_a_comma_is_still_one_recipient() {
+        assert_eq!(email_of("Doe, Jo <jo@x.example>").as_deref(), Some("jo@x.example"));
+        let d = draft(
+            Mode::ReplyAll,
+            origin("Doe, Jo <ana@x.example>", &["me@here.example", "Doe, Jo <jo@x.example>"], &["Doe, Jo <cc@x.example>"]),
+        );
+        assert_eq!(d.fields.to, ["Doe, Jo <ana@x.example>", "Doe, Jo <jo@x.example>"]);
+        assert_eq!(d.fields.cc, ["Doe, Jo <cc@x.example>"]);
+        // It sends: the name is encoded (RFC 2047) rather than the field refused.
+        let Some(frozen) = freeze_at(&d, "Me", "me@here.example", 0, 0, &[]) else { panic!("not frozen") };
+        let Ok(raw) = String::from_utf8(frozen.raw) else { panic!("not utf-8") };
+        assert!(raw.contains("<ana@x.example>") && raw.contains("<jo@x.example>") && raw.contains("<cc@x.example>"), "{raw}");
+    }
+
+    #[test]
+    fn an_attached_original_loses_its_bcc_fields_and_nothing_else() {
+        let original = concat!(
+            "From: a@x.example\r\n",
+            "Bcc: carol@x.example,\r\n dave@x.example\r\n",
+            "Subject: x\nTo: b@x.example\r\n",
+            "mime-version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"m\"\r\n",
+            "\r\npreamble\r\n--m\r\n",
+            "Content-Type: text/plain\r\n\r\nBcc: keep@x.example\r\n",
+            "--m\r\nContent-Type: message/rfc822\r\n\r\n",
+            "From: c@x.example\r\nresent-bcc : eve@x.example\r\nSubject: inner\r\n",
+            "\r\ninner body Bcc: no@x.example\r\n",
+            "--m\r\nContent-Type: message/global\r\n\r\n",
+            "From: g@x.example\r\nBcc: grace@x.example\r\nSubject: global\r\n",
+            "\r\nun autre\r\n--m--\r\nepilogue\r\n",
+        );
+        let want = concat!(
+            "From: a@x.example\r\n",
+            "Subject: x\nTo: b@x.example\r\n",
+            "mime-version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"m\"\r\n",
+            "\r\npreamble\r\n--m\r\n",
+            "Content-Type: text/plain\r\n\r\nBcc: keep@x.example\r\n",
+            "--m\r\nContent-Type: message/rfc822\r\n\r\n",
+            "From: c@x.example\r\nSubject: inner\r\n",
+            "\r\ninner body Bcc: no@x.example\r\n",
+            "--m\r\nContent-Type: message/global\r\n\r\n",
+            "From: g@x.example\r\nSubject: global\r\n",
+            "\r\nun autre\r\n--m--\r\nepilogue\r\n",
+        );
+        assert_eq!(without_bcc(original.as_bytes(), 1), want.as_bytes());
+    }
+
+    #[test]
+    fn a_digest_part_with_no_type_of_its_own_is_a_message() {
+        let original = concat!(
+            "Content-Type: multipart/digest; boundary=d\r\n\r\n",
+            "--d\r\n\r\nFrom: a@x.example\r\nBcc: carol@x.example\r\n\r\nhi\r\n--d--\r\n",
+        );
+        let want = concat!(
+            "Content-Type: multipart/digest; boundary=d\r\n\r\n",
+            "--d\r\n\r\nFrom: a@x.example\r\n\r\nhi\r\n--d--\r\n",
+        );
+        assert_eq!(without_bcc(original.as_bytes(), 1), want.as_bytes());
+    }
+
+    #[test]
+    fn a_token_with_two_addresses_is_not_one_mailbox() {
+        for v in [
+            "a@x.example, Bob <b@y.example>",
+            "a@x.example; Bob <b@y.example>",
+            "a@x.example\nBob <b@y.example>",
+            "a@x.example\rBob <b@y.example>",
+            "\"a@x.example\", Bob <b@y.example>",
+            "Bob <b@y.example>, carol@z.example",
+            "Bob <b@y.example>; carol@z.example",
+            "Bob <b@y.example>\ncarol@z.example",
+        ] {
+            assert_eq!(email_of(v), None, "{v}");
+        }
+        for v in ["jo@home <jo@x.example>", "alice@foo.com via Groups <g@x.example>", "Doe, Jo <jo@x.example>"] {
+            assert!(email_of(v).is_some(), "{v}");
+        }
+    }
+
+    #[test]
+    fn a_stored_sender_that_reads_as_two_addresses_stays_in_the_draft() {
+        let d = draft(Mode::Reply, origin("a@x.example, Bob <b@y.example>", &["me@here.example"], &[]));
+        assert_eq!(d.fields.to, ["a@x.example, Bob <b@y.example>"]);
+        // It cannot be sent as one mailbox: Send refuses visibly instead of losing Bob.
+        assert!(freeze_at(&d, "Me", "me@here.example", 0, 0, &[]).is_none());
+    }
+
+    #[test]
+    fn a_whitespace_line_does_not_end_the_headers_and_a_bare_cr_ends_a_line() {
+        let spaced = "From: a@x.example\r\nSubject: s\r\n \r\nBcc: carol@x.example\r\n\r\nbody Bcc: keep\r\n";
+        let want = "From: a@x.example\r\nSubject: s\r\n \r\n\r\nbody Bcc: keep\r\n";
+        assert_eq!(without_bcc(spaced.as_bytes(), 1), want.as_bytes());
+        let cr = "From: a@x.example\rBcc: carol@x.example\rSubject: s\r\rbody Bcc: keep\r";
+        let want = "From: a@x.example\rSubject: s\r\rbody Bcc: keep\r";
+        assert_eq!(without_bcc(cr.as_bytes(), 1), want.as_bytes());
     }
 }
 

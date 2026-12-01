@@ -48,6 +48,7 @@ pub use fonts::WebFace;
 pub use worker::{add_font, set_fonts};
 pub use net::{FetchedAsset, InlinePart, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, MAX_MESSAGE_PIXELS, RemoteContentPolicy, RemoteFetcher, image_size, image_too_large};
 pub use preprocess::{EmailAppearance, ExportHeader, ExportOptions, export_message, export_sanitized_html};
+pub use inbox_domain::url_key;
 
 /// Default maximum HTML input size (8 MiB, matching adapters-design.md section 11).
 pub const DEFAULT_MAX_HTML_BYTES: usize = 8 * 1024 * 1024;
@@ -88,6 +89,18 @@ pub enum SurfaceMode {
     LightPaperCard,
 }
 
+/// The app's verdict on one picture of a message, from the attributes its tag gives it (its
+/// `src` decoded once and trimmed, then its width, height and style): whether the app's rules
+/// call it a tracker, and the service that serves its address when the address has a host.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Verdict {
+    pub tracker: bool,
+    pub service: Option<String>,
+}
+
+/// The app's rule for one picture (`mail/trackers.rs`), asked by the pass.
+pub type PictureVerdict = dyn Fn(&str, &str, &str, &str) -> Verdict + Send + Sync;
+
 /// Input options for preparing one HTML message.
 #[derive(Clone)]
 pub struct PrepareOptions {
@@ -107,6 +120,10 @@ pub struct PrepareOptions {
     /// fetcher keep their reserved placeholder box (no layout jump) rather than degrading to
     /// broken-image alt text.
     pub images_pending: bool,
+    /// The app's verdict on each of the mail's pictures (`mail/trackers.rs`): one it names a
+    /// tracker is never handed to the downloader, the mail's images shown or not. None keeps the
+    /// pass's own rule, a picture 2 px small or hidden outright.
+    pub picture_verdict: Option<Arc<PictureVerdict>>,
     /// Maximum accepted HTML byte length (defaults to 8 MiB).
     pub max_html_bytes: usize,
     /// Mail that sets text colours or fonts but paints no backgrounds is shown as unstyled: on the
@@ -150,6 +167,7 @@ impl Default for PrepareOptions {
             base_style: BaseStyle::light(),
             remote_content: RemoteContentPolicy::Blocked,
             images_pending: false,
+            picture_verdict: None,
             max_html_bytes: DEFAULT_MAX_HTML_BYTES,
             follow_theme_ink: false,
             white_as_page: false,
@@ -159,6 +177,24 @@ impl Default for PrepareOptions {
             first_screen_pt: None,
         }
     }
+}
+
+/// The tracking pictures a message's HTML carries, and the links it writes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Trackers {
+    /// Their addresses' keys (`inbox_domain::url_key`), each once, in the order found.
+    pub pictures: Vec<String>,
+    /// The registrable domains that serve them, each once.
+    pub services: Vec<String>,
+    /// Every `<a href>`'s address, entities decoded once, in the order found.
+    pub links: Vec<String>,
+}
+
+/// The trackers in a message's HTML, read by the same pass that builds Show's list (the app's
+/// verdict asked of every picture's decoded attributes, no document made).
+pub fn trackers(html: &str, verdict: &PictureVerdict) -> Trackers {
+    let pre = preprocess::preprocess_for_blitz(html, &|_| true, false, Some(verdict), false);
+    Trackers { pictures: pre.tracker_urls, services: pre.tracker_services, links: pre.link_hrefs }
 }
 
 /// Errors returned when preparing an HTML body fails before layout.
@@ -320,6 +356,10 @@ struct PreparedMeta {
     blocked_remote_urls: Vec<String>,
     /// What Show downloads (`PreparedHtml::picture_urls`).
     picture_urls: Vec<String>,
+    /// The pictures the pass found to be trackers, by key (`PreparedHtml::picture_trackers`).
+    picture_trackers: Vec<String>,
+    /// The services that serve them (`PreparedHtml::tracker_services`).
+    tracker_services: Vec<String>,
     remote_fetch_count: usize,
     cid_served_count: usize,
     data_served_count: usize,
@@ -759,13 +799,14 @@ impl WorkerState {
                     lap = Instant::now();
                 }
             };
-            // A remote picture is a placeholder unless the host can serve it.
+            // A remote picture is a placeholder unless the host can serve its address, as the
+            // parser writes it (the form Blitz asks for it in).
             let keep_out = |url: &str| match &options.remote_content {
                 RemoteContentPolicy::Blocked => true,
-                RemoteContentPolicy::Allowed(f) => !f.has(url),
+                RemoteContentPolicy::Allowed(f) => !f.has(&parsed(url)),
             };
             let degrade_missing = !block_remote && !options.images_pending;
-            let mut pre = preprocess::preprocess_for_blitz(&html_lossy, &keep_out, degrade_missing, !light_surface);
+            let mut pre = preprocess::preprocess_for_blitz(&html_lossy, &keep_out, degrade_missing, options.picture_verdict.as_deref(), !light_surface);
             if force_ink {
                 pre.html = preprocess::with_theme_ink(&pre.html, options.base_style.text_color, options.base_style.link_color);
             }
@@ -1071,26 +1112,26 @@ impl WorkerState {
                 }
             }
 
+            // The pictures the app's verdict found to be trackers, by their address's key: Show
+            // never has them, and nothing else is fetched for that address either.
             let trackers: HashSet<String> = pre.tracker_urls.iter().cloned().collect();
             // What Show may download: the pictures behind the placeholders and the backgrounds
             // the laid-out document has, as the URL parser writes them (Blitz asks for them that
             // way). Read from the document, not the source text: a URL in a comment or an
             // attribute Blitz never reads promised a style sheet (round 8's attacker).
-            let norm = |u: &str| blitz_traits::net::Url::parse(u.trim()).map(|u| u.to_string()).unwrap_or_else(|_| u.trim().to_owned());
+            let norm = |u: &str| parsed(u);
             let promised: HashSet<String> = pre.blocked_img_urls.iter().map(|u| norm(u)).chain(document_backgrounds(stored.doc.as_ref()).iter().map(|u| norm(u))).collect();
-            // A tracking pixel (declared 2 px or less, however it's styled) is never downloaded.
-            let tracking: HashSet<String> = pre.tracker_urls.iter().map(|u| norm(u)).collect();
             let mut blocked = pre.blocked_img_urls;
             blocked.extend(net.blocked_urls());
             let pictures: Vec<String> = {
                 let mut seen = HashSet::new();
-                blocked.iter().map(|u| norm(u)).filter(|u| promised.contains(u) && !tracking.contains(u) && guard::fetch_allowed(u) && seen.insert(u.clone())).collect()
+                blocked.iter().map(|u| norm(u)).filter(|u| promised.contains(u) && !inbox_domain::url_key(u).is_some_and(|k| trackers.contains(&k)) && guard::fetch_allowed(u) && seen.insert(u.clone())).collect()
             };
-            // What Show would bring that anyone would see: not tracking pixels or hidden
-            // pictures, nor fonts and stylesheets.
+            // What Show would bring that anyone would see: not the pictures it found to be
+            // trackers or hidden pictures, nor fonts and stylesheets.
             let not_seen = |u: &str| {
                 let path = u.split(['?', '#']).next().unwrap_or(u).to_ascii_lowercase();
-                trackers.contains(u) || [".woff", ".woff2", ".ttf", ".otf", ".eot", ".css"].iter().any(|e| path.ends_with(e)) || path.contains("fonts.googleapis.com")
+                inbox_domain::url_key(u).is_some_and(|k| trackers.contains(&k)) || [".woff", ".woff2", ".ttf", ".otf", ".eot", ".css"].iter().any(|e| path.ends_with(e)) || path.contains("fonts.googleapis.com")
             };
             let blocked_pictures = blocked.iter().filter(|u| preprocess::is_remote_url(u) && !not_seen(u)).collect::<HashSet<_>>().len();
             let design_on_page = design.is_some() && (white_dropped || cleared.white_boxes > 0);
@@ -1128,10 +1169,10 @@ impl WorkerState {
             let ground = ground::page_ground(&stored.doc, &painted, stored.backdrop_rgba);
             stage("ground");
 
-            (stored, (blocked, pictures), verdict, stats, (initial_tile, more_tiles, a11y_nodes), (overflow_pt, design, cleared, leading_blank_pt, blocked_pictures, design_on_page, ground))
+            (stored, (blocked, pictures, (pre.tracker_urls, pre.tracker_services)), verdict, stats, (initial_tile, more_tiles, a11y_nodes), (overflow_pt, design, cleared, leading_blank_pt, blocked_pictures, design_on_page, ground))
         }));
 
-        let (stored, (blocked_remote_urls, picture_urls), fallback_verdict, stats, (initial_tile, more_tiles, a11y_nodes), (overflow_pt, design_width_pt, cleared, leading_blank_pt, blocked_pictures, design_on_page, ground)) =
+        let (stored, (blocked_remote_urls, picture_urls, (picture_trackers, tracker_services)), fallback_verdict, stats, (initial_tile, more_tiles, a11y_nodes), (overflow_pt, design_width_pt, cleared, leading_blank_pt, blocked_pictures, design_on_page, ground)) =
             res.map_err(|_| PrepareError::EnginePanic)?;
         let doc_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let height_pt = stored.height_pt;
@@ -1151,6 +1192,8 @@ impl WorkerState {
             backdrop_rgba,
             blocked_remote_urls,
             picture_urls,
+            picture_trackers,
+            tracker_services,
             remote_fetch_count: net.remote_fetch_count(),
             cid_served_count: net.cid_served_count(),
             data_served_count: net.data_served_count(),
@@ -1254,6 +1297,8 @@ impl HtmlEngine {
             backdrop_rgba: meta.backdrop_rgba,
             blocked_remote_urls: meta.blocked_remote_urls,
             picture_urls: meta.picture_urls,
+            picture_trackers: meta.picture_trackers,
+            tracker_services: meta.tracker_services,
             remote_fetch_count: meta.remote_fetch_count,
             cid_served_count: meta.cid_served_count,
             data_served_count: meta.data_served_count,
@@ -1296,6 +1341,10 @@ pub struct PreparedHtml {
     blocked_remote_urls: Vec<String>,
     /// What Show downloads (`PreparedHtml::picture_urls`).
     picture_urls: Vec<String>,
+    /// The pictures the pass found to be trackers, by key (`PreparedHtml::picture_trackers`).
+    picture_trackers: Vec<String>,
+    /// The services that serve them (`PreparedHtml::tracker_services`).
+    tracker_services: Vec<String>,
     remote_fetch_count: usize,
     cid_served_count: usize,
     data_served_count: usize,
@@ -1382,6 +1431,18 @@ impl PreparedHtml {
     /// promised, and nothing else.
     pub fn picture_urls(&self) -> Vec<String> {
         self.picture_urls.clone()
+    }
+
+    /// The pictures the pass found to be trackers, by their address's key
+    /// (`inbox_domain::url_key`): never downloaded; on the desktop, a redirect to one is not
+    /// followed either.
+    pub fn picture_trackers(&self) -> &[String] {
+        &self.picture_trackers
+    }
+
+    /// The services that serve the message's tracking pictures, each once.
+    pub fn tracker_services(&self) -> &[String] {
+        &self.tracker_services
     }
 
     /// Number of remote fetches forwarded to the host RemoteFetcher (always 0 when blocked).
@@ -2010,6 +2071,12 @@ fn paint_marks(scene: &mut impl anyrender::PaintScene, marks: &[(Vec<Rect>, find
             }
         }
     }
+}
+
+/// An address as the URL parser writes it (Blitz asks for pictures that way): the text itself
+/// when the parser won't take it.
+fn parsed(url: &str) -> String {
+    blitz_traits::net::Url::parse(url.trim()).map(|u| u.to_string()).unwrap_or_else(|_| url.trim().to_owned())
 }
 
 /// The remote pictures the laid-out document's elements have as backgrounds (`background-image`

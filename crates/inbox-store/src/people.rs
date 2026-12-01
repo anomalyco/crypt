@@ -1,7 +1,7 @@
 //! Local autocomplete. Index distinct correspondents, not message bodies or FTS documents.
 use crate::{Error, Result, Store};
 use inbox_source as s;
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{OptionalExtension, Transaction, params, types::ValueRef};
 use std::collections::{BTreeMap, BTreeSet};
 pub use inbox_api::mail::PersonHit;
 /// Lowercase with accents taken off: "Zoë Ünal" and "zoe unal", "Weber" and "wéb", a
@@ -180,27 +180,6 @@ impl Store {
         let tx = self.db.unchecked_transaction()?;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS correspondent_sent(a TEXT,address TEXT,day INTEGER,n INTEGER NOT NULL,PRIMARY KEY(a,address,day),FOREIGN KEY(a,address) REFERENCES correspondent ON DELETE CASCADE) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS people_version(v INTEGER NOT NULL);")?;
-        if tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='correspondent')",
-            [],
-            |r| r.get::<_, bool>(0),
-        )? {
-            // Round 4: folded terms, written-to counts, the person's own addresses out. Rebuilt
-            // once from the mail here (correspondents only; seconds at 100,000 messages).
-            if tx.query_row("SELECT coalesce((SELECT max(v) FROM people_version),0)", [], |r| r.get::<_, i64>(0))? < 2 {
-                tx.execute_batch("DELETE FROM correspondent_term; DELETE FROM correspondent_sent; DELETE FROM correspondent; DROP INDEX IF EXISTS correspondent_rank; DROP INDEX IF EXISTS correspondent_match; DROP TABLE correspondent_term; DROP TABLE correspondent_sent; DROP TABLE correspondent;")?;
-                tx.commit()?;
-                return self.init_people();
-            }
-            tx.commit()?;
-            return Ok(());
-        }
-        tx.execute_batch("CREATE TABLE correspondent(a TEXT REFERENCES accounts(id) ON DELETE CASCADE,address TEXT,name TEXT NOT NULL,last_ms INTEGER NOT NULL,written INTEGER NOT NULL,PRIMARY KEY(a,address)) WITHOUT ROWID;
-    CREATE INDEX correspondent_rank ON correspondent(a,written DESC,last_ms DESC,address);
-    CREATE TABLE correspondent_term(a TEXT,address TEXT,term TEXT,PRIMARY KEY(a,address,term),FOREIGN KEY(a,address) REFERENCES correspondent ON DELETE CASCADE) WITHOUT ROWID;
-    CREATE INDEX correspondent_match ON correspondent_term(a,term,address);
-    CREATE TABLE IF NOT EXISTS correspondent_sent(a TEXT,address TEXT,day INTEGER,n INTEGER NOT NULL,PRIMARY KEY(a,address,day),FOREIGN KEY(a,address) REFERENCES correspondent ON DELETE CASCADE) WITHOUT ROWID;
-    DELETE FROM people_version; INSERT INTO people_version VALUES(2);")?;
         let aliases = if tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='send_as')",
             [],
@@ -210,9 +189,85 @@ impl Store {
         } else {
             ""
         };
+        // A message that went: the person's own address in From, an alias, or placed in Sent;
+        // and not a draft, which wins over Sent.
+        let wrote = format!("((coalesce(ac.endpoint=e.endpoint COLLATE NOCASE,0){aliases}) OR EXISTS(SELECT 1 FROM memberships m JOIN collections c ON(c.a,c.id)=(m.a,m.box) WHERE(m.a,m.entry)=(e.a,e.id) AND c.role='sent')) AND NOT EXISTS(SELECT 1 FROM memberships m JOIN collections c ON(c.a,c.id)=(m.a,m.box) WHERE(m.a,m.entry)=(e.a,e.id) AND c.role='drafts')");
+        if tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='correspondent')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )? {
+            let version = tx.query_row("SELECT coalesce((SELECT max(v) FROM people_version),0)", [], |r| r.get::<_, i64>(0))?;
+            // Round 4: folded terms, written-to counts, the person's own addresses out. Rebuilt
+            // once from the mail here (correspondents only; seconds at 100,000 messages).
+            if version < 2 {
+                tx.execute_batch("DELETE FROM correspondent_term; DELETE FROM correspondent_sent; DELETE FROM correspondent; DROP INDEX IF EXISTS correspondent_rank; DROP INDEX IF EXISTS correspondent_match; DROP TABLE correspondent_term; DROP TABLE correspondent_sent; DROP TABLE correspondent;")?;
+                tx.commit()?;
+                return self.init_people();
+            }
+            // A draft is never a message that went. Clear a row a draft alone marked written, and
+            // only when every writing it remembers is one of those drafts' days: a real send whose
+            // message is gone on another day, or a Bcc'd one (kept with the message), keeps it. A
+            // real send on a draft's own day whose message is gone cannot be told from the draft,
+            // so it is cleared. Candidates are only the draft recipients.
+            if version < 3 {
+                let drafts = "SELECT DISTINCT e.a,lower(r.endpoint) FROM entries e JOIN recipients r ON (r.a,r.entry)=(e.a,e.id) JOIN memberships m ON (m.a,m.entry)=(e.a,e.id) JOIN collections c ON (c.a,c.id)=(m.a,m.box) WHERE r.endpoint IS NOT NULL AND c.role='drafts'";
+                let days = "SELECT DISTINCT e.a,lower(r.endpoint),e.date_ms/86400000 - (e.date_ms % 86400000 < 0) FROM entries e JOIN recipients r ON (r.a,r.entry)=(e.a,e.id) JOIN memberships m ON (m.a,m.entry)=(e.a,e.id) JOIN collections c ON (c.a,c.id)=(m.a,m.box) WHERE r.endpoint IS NOT NULL AND c.role='drafts'";
+                let went = format!("SELECT DISTINCT e.a,lower(r.endpoint) FROM entries e JOIN recipients r ON (r.a,r.entry)=(e.a,e.id) JOIN accounts ac ON ac.id=e.a WHERE r.endpoint IS NOT NULL AND {wrote}");
+                tx.execute_batch("DROP TABLE IF EXISTS draft_recipient; DROP TABLE IF EXISTS draft_day; DROP TABLE IF EXISTS went_recipient;
+    CREATE TEMP TABLE draft_recipient(a TEXT,address TEXT,PRIMARY KEY(a,address)) WITHOUT ROWID;
+    CREATE TEMP TABLE draft_day(a TEXT,address TEXT,day INTEGER,PRIMARY KEY(a,address,day)) WITHOUT ROWID;
+    CREATE TEMP TABLE went_recipient(a TEXT,address TEXT,PRIMARY KEY(a,address)) WITHOUT ROWID;")?;
+                tx.execute(&format!("INSERT INTO draft_recipient {drafts}"), [])?;
+                tx.execute(&format!("INSERT INTO draft_day {days}"), [])?;
+                tx.execute(&format!("INSERT INTO went_recipient {went} AND (e.a,lower(r.endpoint)) IN (SELECT a,address FROM draft_recipient)"), [])?;
+                // A Bcc is not in recipients: the message's kept Bcc and the accepted submission
+                // say who it reached.
+                if tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('compose_headers') WHERE name='bcc')", [], |r| r.get::<_, bool>(0))? {
+                    let mut bcc = tx.prepare("SELECT h.a,h.bcc FROM compose_headers h WHERE h.bcc IS NOT NULL AND EXISTS(SELECT 1 FROM memberships m JOIN collections c ON (c.a,c.id)=(m.a,m.box) WHERE (m.a,m.entry)=(h.a,h.entry) AND c.role='sent') AND NOT EXISTS(SELECT 1 FROM memberships m JOIN collections c ON (c.a,c.id)=(m.a,m.box) WHERE (m.a,m.entry)=(h.a,h.entry) AND c.role='drafts')")?;
+                    let mut rows = bcc.query([])?;
+                    while let Some(r) = rows.next()? {
+                        let (Some(a), Some(raw)) = (text(r.get_ref(0)?), text(r.get_ref(1)?)) else { continue };
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                            for value in json_strings(&v) {
+                                mark_went(&tx, &a, &value)?;
+                            }
+                        }
+                    }
+                }
+                if tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='submission')", [], |r| r.get::<_, bool>(0))? {
+                    let mut bcc = tx.prepare("SELECT s.a,s.draft FROM submission s WHERE s.state='accepted'")?;
+                    let mut rows = bcc.query([])?;
+                    while let Some(r) = rows.next()? {
+                        let (Some(a), Some(raw)) = (text(r.get_ref(0)?), text(r.get_ref(1)?)) else { continue };
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
+                            && let Some(bcc) = v.pointer("/fields/bcc")
+                        {
+                            for value in json_strings(bcc) {
+                                mark_went(&tx, &a, &value)?;
+                            }
+                        }
+                    }
+                }
+                tx.execute("DELETE FROM draft_recipient WHERE (a,address) IN (SELECT a,address FROM went_recipient)", [])?;
+                tx.execute("DELETE FROM draft_recipient WHERE (a,address) NOT IN (SELECT a,address FROM correspondent_sent)", [])?;
+                tx.execute("DELETE FROM draft_recipient WHERE EXISTS (SELECT 1 FROM correspondent_sent s WHERE s.a=draft_recipient.a AND s.address=draft_recipient.address AND NOT EXISTS (SELECT 1 FROM draft_day d WHERE d.a=s.a AND d.address=s.address AND d.day=s.day))", [])?;
+                tx.execute("UPDATE correspondent SET written=0 WHERE (a,address) IN (SELECT a,address FROM draft_recipient)", [])?;
+                tx.execute("DELETE FROM correspondent_sent WHERE (a,address) IN (SELECT a,address FROM draft_recipient)", [])?;
+                tx.execute_batch("DROP TABLE draft_recipient; DROP TABLE draft_day; DROP TABLE went_recipient; DELETE FROM people_version; INSERT INTO people_version VALUES(3);")?;
+            }
+            tx.commit()?;
+            return Ok(());
+        }
+        tx.execute_batch("CREATE TABLE correspondent(a TEXT REFERENCES accounts(id) ON DELETE CASCADE,address TEXT,name TEXT NOT NULL,last_ms INTEGER NOT NULL,written INTEGER NOT NULL,PRIMARY KEY(a,address)) WITHOUT ROWID;
+    CREATE INDEX correspondent_rank ON correspondent(a,written DESC,last_ms DESC,address);
+    CREATE TABLE correspondent_term(a TEXT,address TEXT,term TEXT,PRIMARY KEY(a,address,term),FOREIGN KEY(a,address) REFERENCES correspondent ON DELETE CASCADE) WITHOUT ROWID;
+    CREATE INDEX correspondent_match ON correspondent_term(a,term,address);
+    CREATE TABLE IF NOT EXISTS correspondent_sent(a TEXT,address TEXT,day INTEGER,n INTEGER NOT NULL,PRIMARY KEY(a,address,day),FOREIGN KEY(a,address) REFERENCES correspondent ON DELETE CASCADE) WITHOUT ROWID;
+    DELETE FROM people_version; INSERT INTO people_version VALUES(3);")?;
         // Messages the person wrote, one count per recipient per day.
-        let sent_sql=format!("SELECT e.a,lower(r.endpoint),r.name,e.date_ms FROM recipients r JOIN entries e ON(e.a,e.id)=(r.a,r.entry) JOIN accounts ac ON ac.id=e.a WHERE r.endpoint IS NOT NULL AND (coalesce(ac.endpoint=e.endpoint COLLATE NOCASE,0){aliases} OR EXISTS(SELECT 1 FROM memberships m JOIN collections c ON(c.a,c.id)=(m.a,m.box) WHERE(m.a,m.entry)=(e.a,e.id) AND c.role='sent'))");
-        let sql=format!("WITH facts(a,addr,name,t,w) AS (SELECT a,endpoint,author,date_ms,0 FROM entries WHERE endpoint IS NOT NULL UNION ALL SELECT e.a,r.endpoint,r.name,e.date_ms,coalesce(ac.endpoint=e.endpoint COLLATE NOCASE,0){aliases} OR EXISTS(SELECT 1 FROM memberships m JOIN collections c ON(c.a,c.id)=(m.a,m.box) WHERE(m.a,m.entry)=(e.a,e.id) AND c.role='sent') FROM recipients r JOIN entries e ON(e.a,e.id)=(r.a,r.entry) JOIN accounts ac ON ac.id=e.a WHERE r.endpoint IS NOT NULL)
+        let sent_sql=format!("SELECT e.a,lower(r.endpoint),r.name,e.date_ms FROM recipients r JOIN entries e ON(e.a,e.id)=(r.a,r.entry) JOIN accounts ac ON ac.id=e.a WHERE r.endpoint IS NOT NULL AND {wrote}");
+        let sql=format!("WITH facts(a,addr,name,t,w) AS (SELECT a,endpoint,author,date_ms,0 FROM entries WHERE endpoint IS NOT NULL UNION ALL SELECT e.a,r.endpoint,r.name,e.date_ms,{wrote} FROM recipients r JOIN entries e ON(e.a,e.id)=(r.a,r.entry) JOIN accounts ac ON ac.id=e.a WHERE r.endpoint IS NOT NULL)
     SELECT a,lower(addr),coalesce(substr(max(CASE WHEN lower(name)!=lower(addr) THEN printf('%020d',t)||name END),21),addr),max(t),max(w) FROM facts GROUP BY a,lower(addr)");
         {
             let mut stmt = tx.prepare(&sql)?;
@@ -336,10 +391,45 @@ pub(super) fn observe(tx: &Transaction, a: &str, m: &s::Entry) -> Result<()> {
     if !written {
         written=tx.prepare("SELECT EXISTS(SELECT 1 FROM memberships m JOIN collections c ON(c.a,c.id)=(m.a,m.box) WHERE m.a=? AND m.entry=? AND c.role='sent')")?.query_row(params![a,m.key],|r|r.get(0))?;
     }
+    // A draft is never a message that went, even if it also carries Sent: drafts win.
+    if written {
+        written = !tx.prepare("SELECT EXISTS(SELECT 1 FROM memberships m JOIN collections c ON(c.a,c.id)=(m.a,m.box) WHERE m.a=? AND m.entry=? AND c.role='drafts')")?.query_row(params![a,m.key],|r|r.get(0))?;
+    }
     for p in m.to.iter().chain(&m.cc) {
         if let Some(addr) = &p.endpoint {
             index(tx, a, &p.name, addr, m.date_ms, written)?
         }
+    }
+    Ok(())
+}
+/// The recipients of a message that just became one the person sent (a draft sent elsewhere, its
+/// labels changed): marked written to, as observe would have.
+pub(super) fn sent(tx: &Transaction, a: &str, m: &str, at: i64) -> Result<()> {
+    let mut rows = tx.prepare("SELECT name,endpoint FROM recipients WHERE a=?1 AND entry=?2 AND endpoint IS NOT NULL")?;
+    for r in rows.query_map(params![a, m], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (name, addr) = r?;
+        index(tx, a, &name, &addr, at, true)?;
+    }
+    Ok(())
+}
+/// The text of a SQLite value, when it is text: free data may be a blob or a number.
+fn text(v: ValueRef<'_>) -> Option<String> {
+    match v {
+        ValueRef::Text(b) => std::str::from_utf8(b).ok().map(str::to_owned),
+        _ => None,
+    }
+}
+/// The strings of a JSON value that is an array; any element that isn't a string is skipped.
+fn json_strings(v: &serde_json::Value) -> Vec<String> {
+    v.as_array().map(|xs| xs.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect()).unwrap_or_default()
+}
+/// A Bcc kept with a message that went: if the address is a draft candidate, it did not only
+/// come from a draft, so keep its row.
+fn mark_went(tx: &Transaction, a: &str, value: &str) -> Result<()> {
+    let Some((_, addr)) = inbox_mail::actor(value) else { return Ok(()) };
+    let addr = addr.trim().to_lowercase();
+    if !addr.is_empty() && tx.prepare("SELECT 1 FROM draft_recipient WHERE a=?1 AND address=?2")?.exists(params![a, addr])? {
+        tx.execute("INSERT OR IGNORE INTO went_recipient VALUES(?1,?2)", params![a, addr])?;
     }
     Ok(())
 }
