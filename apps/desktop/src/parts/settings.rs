@@ -43,7 +43,7 @@ const TARGET: f32 = 32.0;
 pub(super) fn setting(k: &Kit, key: &str, label: &str, control: El) -> El {
     let i = theme::ink(k.dark);
     // A phone's sheet hasn't the width for a label and a wide control side by side.
-    if theme::frame::phone() && matches!(key, "mode" | "accent" | "density" | "text-size" | "bundles" | "codes-done" | "auto-images") {
+    if theme::frame::phone() && matches!(key, "mode" | "accent" | "density" | "text-size" | "bundles" | "codes-done" | "morning-brief" | "auto-images") {
         return col()
             .key(key.to_owned())
             .role("presentation")
@@ -443,6 +443,8 @@ fn settings_body<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, composer: &
         let label = crate::parts::glance::DONE_AFTER_COPY;
         let codes = segments::<S, bool>(k, label, &[false, true], crate::mail::smart::done_after_copy(), crate::parts::glance::done_after_copy_word, |b| Event::Glance(crate::mail::smart::Act::DoneAfterCopy(b)));
         body = body.child(setting(k, "codes-done", label, codes));
+        let brief = segments::<S, bool>(k, crate::words::MORNING_BRIEF, &[false, true], settings.morning_brief, |b| if b { "On" } else { "Off" }, Event::SetMorningBrief);
+        body = body.child(setting(k, "morning-brief", crate::words::MORNING_BRIEF, brief));
     }
     body = body.child(crate::parts::rules::section::<S>(k, mail));
 

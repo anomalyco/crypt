@@ -230,8 +230,8 @@ pub struct App {
     just_added: bool,
     /// Polls left to give the new account's list the keys (focus_list_after_add).
     focus_list_tries: u8,
-    /// When the app last asked every account for new mail (launch, the window coming forward,
-    /// Check for new mail); None until the first, at launch once the accounts are known.
+    /// When the app last asked every account for new mail (launch, a wake, Check for new mail);
+    /// None until the first, at launch once the accounts are known.
     checked: Option<Instant>,
     /// Settings › Agents: the person's own agents on this Mac.
     pub agents: crate::agents::Agents,
@@ -836,6 +836,11 @@ impl App {
                         });
                     }
                 }
+                Effect::OpenMessageLink(url) => {
+                    if let Some(tx) = tx.as_deref_mut() {
+                        self.html_event(inbox_html_rune::HtmlViewEvent::OpenLink(url), tx);
+                    }
+                }
                 Effect::OpenUrl(url) => {
                     if self.headless {
                         eprintln!("inbox: open link {url}");
@@ -940,7 +945,7 @@ impl App {
                         tx.scroll_into_view_in("tabs", key);
                     }
                 }
-                Effect::CheckMail => self.check_mail(true),
+                Effect::CheckMail => self.check_mail(),
                 Effect::ContinueDraft { account, entry, conversation, had_text } => {
                     let pending = Pending::Continue { account: account.clone(), conversation, had_text };
                     let _ = self.submit(Command::ContinueDraft { account, entry }, pending);
@@ -1245,7 +1250,7 @@ impl App {
         // At launch, as soon as the accounts are known, ask each for what arrived while the app
         // was closed, rather than waiting for the engine's first poll (2W7).
         if self.checked.is_none() && self.mail.directory().ready && !self.mail.directory().accounts.is_empty() {
-            self.check_mail(true);
+            self.check_mail();
         }
         self.sync_find_marks();
         if self.html.poll() {
@@ -1595,12 +1600,9 @@ impl App {
 
     /// The add account form opened or closed: it opens on its first field, and forgets the
     /// password as it closes, calling off a sign-in that's waiting on the browser.
-    /// Asks every account of the person's own for new mail now. `asked`: the person asked (or
-    /// the app launched); the window coming forward asks at most every 30 seconds.
-    pub fn check_mail(&mut self, asked: bool) {
-        if !asked && self.checked.is_some_and(|t| t.elapsed() < Duration::from_secs(30)) {
-            return;
-        }
+    /// Asks every account of the person's own for new mail now: Check for new mail, launch and a
+    /// wake. (The window coming forward is the engine's own quick look, on SetForeground.)
+    pub fn check_mail(&mut self) {
         self.checked = Some(Instant::now());
         let ids: Vec<String> = self.mail.directory().accounts.iter().filter(|a| a.info.kind != "synthetic").map(|a| a.info.id.clone()).collect();
         for account in ids {
@@ -5005,6 +5007,27 @@ impl Host for App {
                 }
             }
             E::CopiedText(_) => {}
+            // A right-click on a link or the selection (or the Menu key on a link): Mail's menu.
+            E::Menu(m) => {
+                let Some(menu) = crate::mail::links::menu(m.link.as_deref(), &m.words, m.selection.is_some()) else { return };
+                if self.headless {
+                    eprintln!("inbox: link menu {}", m.link.as_deref().unwrap_or("(selection)"));
+                }
+                let (href, words, selection) = (m.link.unwrap_or_default(), m.words, m.selection);
+                tx.popup_menu(menu, m.at, move |s: &mut App, picked, tx| match picked {
+                    Some("copy") => {
+                        if let Some(text) = selection {
+                            s.run(vec![crate::mail::Effect::Copy(text)], Some(tx));
+                        }
+                    }
+                    Some(id) => {
+                        if let Some(e) = crate::mail::links::picked(id, &href, &words) {
+                            s.send(e, tx);
+                        }
+                    }
+                    None => {}
+                });
+            }
         }
     }
     fn send(&mut self, event: Event, tx: &mut Tx) {
@@ -5017,6 +5040,13 @@ impl Host for App {
                 tx.wake_after(Duration::from_secs_f64(crate::coach::HOLD_SECS));
             }
             self.accounts.revision += 1;
+        }
+        // The command menu opening: the link under the pointer or with the keys, and the message's
+        // links, for its Copy link rows (mail/links.rs).
+        if matches!(event, Event::ToggleCommands) {
+            let at = self.html.focus_link.clone().or_else(|| self.html.hover.clone());
+            let here = crate::mail::links::here(&self.html, &self.mail, at.as_deref());
+            self.mail.set_links(here);
         }
         // Settings › OpenCode: the engine has it (a connect, a model, how it stands), never the
         // mail model; "Use another server…" is this sheet's own.
@@ -5168,6 +5198,11 @@ impl Host for App {
         // The command menu keeps its highlighted row in view.
         if let Overlay::Commands { active, .. } = self.mail.overlay() {
             tx.scroll_into_view(commands::active_row_key(&self.mail, *active));
+        }
+        // Fresh sign-ins count down by the minute and go when they end (mail/signin.rs).
+        let wall = inbox_core::time::now_ms();
+        if let Some(due) = self.mail.signin_tick(wall) {
+            tx.wake_at(tx.clock() + (due - wall).max(250) as f64 / 1000.0);
         }
         // The menu bar and window title follow.
         crate::native::tend(self, tx);

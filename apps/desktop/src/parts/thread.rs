@@ -1597,13 +1597,23 @@ fn paragraph<S: Host>(k: &Kit, s: &str, refs: &[(String, String)], font: TextSty
         }
     }
     let marks = find_marks(&shown);
+    // Each link's words, for its menu's Copy Link Text.
+    let words: Vec<(String, String)> = linked.links.iter().map(|(r, u)| (u.clone(), shown.get(r.clone()).unwrap_or("").replace(['\u{2060}', '\u{200b}'], ""))).collect();
     let mut t = rich(shown, spans).font(font).color(color).selectable(true).selection_color(k.selection()).w_full().wrap_anywhere().copy_breaks(2, 2).text_highlights(marks);
     for (r, url) in &linked.links {
         let shown = url.strip_prefix("mailto:").unwrap_or(url);
         t = t.link(Link::new(r.clone(), url.clone()).hover(LinkPaint::new().underline(i.accent)).help(shown.chars().take(120).collect::<String>()));
     }
     if !linked.links.is_empty() {
+        let menus = rune::popup_menu_supported();
         t = t.on_link(|s: &mut S, url: &str, tx: &mut Tx| s.html_event(HtmlViewEvent::OpenLink(url.to_owned()), tx));
+        // A right-click on one (or the Menu key with the keys on it): the link's menu, with its words.
+        if menus {
+            t = t.on_link_secondary(move |s: &mut S, url: &str, p: rune::PointerPress, tx: &mut Tx| {
+                let words = words.iter().find(|(u, _)| u == url).map(|(_, w)| w.clone()).unwrap_or_default();
+                s.html_event(HtmlViewEvent::Menu(inbox_html_rune::MenuAt { link: Some(url.to_owned()), words, selection: None, at: (p.x, p.y) }), tx);
+            });
+        }
     }
     t.dir_by_paragraph()
 }
@@ -2529,10 +2539,19 @@ fn message<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, m: &ReaderMess
                     tx.live_only();
                 }
             });
-            if trim > 0.0 {
-                body.child(room.h((v.height_pt() - trim).max(0.0)).clip_rounded(0.0).items_start().child(html_body::<S>(html, &h.id, v).mt(-trim)))
+            let room = if trim > 0.0 {
+                room.h((v.height_pt() - trim).max(0.0)).clip_rounded(0.0).items_start().child(html_body::<S>(html, &h.id, v).mt(-trim))
             } else {
-                body.child(room.child(html_body::<S>(html, &h.id, v)))
+                room.child(html_body::<S>(html, &h.id, v))
+            };
+            // The mail's own colour, where it paints one to its edges that isn't the page's
+            // (`HtmlViewState::ground`), carried on under its body to the edges of the reader's
+            // pane, so the mail isn't a box on the page; its header stays on the page, in the
+            // app's own ink (Ryan, 2026-12-01: no cards).
+            match v.ground() {
+                // From the pane's leading edge (`at` before the column) across all of it.
+                Some(c) => body.child(row().key("html-ground").w(p).ml(-(at + INSET)).pl(at + INSET).fill(srgb(c)).child(room)),
+                None => body.child(room),
             }
         }
         (content, _) => match content {
@@ -2852,11 +2871,13 @@ fn page<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, summary: Option<&
     let page = reader.page.as_ref().filter(|p| p.key == *key);
     let subject = conversation_title(mail, key, summary);
     let n = page.map(|p| p.total).or_else(|| summary.map(|s| s.facts.messages)).unwrap_or(0);
-    // The account only says something when there are several.
+    // The account only says something when there are several, and then by its address, as
+    // Settings shows it: its name can be one the person never chose (an address's first part, a
+    // command line's "workspace"), which reads as jargon under the subject (Ryan, 2026-12-01).
     let account = mail.directory().account(&key.account).filter(|_| mail.directory().accounts.len() > 1);
     let mut meta = Vec::new();
     if let Some(a) = account {
-        meta.push(a.info.name.clone());
+        meta.push(a.info.address.clone().filter(|x| !x.trim().is_empty()).unwrap_or_else(|| a.info.name.clone()));
     }
     // A read-only account isn't announced on every conversation: it's said once when the
     // account is added, and a refused change says why.
@@ -2919,7 +2940,7 @@ fn page<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, summary: Option<&
     // anchor holds the row on screen when earlier messages arrive above it. A long run shows
     // its first and its last two, and how many are between.
     let mut run: Vec<&ReaderMessage> = Vec::new();
-    let end_run = |run: &mut Vec<&ReaderMessage>| -> Option<El> {
+    let end_run = |run: &mut Vec<&ReaderMessage>| -> Option<(String, El)> {
         let last = run.last()?.header.id.clone();
         let msgs = std::mem::take(run);
         let mut rows: Vec<El> = Vec::new();
@@ -2941,7 +2962,18 @@ fn page<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, summary: Option<&
                 rows.extend(fold_row(m));
             }
         }
-        Some(col().key(format!("folded-{last}")).w_full().children(rows))
+        Some((last.clone(), col().key(format!("folded-{last}")).w_full().children(rows)))
+    };
+    // Messages sit straight on the page, no card round them: one hairline between each and the
+    // next, a run of folded ones counting as one (Ryan, 2026-12-01: no cards).
+    let mut after = mail.earlier_hidden().is_some();
+    let close_run = |doc: El, run: &mut Vec<&ReaderMessage>, after: &mut bool| match end_run(run) {
+        Some((last, rows)) => {
+            let doc = doc.children(after.then(|| hairline(k, look, format!("sep-{last}"))));
+            *after = true;
+            doc.child(rows)
+        }
+        None => doc,
     };
     // A long conversation opened on its window: the earlier messages, a press away.
     if let Some(n) = mail.earlier_hidden() {
@@ -2992,7 +3024,7 @@ fn page<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, summary: Option<&
             continue;
         }
         if mail.shows_in_full(page, idx) {
-            doc = doc.children(end_run(&mut run));
+            doc = close_run(doc, &mut run, &mut after);
             // Formatted mail the HTML engine panicked on shows as its text; with none, it can't
             // be shown at all.
             if html.engine_panicked(id) && m.header.text.as_deref().is_none_or(|t| t.trim().is_empty()) {
@@ -3013,44 +3045,50 @@ fn page<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, summary: Option<&
                 // ink, not the accent (the accent is the unread dot, focus and selection).
                 row().key("new-marker").w_full().px(INSET).pt(10.0).a11y_hidden().child(text("New").font(ty::META).color(i.faint))
             });
-            // A formatted message wider than the column widens its card round it.
+            // A formatted message wider than the column widens its slot round it.
             let wide = html.view(id).filter(|_| shows_html(mail, m)).map(|v| message_widths(look, None)(v.design_width_pt()));
             let reach = bleed(look, wide.map_or(0.0, |w| ((w - look.measure) / 2.0).max(0.0)));
-            doc = doc.child(full_card(k, id, look, reach, marker, shown));
+            doc = doc.child(full_card(k, id, look, reach, marker, shown, after));
+            after = true;
         } else {
             run.push(m);
         }
     }
-    let doc = doc.children(end_run(&mut run));
+    let doc = close_run(doc, &mut run, &mut after);
     // A first open waits unseen for its formatting; a step shows what's here with the quiet
     // loading state for what isn't.
     outer.child(if ready || mail.reader_stepped() { doc } else { doc.opacity(0.0).a11y_hidden() })
 }
 
-/// A message shown in full, in its card, as Superhuman's are, drawn flat: a hairline edge on the
-/// page's own ground (no shadow, no fill a sender's HTML would show as a band against), its text
-/// on the column's text edges, reaching `reach` past them. No bar or other mark on the card the
-/// keys act on (Ryan, 2026-12-01: no focus bars). Over it, "New" or a hairline.
-fn full_card(k: &Kit, id: &str, look: ReaderLook, reach: f32, marker: Option<El>, shown: El) -> El {
-    let i = theme::ink(k.dark);
-    let card = col()
-        .key(format!("card-{id}"))
-        .w(reach_width(look, reach))
-        .ml(-reach)
-        .px(INSET + reach)
-        .pt(16.0)
-        .pb(18.0)
-        .radius(10.0)
-        .border(1.0, i.edge)
-        .child(shown);
+/// A message shown in full, straight on the page: no card, edge or corners of its own (Ryan,
+/// 2026-12-01: four surfaces fought, the page, the card's edge, its fill and the mail's own), its
+/// text on the column's text edges, its slot reaching `reach` past them. `after` something above
+/// it, a hairline between them; "New" over it where the person's new mail starts. No bar or other
+/// mark on the message the keys act on (no focus bars).
+fn full_card(k: &Kit, id: &str, look: ReaderLook, reach: f32, marker: Option<El>, shown: El, after: bool) -> El {
+    let card = col().key(format!("card-{id}")).w(reach_width(look, reach)).ml(-reach).px(INSET + reach).pt(MESSAGE_PAD).pb(MESSAGE_PAD).child(shown);
     col()
         .key(format!("full-{id}"))
         .w_full()
-        .child(marker.unwrap_or_else(|| el().key(format!("rule-{id}")).h(0.0).a11y_hidden()))
-        .child(el().h(12.0))
+        .children(marker)
+        .child(if after { hairline(k, look, format!("rule-{id}")) } else { el().key(format!("rule-{id}")).h(0.0).a11y_hidden() })
         .child(card)
-        .child(el().h(12.0))
         .hover_group()
+}
+
+/// Above and below a message's words, inside its slot.
+const MESSAGE_PAD: f32 = 22.0;
+
+/// The one line between a conversation's messages (and before its reply), as wide as their slots.
+fn hairline(k: &Kit, look: ReaderLook, key: String) -> El {
+    let reach = bleed(look, 0.0);
+    el().key(key).w(reach_width(look, reach)).ml(-reach).h(1.0).fill(theme::ink(k.dark).rule).a11y_hidden()
+}
+
+/// An sRGB colour from the renderer as the app's.
+fn srgb([r, g, b]: [u8; 3]) -> rune::Color {
+    let d = |v: u8| rune::color::srgb_decode(f32::from(v) / 255.0);
+    rune::Color { r: d(r), g: d(g), b: d(b), a: 1.0 }
 }
 
 /// Whether the conversation shows the copy of a message the engine sent: one of the person's,
@@ -3065,10 +3103,10 @@ fn has_copy(mail: &Mail, key: &Key, o: &crate::compose::Outgoing) -> bool {
     })
 }
 
-/// The slot a card of the composer's fills (a reply's under the conversation, a new message's
-/// page), as wide as the messages' cards and reaching as far past the column, and the inset from
-/// its edge to its words, which sit on the messages' text edge (O15: the reply's card was 10 to
-/// 14 pt narrower each side than the cards above it).
+/// The slot the composer fills (a reply's under the conversation, a new message's page), as wide
+/// as the messages' slots and reaching as far past the column, and the inset from its edge to its
+/// words, which sit on the messages' text edge (O15: the reply was 10 to 14 pt narrower each side
+/// than the messages above it).
 pub(crate) fn card_slot(look: ReaderLook) -> (El, f32) {
     let reach = bleed(look, 0.0);
     (row().w(reach_width(look, reach)).ml(-reach), INSET + reach)
@@ -3123,7 +3161,7 @@ pub(crate) fn outgoing_card<S: Host>(k: &Kit, mail: &Mail, account: &str, look: 
         body = body.child(row().a11y_hidden().child(row().h(28.0).w(40.0).ml(-13.0).my(-4.0).center().child(glyph)));
     }
     let message = col().key(format!("out-{id}")).w_full().gap(14.0).child(header).child(body).children(under);
-    full_card(k, &format!("out{id}"), look, bleed(look, 0.0), None, message)
+    full_card(k, &format!("out{id}"), look, bleed(look, 0.0), None, message, true)
 }
 
 thread_local! {
@@ -3244,11 +3282,12 @@ pub fn thread_view<S: Host>(k: &Kit, mail: &Mail, html: &Html, composer: &crate:
         }))
         .children(crate::parts::compose::outgoing::<S>(k, mail, composer.outbox.outgoing_for(key, crate::compose::now_ms()).filter(|o| !(o.draft.engine && o.state == crate::compose::SendState::Sent && has_copy(mail, key, o))).collect(), look))
         .children(boxed.then(|| {
+            // On the page under the conversation, as its messages are: the same hairline above it.
             if composing {
-                card_slot(look).0.grow(1.0).child(crate::parts::compose::area::<S>(k, mail, composer, look))
+                col().w_full().grow(1.0).child(hairline(k, look, "reply-rule".into())).child(card_slot(look).0.grow(1.0).child(crate::parts::compose::area::<S>(k, mail, composer, look)))
             } else {
                 // Its words on the text's edge, its fill past it.
-                col().w_full().child(row().w_full().child(rune::memo("reply-closed", box_v.unwrap_or(0), || reply_box::<S>(k, &to, draft_words, has_draft, no_reply)))).children(crate::parts::chips::line::<S>(k, mail).map(|l| l.px(INSET)))
+                col().w_full().child(hairline(k, look, "reply-rule".into())).child(el().h(10.0)).child(row().w_full().child(rune::memo("reply-closed", box_v.unwrap_or(0), || reply_box::<S>(k, &to, draft_words, has_draft, no_reply)))).children(crate::parts::chips::line::<S>(k, mail).map(|l| l.px(INSET)))
             }
         }));
     let width = look.measure;

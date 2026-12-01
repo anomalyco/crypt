@@ -11,8 +11,8 @@ use super::*;
 use crate::host::Host;
 
 /// The choices the service keeps, by name. One the person never set is absent.
-const KEYS: [&str; 16] = [
-    "appearance", "accent", "text_size", "density", "bundles", "done_after_copy", "notify", "badge", "keep_running", "spellcheck", "signatures", "snippets", "splits", "pinned_labels", "tab", "nav_hidden",
+const KEYS: [&str; 17] = [
+    "appearance", "accent", "text_size", "density", "bundles", "done_after_copy", "notify", "badge", "keep_running", "spellcheck", "signatures", "snippets", "splits", "pinned_labels", "tab", "nav_hidden", "morning_brief",
 ];
 /// The built-in inbox tabs a choice can name (a split's tab isn't one of them).
 const TABS: [&str; 3] = ["important", "feed", "other"];
@@ -61,6 +61,7 @@ impl Known {
         values.insert("pinned_labels".to_owned(), json(&s.mail.labels().pinned));
         values.insert("tab".to_owned(), json(tab(s)));
         values.insert("nav_hidden".to_owned(), json(s.mail.nav_hidden()));
+        values.insert("morning_brief".to_owned(), json(settings.morning_brief));
         Known {
             values,
             settings: s.mail.revisions().settings,
@@ -151,6 +152,13 @@ fn apply(s: &mut App, tx: &mut rune::Tx, values: &BTreeMap<String, Value>, held:
         && s.mail.settings().spellcheck != v
     {
         s.send(Event::SetSpellcheck(v), tx);
+        changed = true;
+    }
+    if !holds("morning_brief")
+        && let Some(v) = values.get("morning_brief").and_then(Value::as_bool)
+        && s.mail.settings().morning_brief != v
+    {
+        s.send(Event::SetMorningBrief(v), tx);
         changed = true;
     }
     if !holds("bundles")

@@ -109,14 +109,10 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         .pl(safe[3])
         .pr(safe[1])
         .on_window_focus(|s: &mut App, focused: bool, _: &mut Tx| {
-            // The engine checks every 15 s only while the window is in front (native/).
-            crate::native::foreground(s, focused);
-            if focused {
-                s.check_mail(false);
-            } else {
-                // Gone to the back (another app, the Attach panel): what's written is kept now.
-                s.composer.save_if_dirty();
-            }
+            // In front: the engine has a quick look for new mail at once (unless it looked in the
+            // last 15 s) and polls more often while it stays there; gone to the back, what's
+            // written is kept now (native/).
+            crate::native::window_focus(s, focused);
         })
         .on_drop_files(crate::app::dropped_files)
         .on_key_up(crate::app::on_key_up)

@@ -533,11 +533,13 @@ impl Store {
             )
             .optional()?)
     }
-    /// An account's folders, those begun and those whole. The app's own reminder folder before
-    /// its first read isn't counted: the first Remind me makes it, empty, and an account whose
-    /// mail was all here read as downloading again until it was read (the tab counts blinked).
-    pub fn imap_inventory(&self, a: &str) -> Result<(usize, usize, usize)> {
-        Ok(self.db.query_row("SELECT count(*),count(p.stream),count(CASE WHEN p.checkpoint IS NOT NULL AND p.continuation IS NULL THEN 1 END) FROM collections b LEFT JOIN checkpoints p ON (p.a,p.stream)=(b.a,b.id) WHERE b.a=?1 AND (p.stream IS NOT NULL OR b.name!=?2)",rusqlite::params![a, inbox_api::SNOOZE_LABEL],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?)
+    /// An account's folders, those begun and those whole. With `every` false, the app's own
+    /// reminder folder before its first read isn't counted, for what the download looks like: the
+    /// first Remind me makes it and an account whose mail was all here read as downloading again
+    /// until it was read (the tab counts blinked). Whether this server has all the mail counts
+    /// every folder: one another Mac made, with mail in it, isn't read here yet.
+    pub fn imap_inventory(&self, a: &str, every: bool) -> Result<(usize, usize, usize)> {
+        Ok(self.db.query_row("SELECT count(*),count(p.stream),count(CASE WHEN p.checkpoint IS NOT NULL AND p.continuation IS NULL THEN 1 END) FROM collections b LEFT JOIN checkpoints p ON (p.a,p.stream)=(b.a,b.id) WHERE b.a=?1 AND (?3 OR p.stream IS NOT NULL OR b.name!=?2)",rusqlite::params![a, inbox_api::SNOOZE_LABEL, every],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?)
     }
     pub fn sync_times(&self) -> Result<std::collections::BTreeMap<String, i64>> {
         Ok(self

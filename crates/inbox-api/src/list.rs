@@ -108,6 +108,18 @@ pub struct Summary {
     /// only while it could show a code; None otherwise, and for nearly all mail on purpose.
     #[serde(default)]
     pub impostor: Option<Impostor>,
+    /// The sign-in its newest message holds, read only while that's fresh and its subject or
+    /// start says sign in (inbox_core::signin); None otherwise, and for nearly all mail.
+    #[serde(default)]
+    pub signin: Option<SignInFacts>,
+}
+/// What the engine read of a fresh sign-in message beyond the row's own words: its link (https,
+/// on the sender's own domain) and when it says it stops working.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignInFacts {
+    pub link: Option<String>,
+    /// ms since the Unix epoch: the message's date plus the time it says it lasts.
+    pub expires: Option<i64>,
 }
 /// Where a search matched, as UTF-8 byte ranges into the row's own strings, for highlighting.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

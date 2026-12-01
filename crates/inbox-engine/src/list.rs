@@ -158,6 +158,18 @@ fn impostor_of(st: &Store, c: &Card, now_ms: i64, owners: &Owners) -> Result<Opt
     let own: Vec<String> = owners.get(&c.account).map(|o| o.iter().cloned().collect()).unwrap_or_default();
     Ok(crate::read::newest_impostor(st, &c.account, &c.id, &own)?)
 }
+/// The age range a row's newest message is read for a sign-in in: up to the longest a sign-in
+/// counts (an hour), and a few minutes ahead (a sender's clock).
+const SIGNIN_FRESH: Range<i64> = -inbox_core::signin::AHEAD_MS..inbox_core::signin::LONGEST_MS;
+/// What a row's newest message holds of a sign-in beyond the row's own words (its link, when it
+/// stops working): read only while it's fresh and its subject or preview says sign in, and never
+/// for mail the impostor guard flags. None for every other row.
+fn signin_of(st: &Store, c: &Card, now_ms: i64, flagged: bool) -> Result<Option<SignInFacts>, Fault> {
+    if flagged || !SIGNIN_FRESH.contains(&(now_ms - c.date)) || !inbox_core::signin::intent(&c.subject, &c.preview) {
+        return Ok(None);
+    }
+    Ok(crate::read::newest_signin(st, &c.account, &c.id, c.date)?)
+}
 fn summary(st: &Store, c: Card, now_ms: i64, fresh: bool, a: p::Addresses, owners: &Owners) -> Result<Summary, Fault> {
     summary_in(st, c, now_ms, fresh, a, owners, false)
 }
@@ -234,6 +246,7 @@ fn summary_in(st: &Store, mut c: Card, now_ms: i64, fresh: bool, a: p::Addresses
     c.sender = text::best_name(&c.sender, c.sender_address.as_deref());
     c.preview = text::preview(&c.preview, 300);
     let impostor = impostor_of(st, &c, now_ms, owners)?;
+    let signin = signin_of(st, &c, now_ms, impostor.is_some())?;
     Ok(Summary {
         key: Key::new(&c.account, &c.id),
         facts: c,
@@ -243,6 +256,7 @@ fn summary_in(st: &Store, mut c: Card, now_ms: i64, fresh: bool, a: p::Addresses
         people,
         mailboxes: a.boxes,
         impostor,
+        signin,
     })
 }
 #[allow(clippy::large_enum_variant, reason = "short-lived values of a list page, built and consumed once")]

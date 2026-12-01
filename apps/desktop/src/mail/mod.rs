@@ -26,7 +26,9 @@ pub mod rules;
 pub mod splits;
 pub mod glance;
 pub mod smart;
+pub mod signin;
 pub mod trackers;
+pub mod links;
 pub mod browse;
 pub mod unsub;
 pub mod clean;
@@ -518,6 +520,9 @@ pub enum Effect {
     ConfirmUnsubscribe(String, UnsubWay),
     /// Open an address in the browser (a list's unsubscribe page).
     OpenUrl(String),
+    /// Open a message's link as a click on it does (the reader's foot asks first when its words
+    /// name another address).
+    OpenMessageLink(String),
     /// An unsubscribe message went to the engine's sending: the composer follows it (its
     /// notice, Undo).
     FollowOutgoing(i64),
@@ -610,6 +615,8 @@ pub enum Event {
     SetAccent(Accent),
     SetTextSize(TextSize),
     SetSpellcheck(bool),
+    /// Settings › Inbox: the morning brief's line over the inbox, on or off (off by default).
+    SetMorningBrief(bool),
     /// Load remote images in formatted mail automatically (trackers, Spam and suspicious mail
     /// stay blocked).
     SetAutoImages(bool),
@@ -920,6 +927,8 @@ pub enum Event {
     Split(splits::Act),
     /// A smart card's button, a row's Copy code, the command menu's (mail/smart.rs).
     Glance(smart::Act),
+    /// A message's link copied or opened from its menu or the command menu (mail/links.rs).
+    Link(links::Act),
     /// A contributed command (contributed.rs) by its id, on the picks, else the conversation in
     /// question.
     Contributed(String),
@@ -1031,6 +1040,9 @@ pub enum Req {
     /// The screener: how it stands, and on or off (`screen`).
     ScreenedSenders,
     Screener { on: bool },
+    /// The inboxes' newest conversations, every split: where fresh sign-ins are looked for
+    /// (signin.rs).
+    SignIns,
 }
 
 /// What the engine told the app about its mail.
@@ -2663,6 +2675,8 @@ pub struct Mail {
     stick_top: bool,
     /// The verb before the command field ("Label as ", "Move to "), when L or V opened it.
     command_verb: String,
+    /// The reader's links as the command menu opened (mail/links.rs).
+    links: links::Here,
     /// A bulk action's changes still unanswered: (what it said, all, the ones waiting, how many
     /// failed, the last reason). When some fail, the notice says how many did and didn't.
     bulk_run: Vec<BulkRun>,
@@ -2734,6 +2748,8 @@ pub struct Mail {
     quiet: inbox_api::quiet::Quiet,
     /// A question asked in the command menu, and its answer (know.rs).
     know: know::Know,
+    /// Fresh sign-in mail across the inboxes, and what's been used of it (signin.rs).
+    signins: signin::SignIns,
     /// Reply chips for the open conversation's newest message (chips.rs).
     chips: chips::Chips,
     /// Settings › Rules and the rule sheet (`rules`).
@@ -2944,6 +2960,7 @@ impl Mail {
             all_stale: 0,
             stick_top: false,
             command_verb: String::new(),
+            links: links::Here::default(),
             bulk_run: Vec::new(),
             waiting: Vec::new(),
             notice_class: NoticeClass::Own,
@@ -2976,6 +2993,7 @@ impl Mail {
             held_splits: false,
             quiet: inbox_api::quiet::Quiet::default(),
             know: know::Know::default(),
+            signins: signin::SignIns::default(),
             chips: chips::Chips::default(),
             rules: rules::Rules::default(),
             own: Default::default(),
@@ -4967,6 +4985,9 @@ impl Mail {
         if let Some(found) = self.split_rename_matches(query) {
             return found;
         }
+        if let Some(found) = links::matches(self, query) {
+            return found;
+        }
         // The commands first, whatever is typed, so they hold their place from one letter to the
         // next (Superhuman's palette); then the rows that come with the words (search, a split);
         // last the mail under a name, which the engine answers a frame or more later: it joins
@@ -5306,6 +5327,8 @@ impl Mail {
             self.months_busy = true;
             out.push(Req::Months { scope: self.scope_id(), revision: self.list.revision });
         }
+        // Fresh sign-ins across the inboxes: read again whenever the directory moves on.
+        out.extend(self.signin_request());
         // "Go to date…": the next row to read.
         // Parked after a stale read: it starts again once the list has been read again.
         let (rev, total) = (self.list.revision, self.list.total());
@@ -5634,6 +5657,7 @@ impl Mail {
                 }
             }
             Req::Months { .. } => self.months_busy = false,
+            Req::SignIns => self.signin_unsent(),
             Req::Reader { key, after } => {
                 self.reader_busy = false;
                 self.want_reader.get_or_insert((key, false, after));
@@ -6147,6 +6171,7 @@ impl Mail {
                     _ => {}
                 }
             }
+            Req::SignIns => self.signin_answer(result),
             Req::Months { scope, revision } => {
                 self.months_busy = false;
                 // Kept even when it failed (empty): asked again at the next revision, not every
@@ -8377,6 +8402,7 @@ impl Mail {
     fn step_inner(&mut self, event: Event, now: f64) -> Effects {
         let event = match event {
             Event::Glance(act) => return self.glance_step(act, now),
+            Event::Link(act) => return self.link_step(act, now),
             e => e,
         };
         let mut fx = Effects::new();
@@ -8770,6 +8796,11 @@ impl Mail {
             }
             Event::SetSpellcheck(on) => {
                 self.settings.spellcheck = on;
+                self.look_changed(&mut fx);
+            }
+            Event::SetMorningBrief(on) => {
+                self.settings.morning_brief = on;
+                self.revs.list += 1;
                 self.look_changed(&mut fx);
             }
             Event::SetAutoImages(on) => {
@@ -9823,8 +9854,8 @@ impl Mail {
                 }
             }
             Event::Know(e) => fx.extend(self.know_event(e, now)),
-            // Answered first thing in step_inner (mail/smart.rs).
-            Event::Glance(_) => {}
+            // Answered first thing in step_inner (mail/smart.rs, mail/links.rs).
+            Event::Glance(_) | Event::Link(_) => {}
             Event::TogglePlain => {
                 if let Some(id) = self.html_target() {
                     toggle(&mut self.plain, id);

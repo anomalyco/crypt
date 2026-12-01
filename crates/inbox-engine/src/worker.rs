@@ -138,6 +138,9 @@ struct Watch {
     front_due: bool,
     /// When the last look for new mail ended (UTC ms, 0: none yet). Wall time: a sleep counts.
     head_ms: i64,
+    /// When a round or a look for new mail last ended well (UTC ms, 0: none yet): the window
+    /// coming forward within live::FRESH_FOR of it looks no further.
+    fresh_ms: i64,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DialMode {
@@ -959,6 +962,7 @@ impl Worker {
                 sign_in_reason: None,
                 front_due: true,
                 head_ms: 0,
+                fresh_ms: 0,
             },
         );
     }
@@ -3534,6 +3538,7 @@ impl Worker {
                     crate::log::ok_or_note("store: arrivals_from failed", self.store.arrivals_from(a, submission::now()));
                 }
                 w.delta.complete = complete;
+                w.fresh_ms = submission::now();
                 w.attempt = 0;
                 w.fail_since = None;
                 w.sign_in_reason = None;

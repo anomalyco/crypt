@@ -113,10 +113,11 @@ pub fn hold_words<'a>(mail: &'a Mail, key: &inbox_api::Key) -> Option<&'a str> {
 /// Superhuman's rows have none: where several accounts are in view the sender's tooltip and the
 /// row's label name it, and the reader does (acceptance O2). Returns None when empty so ~85% of
 /// rows avoid an empty flexbox node.
-fn marks(k: &Kit, mail: &Mail, t: &Summary) -> Option<El> {
+fn marks<S: Host>(k: &Kit, mail: &Mail, t: &Summary) -> Option<El> {
     let sending = mail.sending_in(&t.key);
     let draft = sending.is_none() && (t.facts.draft || mail.has_draft(&t.key));
-    let glance = crate::parts::glance::row_mark(k, mail, t);
+    // A fresh sign-in's own action while several are (parts/signin.rs), in its code's place.
+    let glance = crate::parts::signin::row_action::<S>(k, mail, t).or_else(|| crate::parts::glance::row_mark(k, mail, t));
     let back_at = mail.back_at(&t.key);
     if sending.is_none() && !draft && back_at.is_none() && glance.is_none() && !t.facts.attachment && !t.facts.starred {
         return None;
@@ -239,7 +240,8 @@ fn time_column<S: Host>(k: &Kit, mail: &Mail, t: &Summary, headed: bool, state: 
     }
     let (done, remind) = (mail.rights(&t.key).archive, !mail.picking() && mail.can_remind(&t.key));
     // A fresh sign-in code's row offers Copy code in Remind me's place (parts/glance.rs).
-    let copy = crate::parts::glance::copy_quick::<S>(k, mail, t);
+    // Not where the row already shows its sign-in's action (parts/signin.rs).
+    let copy = crate::parts::glance::copy_quick::<S>(k, mail, t).filter(|_| mail.signin_of_row(&t.key).is_none());
     let remind = remind && copy.is_none();
     // Contributed commands shown under the pointer (contributed.rs), before Done and Remind me.
     let more = crate::parts::agents::hover_buttons::<S>(k, mail, &t.key);
@@ -401,7 +403,7 @@ pub fn thread_row_marked<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLo
             .gap(10.0)
             .center_y()
             .child(sender(k, t, found, mail.in_sent(), account.as_deref()).grow(1.0).shrink())
-            .child(row().gap(10.0).center_y().children(marks(k, mail, t)).child(row().key("meta").w(TIME).justify_end().child(time(k, mail, t, found.matches.is_none()))));
+            .child(row().gap(10.0).center_y().children(marks::<S>(k, mail, t)).child(row().key("meta").w(TIME).justify_end().child(time(k, mail, t, found.matches.is_none()))));
         // Clipped, so a matched word's tint ends with the text it marks (2R4).
         let text_col = col()
             .key("text")
@@ -451,7 +453,7 @@ pub fn thread_row_marked<S: Host>(k: &Kit, mail: &Mail, t: &Summary, look: RowLo
             let words = crate::parts::rows::arrived_short(mail, t).map(|a| text(a).key("arrived-at").font(ty::META).color(i.faint).truncate().shrink().a11y_hidden());
             row().w(ARRIVED).min_w(ARRIVED).center_y().children(words)
         });
-        let m_el = marks(k, mail, t);
+        let m_el = marks::<S>(k, mail, t);
         let time_el = time_column::<S>(k, mail, t, found.matches.is_none(), state);
         let end = if m_el.is_none() && arrived.is_none() {
             time_el.ml(16.0)

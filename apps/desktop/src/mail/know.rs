@@ -345,7 +345,8 @@ impl Mail {
         let clock = self.clock();
         let day = clock.start_of_day(clock.now_ms);
         let hour = (clock.now_ms - day) / 3_600_000;
-        (MORNING_FROM..MORNING_UNTIL).contains(&hour) && self.know.morning_gone != Some(day) && self.finder().is_none() && self.browse_place().is_none() && !self.cleaning() && !self.screening() && self.splits_on_screen()
+        // Off unless the person turned it on (Settings › Inbox, or an agent's set_morning_brief).
+        self.settings.morning_brief && (MORNING_FROM..MORNING_UNTIL).contains(&hour) && self.know.morning_gone != Some(day) && self.finder().is_none() && self.browse_place().is_none() && !self.cleaning() && !self.screening() && self.splits_on_screen()
     }
 
     /// The next requests to send: each kind's latest, one of each out at a time; the brief when

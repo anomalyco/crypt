@@ -1,4 +1,5 @@
-//! The demo's mail for smart cards and the impostor guard: a sign-in code that just came, a
+//! The demo's mail for smart cards and the impostor guard: a sign-in code an hour old, three
+//! sign-ins that just came (a magic link, a bank's code, a device code), a
 //! flight and a concert booking marked up as airlines and ticket sellers mark theirs (schema.org
 //! JSON-LD), an invoice in plain words, and two messages that aren't who they say: someone using
 //! Ana Ruiz's name from another address, and a look-alike of the person's own mail domain; and a newsletter with a tracking pixel and
@@ -95,7 +96,57 @@ fn cards(clock: &LocalClock) -> Vec<Card> {
             subject: "Your Lumen sign-in code".into(),
             from: addr("Lumen", "no-reply@lumen.example"),
             body: Body::Plain("Your sign-in code is 482913.\n\nIt expires in 10 minutes. If you didn't try to sign in to Lumen, you can ignore this message.\n\nLumen".into()),
-            date_ms: now - 3 * MINUTE_MS,
+            // Over an hour old: its ten minutes long gone, it's offered nowhere (sign-in mail).
+            date_ms: now - 75 * MINUTE_MS,
+            unread: true,
+        },
+        // Sign-in mail that just came (the app's mail/signin.rs): a magic link, a bank's code and
+        // a code host's device code, each saying how long it lasts.
+        Card {
+            account: "personal",
+            category: Category::Notifications,
+            subject: "Sign in to Harbor".into(),
+            from: addr("Harbor", "no-reply@harbor.example"),
+            body: Body::Html(r#"<div style="background:#f4f4f2;padding:40px 20px;font-family:-apple-system,Helvetica,Arial,sans-serif;color:#1f1f1f">
+<table role="presentation" width="100%" style="max-width:480px;margin:0 auto;background:#ffffff;border-radius:12px">
+<tr><td style="padding:36px 36px 10px;font-size:22px;font-weight:700;color:#111111">Sign in to Harbor</td></tr>
+<tr><td style="padding:0 36px 24px;font-size:15px;line-height:24px;color:#444444">Use the button below to sign in. This link expires in 15 minutes and can only be used once.</td></tr>
+<tr><td style="padding:0 36px 28px"><a href="https://harbor.example/auth/magic?token=hb_7Qx2LmV9pKd3&amp;email=jordan" style="display:inline-block;background:#1f1f1f;color:#ffffff;text-decoration:none;font-weight:600;font-size:15px;padding:12px 22px;border-radius:8px">Sign in to Harbor</a></td></tr>
+<tr><td style="padding:0 36px 34px;font-size:13px;line-height:20px;color:#8a8a8a">If you didn't try to sign in, you can ignore this email. Someone may have typed your address by mistake.</td></tr>
+</table></div>"#.into()),
+            date_ms: now - MINUTE_MS,
+            unread: true,
+        },
+        Card {
+            account: "personal",
+            category: Category::Notifications,
+            subject: "Your Kestrel Bank verification code".into(),
+            from: addr("Kestrel Bank", "security@kestrelbank.example"),
+            body: Body::Plain("Your Kestrel Bank verification code is 705218.
+
+It expires in 10 minutes. Kestrel Bank will never call, text or email to ask you for this code.
+
+If you didn't try to sign in, call the number on the back of your card.
+
+Kestrel Bank".into()),
+            date_ms: now - 4 * MINUTE_MS,
+            unread: true,
+        },
+        Card {
+            account: "personal",
+            category: Category::Notifications,
+            subject: "Your Forgeline device code".into(),
+            from: addr("Forgeline", "noreply@forgeline.example"),
+            body: Body::Plain("Hi Jordan,
+
+Someone (hopefully you) is signing in to the Forgeline CLI on another device. Enter this code at https://forgeline.example/login/device to finish:
+
+W3K9-QT2F
+
+The code expires in 15 minutes. If this wasn't you, you can ignore this email.
+
+Forgeline".into()),
+            date_ms: now - 7 * MINUTE_MS,
             unread: true,
         },
         Card {

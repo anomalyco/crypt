@@ -364,14 +364,15 @@ impl Worker {
             _ => true,
         })
     }
-    /// This server has a place of its own in the account's history: it fetched it before.
+    /// This server has a place of its own in the account's history: it fetched it before, every
+    /// folder (the app's reminder folder too: another Mac's, with mail, isn't read here yet).
     pub(super) fn own_place(&self, a: &str) -> bool {
         self.store
             .progress(a, source_gmail::STREAM)
             .is_ok_and(|p| p.checkpoint.is_some())
             || self
                 .store
-                .imap_inventory(a)
+                .imap_inventory(a, true)
                 .is_ok_and(|(n, _, done)| n > 0 && done == n)
     }
     /// The feed's newest seq.

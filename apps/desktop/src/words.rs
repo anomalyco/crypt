@@ -1489,6 +1489,8 @@ pub const FORWARD_ATTACHMENT: &str = "Forward as attachment";
 pub const ONLY_CONVERSATION: &str = "Only this conversation";
 
 // Updates and the beta: the app menu (title case there), the window's line and Settings.
+/// Settings › Inbox: the morning brief's line over the inbox ("Since last night: …").
+pub const MORNING_BRIEF: &str = "Morning brief";
 pub const CHECK_FOR_UPDATES: &str = "Check for updates";
 pub const CHECKING_FOR_UPDATES: &str = "Checking for updates…";
 pub const UP_TO_DATE: &str = "Crypt is up to date.";
