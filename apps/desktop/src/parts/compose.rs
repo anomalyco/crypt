@@ -1347,18 +1347,19 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, min
             s.compose_attach(files, tx)
         });
     if card || mail.composing_new() {
-        // Its slot is a message card's (`thread::card_slot`): the same width, corners and
-        // hairline as the cards above it, its words on their text edge (O15). A new message's
-        // too, under its title (O16).
+        // Its slot is a message's (`thread::card_slot`): the same width as the messages above it,
+        // on the page as they are (no card, edge or corners), its words on their text edge (O15).
+        // A new message's too, under its title (O16). Files dragged over it outline it.
         writing_area = writing_area
             .w_full()
             .px(crate::parts::thread::card_slot(look).1)
             .pt(if short { 6.0 } else { 8.0 })
             .pb(4.0)
             .mt(4.0)
-            .radius(10.0)
-            .border(if c.drop_over { 1.5 } else { 1.0 }, if c.drop_over { i.accent } else { i.edge })
             .fill(i.page);
+        if c.drop_over {
+            writing_area = writing_area.radius(10.0).border(1.5, i.accent);
+        }
     } else {
         writing_area = writing_area.w_full();
     }

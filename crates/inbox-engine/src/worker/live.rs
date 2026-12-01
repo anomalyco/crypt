@@ -1,6 +1,10 @@
 //! New mail as it happens: IMAP IDLE on the inbox, checks on demand ("Check for New Mail",
-//! window activation, "Try now") and a shorter poll while a window is active.
+//! "Try now"), a quick look when a window comes forward or the network comes back, and a
+//! shorter poll while a window is active.
 use super::*;
+/// A round or a look for new mail that ended this recently (an IDLE push's included) leaves an
+/// account fresh: the window coming forward again within it looks no further.
+pub(super) const FRESH_FOR: i64 = 15_000;
 /// How often to look for new mail while a window is active.
 pub(super) const FOREGROUND_POLL: Duration = Duration::from_secs(15);
 /// IDLE is renewed before servers drop it (RFC 2177: 29 minutes at most).
@@ -40,8 +44,63 @@ impl Worker {
         }
         Ok(())
     }
+    /// A window came forward, or the network came back: each account that hasn't looked in the
+    /// last FRESH_FOR has a quick look for new mail, at most one under way per account, and an
+    /// IMAP inbox's IDLE is set up again if it went (a sleep, a network change). Gmail: the
+    /// history since the last look (one history.list); IMAP: the inbox's UIDs above the last
+    /// known one on a connection of its own. No backoff is cleared (CheckNow does that), and an
+    /// account cooling down, failing or signed out waits for its own next try.
+    pub(super) fn freshen(&mut self, why: &str) {
+        if !self.auto || self.path == NetworkPath::Offline {
+            return;
+        }
+        let now = submission::now();
+        let mut looked = Vec::new();
+        for a in self.accounts.keys().cloned().collect::<Vec<_>>() {
+            let Some(w) = self.accounts.get(&a) else { continue };
+            let skip = if !matches!(w.state, SyncState::Idle | SyncState::Syncing { .. }) {
+                Some("not syncing")
+            } else if now - w.fresh_ms < FRESH_FOR {
+                Some("fresh")
+            } else if self.heads.contains_key(&a) || (w.job.is_some() && !w.deep) {
+                Some("looking")
+            } else if w.writing {
+                Some("writing")
+            } else if !w.cooldown.lock().unwrap_or_else(|p| p.into_inner()).remaining().is_zero() {
+                Some("cooling down")
+            } else {
+                None
+            };
+            if let Some(skip) = skip {
+                looked.push(format!("{a} {skip}"));
+                continue;
+            }
+            let imap = self.google_config(&a).ok().flatten().is_none();
+            let started = if imap && w.job.is_none() && w.fresh_ms != 0 && self.fetches(&a) {
+                crate::log::ok_or_note("start_idle failed", self.start_idle(&a));
+                self.look_inbox(&a, None)
+            } else {
+                self.check_head(&a, None)
+            };
+            match started {
+                Ok(()) => looked.push(format!("{a} looks")),
+                Err(Fault::Full) => looked.push(format!("{a} busy")),
+                Err(f) => {
+                    looked.push(format!("{a} {f:?}"));
+                    self.sync_end(&a, Err(f));
+                }
+            }
+        }
+        if std::env::var_os("INBOX_METRICS").is_some() {
+            eprintln!("inbox: freshen ({why}): {}", looked.join(", "));
+        }
+    }
     pub(super) fn set_foreground(&mut self, on: bool) {
+        let came_forward = on && !self.foreground;
         self.foreground = on;
+        if came_forward {
+            self.freshen("window");
+        }
         let now = Instant::now();
         for (a, w) in self.accounts.iter_mut() {
             if w.job.is_none() && w.state == SyncState::Idle {

@@ -35,6 +35,11 @@ pub enum Act {
     Open(String),
     /// Settings › Inbox: mark sign-in code mail done once its code is copied.
     DoneAfterCopy(bool),
+    /// A sign-in's link, opened in the browser (signin.rs); without one the engine could read,
+    /// its mail, opened here.
+    SignIn(Key, Option<String>),
+    /// Put sign-ins away: their strip and row actions go, the mail stays (signin.rs).
+    PutAway(Vec<Key>),
 }
 
 /// Cards kept by what they're of, each with the stamp of what it was read from.
@@ -134,6 +139,13 @@ pub fn fresh_code(mail: &Mail, t: &Summary) -> Option<String> {
     if !(-5 * 60 * 1000..CODE_FRESH_MS).contains(&age) {
         return None;
     }
+    // Past the time the mail itself gives ("expires in 10 minutes"): no longer shown as fresh.
+    if let Some(s) = super::signin::of_row(t)
+        && s.stated
+        && mail.clock().now_ms >= s.ends
+    {
+        return None;
+    }
     match of_row(t) {
         Some(Glance::Code(c)) => Some(c.code),
         _ => None,
@@ -175,6 +187,7 @@ impl Mail {
         match act {
             Act::CopyCode(key, code) => {
                 fx.push(Effect::Copy(code));
+                self.use_signins([key.clone()]);
                 if done_after_copy() && self.rights(&key).archive {
                     // Its Done notice says what happened, with Undo.
                     fx.extend(self.step_inner(Event::ArchiveItem(Item::Thread(key)), now));
@@ -188,6 +201,14 @@ impl Mail {
             }
             Act::Open(url) => fx.push(Effect::OpenUrl(url)),
             Act::DoneAfterCopy(on) => set_done_after_copy(on),
+            Act::SignIn(key, link) => {
+                self.use_signins([key.clone()]);
+                match link {
+                    Some(url) => fx.push(Effect::OpenUrl(url)),
+                    None => fx.extend(self.step_inner(Event::Activate(Item::Thread(key)), now)),
+                }
+            }
+            Act::PutAway(keys) => self.use_signins(keys),
         }
         fx
     }

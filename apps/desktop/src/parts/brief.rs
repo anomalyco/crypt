@@ -88,7 +88,16 @@ fn words(m: &Morning, clock: &inbox_core::LocalClock) -> (String, Vec<(Range<usi
             n => format!(", and {n} more."),
         };
         // With more after them, every name is a list item: "Sasha, Marcus, Priya, and 3 more."
-        if more > 0 {
+        // Without a name left (those named were all done with), only how many.
+        if names.is_empty() {
+            if !t.is_empty() {
+                t.push(' ');
+            }
+            t.push_str(&match more {
+                1 => "Since last night, one person wrote.".to_owned(),
+                n => format!("Since last night, {n} people wrote."),
+            });
+        } else if more > 0 {
             if !t.is_empty() {
                 t.push(' ');
             }
@@ -121,27 +130,37 @@ fn words(m: &Morning, clock: &inbox_core::LocalClock) -> (String, Vec<(Range<usi
         if !t.is_empty() {
             t.push(' ');
         }
-        t.push_str("Still ");
-        let start = t.len();
-        t.push_str("waiting on your answer");
-        links.push((start..t.len(), WAITING.to_owned()));
-        t.push_str(": ");
         let (named, more) = people(&m.waiting, m.waiting_total);
         let names: Vec<(String, String)> = named.into_iter().map(|n| (first(&n.who).to_owned(), id(n))).collect();
         let n = names.len();
-        for (i, (said, link)) in names.into_iter().enumerate() {
-            if i > 0 {
-                t.push_str(if more == 0 && i + 1 == n { " and " } else { ", " });
-            }
-            let start = t.len();
-            t.push_str(&said);
-            links.push((start..t.len(), link));
-        }
-        t.push_str(&match more {
-            0 => ".".to_owned(),
-            1 => ", and one more.".to_owned(),
-            n => format!(", and {n} more."),
+        // Without a name left: "3 people are still waiting on your answer."
+        let alone = n == 0;
+        t.push_str(&match (alone, more) {
+            (false, _) => "Still ".to_owned(),
+            (true, 1) => "One person is still ".to_owned(),
+            (true, more) => format!("{more} people are still "),
         });
+        let start = t.len();
+        t.push_str("waiting on your answer");
+        links.push((start..t.len(), WAITING.to_owned()));
+        if alone {
+            t.push('.');
+        } else {
+            t.push_str(": ");
+            for (i, (said, link)) in names.into_iter().enumerate() {
+                if i > 0 {
+                    t.push_str(if more == 0 && i + 1 == n { " and " } else { ", " });
+                }
+                let start = t.len();
+                t.push_str(&said);
+                links.push((start..t.len(), link));
+            }
+            t.push_str(&match more {
+                0 => ".".to_owned(),
+                1 => ", and one more.".to_owned(),
+                n => format!(", and {n} more."),
+            });
+        }
     }
     (t, links)
 }
@@ -157,6 +176,8 @@ pub fn page(s: &App, k: &Kit, body: El) -> El {
         .grow(1.0)
         .min_h(0.0)
         .growth(GrowthSpec { spring: crate::shell::turn::GAP, edge: rune::edge::NO_MASK })
+        // Fresh sign-in mail over the list, on every tab (parts/signin.rs).
+        .children(crate::parts::signin::strip(s, k).map(El::arrives_whole))
         .children(block(s, k).map(El::arrives_whole))
         .child(body.arrives_whole().animated_changes());
     if s.mail.brief_leaving() {

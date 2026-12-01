@@ -126,6 +126,7 @@ pub fn command(req: &Req) -> Command {
         Req::ActAll { scope, revision, action, except, .. } => Command::SubmitMailAll { scope, revision, action, except },
         Req::Probe { query, .. } => Command::View(query),
         Req::Months { scope, .. } => Command::MonthCounts { scope },
+        Req::SignIns => Command::View(crate::mail::signin::query()),
         Req::Changes { scope, since, .. } => Command::ListChanges { scope, since, limit: 500 },
         Req::Undo { op, mail: true } => Command::UndoMail(op),
         Req::Undo { op, .. } => Command::Undo(op),

@@ -128,6 +128,10 @@ pub struct Native {
     notice_said: Option<String>,
     /// When a debug build's INBOX_TEST_WAKE posts its wake.
     wake_at: Option<Instant>,
+    /// A debug build's INBOX_TEST_REFOCUS: when the mail was ready, and the steps taken.
+    refocus: Option<(Instant, usize)>,
+    /// The list's conversation rows INBOX_METRICS last logged.
+    rows_said: Option<usize>,
     /// The launch's decision about a store that couldn't be opened or read (launch.rs).
     launch: launch::Launch,
     /// A text field has the keyboard (Undo and Redo are its own then).
@@ -429,6 +433,36 @@ pub(crate) fn tend(s: &mut App, tx: &mut Tx) {
     {
         foreground(s, true);
     }
+    // And of the window going to the back and coming forward, which a locked console never
+    // gives either: INBOX_TEST_REFOCUS="b2,f20" sends it back 2 s after the mail is ready and
+    // forward at 20 s, through the window's own handler.
+    if cfg!(debug_assertions)
+        && !s.native.headless
+        && s.mail.ready()
+        && let Ok(steps) = inbox_api::lab_var!("INBOX_TEST_REFOCUS")
+    {
+        let steps: Vec<(bool, f64)> = steps.split(',').filter_map(|t| Some((t.starts_with('f'), t.get(1..)?.parse::<f64>().ok()?))).collect();
+        let (ready, done) = *s.native.refocus.get_or_insert((Instant::now(), 0));
+        if let Some(&(on, at)) = steps.get(done) {
+            let at = ready + Duration::from_secs_f64(at);
+            if Instant::now() >= at {
+                s.native.refocus = Some((ready, done + 1));
+                window_focus(s, on);
+                tx.wake_after(Duration::ZERO);
+            } else {
+                tx.wake_after(at - Instant::now());
+            }
+        }
+    }
+    // For INBOX_METRICS in a lab build: the list's conversation rows as their number changes,
+    // with the wall clock, so a run without a screen can say when new mail reached the list.
+    if crate::mailer::LAB && std::env::var_os("INBOX_METRICS").is_some() {
+        let n = s.mail.list().held().iter().filter(|r| matches!(r, inbox_api::Row::Thread(_) | inbox_api::Row::Stack(_))).count();
+        if s.native.rows_said != Some(n) {
+            s.native.rows_said = Some(n);
+            eprintln!("inbox: list rows {n} at {} ms", inbox_core::time::now_ms());
+        }
+    }
     quicklook::test(s, tx);
     // And of a draft with a file, which the file panel can't give a locked console:
     // INBOX_TEST_ATTACH=path attaches it to the first draft opened, once, as a drop would.
@@ -715,8 +749,19 @@ fn system() -> String {
     "Linux".to_owned()
 }
 
-/// The window became active (true) or resigned, was closed or hidden (false): the engine checks
-/// for new mail every 15 s only while a window is in front, at its poll interval otherwise.
+/// The window came forward (true) or went to the back (false): the engine is told, and what's
+/// being written is kept as it goes (another app, the Attach panel).
+pub(crate) fn window_focus(s: &mut App, focused: bool) {
+    foreground(s, focused);
+    if !focused {
+        s.composer.save_if_dirty();
+    }
+}
+
+/// The window became active (true) or resigned, was closed or hidden (false): coming forward,
+/// the engine has a quick look for new mail on each account that hasn't looked in the last 15 s
+/// (worker/live.rs `freshen`), then checks more often while a window is in front, at its poll
+/// interval otherwise.
 pub(crate) fn foreground(s: &mut App, on: bool) {
     if s.native.headless || s.native.foreground == Some(on) {
         return;
@@ -724,7 +769,7 @@ pub(crate) fn foreground(s: &mut App, on: bool) {
     if s.submit_native(inbox_api::Command::SetForeground(on)).is_some() {
         s.native.foreground = Some(on);
         if std::env::var_os("INBOX_METRICS").is_some() {
-            eprintln!("inbox: in front {on}");
+            eprintln!("inbox: in front {on} at {} ms", inbox_core::time::now_ms());
         }
         // Back from System Settings, perhaps, where the person allowed it.
         if on && *s.mail.overlay() == crate::mail::Overlay::Settings {

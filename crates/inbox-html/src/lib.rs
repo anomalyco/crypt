@@ -337,6 +337,7 @@ struct PreparedMeta {
     leading_blank_pt: f32,
     blocked_pictures: usize,
     design_on_page: bool,
+    ground: Option<[u8; 3]>,
 }
 
 /// What preparation took away of the sender's that isn't their design (`PreparedHtml::cleared`).
@@ -352,8 +353,9 @@ pub struct Cleared {
     pub grounds_left: usize,
 }
 
-/// Reply payload for `WorkerCmd::Relayout`: updated content height plus pre-painted visible tiles.
-type RelayoutResult = Option<(f32, Vec<(usize, PaintedTile)>)>;
+/// Reply payload for `WorkerCmd::Relayout`: updated content height plus pre-painted visible tiles,
+/// and the message's ground at the new width (`ground::page_ground`).
+type RelayoutResult = Option<(f32, Vec<(usize, PaintedTile)>, Option<[u8; 3]>)>;
 
 enum WorkerCmd {
     Prepare {
@@ -527,7 +529,9 @@ impl WorkerState {
                             tiles.push((idx, paint_stored_tile(stored, y, h)));
                         }
                     }
-                    (stored.height_pt, tiles)
+                    let painted: Vec<&PaintedTile> = tiles.iter().map(|(_, t)| t).collect();
+                    let ground = ground::page_ground(&stored.doc, &painted, stored.backdrop_rgba);
+                    (stored.height_pt, tiles, ground)
                 });
                 let _ = reply.send(out).ok();
                 if let Some(then) = then {
@@ -1119,11 +1123,15 @@ impl WorkerState {
                 stage("a11y");
                 (tiles, a11y)
             };
+            // The colour the message paints to its edges, as laid out and drawn (its first tiles).
+            let painted: Vec<&PaintedTile> = std::iter::once(&initial_tile).chain(&more_tiles).collect();
+            let ground = ground::page_ground(&stored.doc, &painted, stored.backdrop_rgba);
+            stage("ground");
 
-            (stored, (blocked, pictures), verdict, stats, (initial_tile, more_tiles, a11y_nodes), (overflow_pt, design, cleared, leading_blank_pt, blocked_pictures, design_on_page))
+            (stored, (blocked, pictures), verdict, stats, (initial_tile, more_tiles, a11y_nodes), (overflow_pt, design, cleared, leading_blank_pt, blocked_pictures, design_on_page, ground))
         }));
 
-        let (stored, (blocked_remote_urls, picture_urls), fallback_verdict, stats, (initial_tile, more_tiles, a11y_nodes), (overflow_pt, design_width_pt, cleared, leading_blank_pt, blocked_pictures, design_on_page)) =
+        let (stored, (blocked_remote_urls, picture_urls), fallback_verdict, stats, (initial_tile, more_tiles, a11y_nodes), (overflow_pt, design_width_pt, cleared, leading_blank_pt, blocked_pictures, design_on_page, ground)) =
             res.map_err(|_| PrepareError::EnginePanic)?;
         let doc_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let height_pt = stored.height_pt;
@@ -1160,6 +1168,7 @@ impl WorkerState {
             leading_blank_pt,
             blocked_pictures,
             design_on_page,
+            ground,
             footprint,
         })
     }
@@ -1262,6 +1271,7 @@ impl HtmlEngine {
             leading_blank_pt: meta.leading_blank_pt,
             blocked_pictures: meta.blocked_pictures,
             design_on_page: meta.design_on_page,
+            ground: meta.ground,
             relayout: None,
             footprint: meta.footprint,
             released: false,
@@ -1303,6 +1313,8 @@ pub struct PreparedHtml {
     leading_blank_pt: f32,
     blocked_pictures: usize,
     design_on_page: bool,
+    /// `ground`, as last laid out.
+    ground: Option<[u8; 3]>,
     /// A relayout on its way (`relayout_then`): its answer, and the width and scale asked for.
     relayout: Option<(mpsc::Receiver<RelayoutResult>, f32, f32)>,
     /// Its elements, laid-out text and pictures' bytes as prepared (`approx_bytes`), kept here
@@ -1465,6 +1477,16 @@ impl PreparedHtml {
         self.leading_blank_pt
     }
 
+    /// The colour the message paints to its own edges from top to bottom, under its design (the
+    /// sender's page: the body's or the outermost full-width wrapper's background, as drawn, dark
+    /// mode's adaptation included), when it differs from the reader's page; None when the
+    /// reader's page shows at its edges, or when that isn't certain (a picture or gradient, a band
+    /// or picture reaching an edge). For a host that carries it on past the message's sides, so
+    /// the message isn't a box on a box. Follows relayouts.
+    pub fn ground(&self) -> Option<[u8; 3]> {
+        self.ground.filter(|_| self.surface_mode == SurfaceMode::AppPage)
+    }
+
     /// Take the pre-painted tile 0 (0..min(height, 512 pt)) computed off-thread during prepare().
     /// Allows the UI layer to display the first frame with 0 ms raster work on the UI thread.
     pub fn take_initial_tile(&mut self) -> Option<PaintedTile> {
@@ -1536,10 +1558,11 @@ impl PreparedHtml {
                 self.initial_tile = None;
                 self.more_tiles.clear();
                 self.a11y = None;
-                let (h, tiles) = res?;
+                let (h, tiles, ground) = res?;
                 self.width_pt = w;
                 self.scale = s;
                 self.height_pt = h;
+                self.ground = ground;
                 Some((h, tiles))
             }
             Err(mpsc::TryRecvError::Empty) => None,
@@ -1578,11 +1601,12 @@ impl PreparedHtml {
                 then: None,
             })
             .is_ok()
-            && let Ok(Some((h, _))) = worker::answer(&reply_rx)
+            && let Ok(Some((h, _, ground))) = worker::answer(&reply_rx)
         {
             self.width_pt = width_pt.max(120.0);
             self.scale = scale.clamp(0.5, 4.0);
             self.height_pt = h;
+            self.ground = ground;
         }
         self.height_pt
     }
@@ -3099,6 +3123,21 @@ fn oversized_cells(doc: &mut HtmlDocument) -> usize {
     {
         let base: &blitz_dom::BaseDocument = doc;
         let px = |id: blitz_dom::NodeId, prop: &str| -> f32 { base.resolved_style_value(id, prop).trim().strip_suffix("px").and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(0.0) };
+        let fixed_css_width = |n: &blitz_dom::Node| -> Option<f32> {
+            let s = n.primary_styles()?;
+            let w = &s.get_position().width;
+            if w.is_auto() {
+                return None;
+            }
+            let dbg = format!("{w:?}");
+            if dbg.contains("Calc") || dbg.contains("FitContent") {
+                return None;
+            }
+            let start = dbg.find("Length(")? + "Length(".len();
+            let end = start + dbg[start..].find(')')?;
+            dbg[start..end].trim().trim_end_matches("px").trim().parse::<f32>().ok().filter(|&v| v > 0.0)
+        };
+        type RowCell = (blitz_dom::NodeId, Option<f32>, f32, bool);
         for (id, node) in base.tree().iter() {
             if !node.element_data().is_some_and(|e| &*e.name.local == "table") || node.primary_styles().is_none() || base.resolved_style_value(id, "display") == "none" {
                 continue;
@@ -3113,21 +3152,26 @@ fn oversized_cells(doc: &mut HtmlDocument) -> usize {
                         st.split(';').filter_map(|d| d.split_once(':')).any(|(k, v)| k.trim().eq_ignore_ascii_case("width") && v.replace("!important", "").trim().ends_with('%'))
                     })
             });
+            let auto_table = !share_table
+                && node.element_data().and_then(declared_px).is_none()
+                && node.primary_styles().is_some_and(|s| s.get_position().width.is_auto());
             let cells: Vec<blitz_dom::NodeId> = node.layout_children.borrow().as_ref().map(|c| c.to_vec()).unwrap_or_default();
-            // Row by row: what its cells are given, padding included, against the table's width.
-            let mut rows: Vec<(Option<blitz_dom::NodeId>, Vec<(blitz_dom::NodeId, f32, f32)>)> = Vec::new();
+            // Row by row: what its cells are given, padding included (for content-box), against the table's width.
+            let mut rows: Vec<(Option<blitz_dom::NodeId>, Vec<RowCell>)> = Vec::new();
             for c in cells {
                 let Some(cn) = base.get_node(c) else { continue };
                 if !cn.element_data().is_some_and(|e| matches!(&*e.name.local, "td" | "th")) || base.resolved_style_value(c, "display") == "none" {
                     continue;
                 }
                 let pad = px(c, "padding-left") + px(c, "padding-right") + px(c, "border-left-width") + px(c, "border-right-width");
+                let border_box = base.resolved_style_value(c, "box-sizing") == "border-box";
+                let extra = if border_box { 0.0 } else { pad };
                 // The width the sender wrote (the resolved one is the used width, which every
                 // cell has); none for a cell left to the table.
-                let given = cn.element_data().and_then(declared_px).map_or(0.0, |w| w + pad);
+                let given = cn.element_data().and_then(declared_px).map(|w| w + extra);
                 match rows.iter_mut().find(|(r, _)| *r == cn.parent) {
-                    Some((_, v)) => v.push((c, given, pad)),
-                    None => rows.push((cn.parent, vec![(c, given, pad)])),
+                    Some((_, v)) => v.push((c, given, pad, border_box)),
+                    None => rows.push((cn.parent, vec![(c, given, pad, border_box)])),
                 }
             }
             let one_row = rows.len() == 1;
@@ -3138,28 +3182,124 @@ fn oversized_cells(doc: &mut HtmlDocument) -> usize {
             // share of it, so it's made fixed; a table of more rows is left automatic.
             let fixed_ok = one_row && node.element_data().is_some_and(|e| share_table || declared_width(e).is_some());
             for (_, row) in rows {
-                // A single-cell auto table can inflate past the containing cell. Keep its
-                // width hint inside that cell; fit_narrow_tables handles multi-column rows.
-                let mut width = width;
-                if row.len() == 1 && !share_table && node.element_data().and_then(declared_px).is_none() {
+                // CSS 2.1 §17.5.2.2: a single-cell auto-width table shrinks its preferred cell
+                // width to fit a capped ancestor (e.g. a centered body with `max-width: 420px`,
+                // a capped outer wrapper, or a fixed-width containing cell) rather than inflating
+                // past it. Keep the capped pixel width hint (a percentage on an auto table collapses
+                // the table to min-content); fit_narrow_tables handles multi-column rows.
+                if row.len() == 1 && auto_table {
+                    if matches!(base.resolved_style_value(id, "position").as_str(), "absolute" | "fixed") {
+                        continue;
+                    }
+                    let (c, given_decl, pad, border_box) = row[0];
+                    let Some(cn) = base.get_node(c) else { continue };
+                    let Some(el) = cn.element_data() else { continue };
+                    let extra = if border_box { 0.0 } else { pad };
+                    let Some(given) = given_decl.or_else(|| fixed_css_width(cn).map(|w| w + extra)) else {
+                        continue;
+                    };
+                    let mut cap_room: Option<f32> = None;
+                    let tl = node.final_layout();
+                    let t_hpb = tl.padding.left + tl.padding.right + tl.border.left + tl.border.right;
+                    let t_mw = px(id, "max-width");
+                    if t_mw > 0.0 {
+                        let max_inner = if base.resolved_style_value(id, "box-sizing") == "border-box" {
+                            (t_mw - t_hpb).max(0.0)
+                        } else {
+                            t_mw
+                        };
+                        if max_inner > 0.0 {
+                            cap_room = Some(max_inner);
+                        }
+                    }
+                    let mut inset = t_hpb;
+                    if let Some(ts) = node.primary_styles() {
+                        if !ts.get_margin().margin_left.is_auto() {
+                            inset += tl.margin.left.max(0.0);
+                        }
+                        if !ts.get_margin().margin_right.is_auto() {
+                            inset += tl.margin.right.max(0.0);
+                        }
+                    }
                     let mut up = node.parent;
-                    while let Some(parent) = up.and_then(|p| base.get_node(p)) {
-                        if let Some(el) = parent.element_data()
-                            && matches!(el.name.local.as_ref(), "td" | "th")
-                            && declared_px(el).is_some()
-                        {
-                            let cell = parent.final_layout();
-                            let room = cell.size.width - cell.padding.left - cell.padding.right - cell.border.left - cell.border.right;
+                    while let Some(aid) = up {
+                        let Some(an) = base.get_node(aid) else { break };
+                        up = an.parent;
+                        let Some(ael) = an.element_data() else { continue };
+                        let Some(as_) = an.primary_styles() else { continue };
+                        let tag = ael.name.local.as_ref();
+                        if matches!(tag, "tr" | "tbody" | "thead" | "tfoot") {
+                            continue;
+                        }
+                        let disp = base.resolved_style_value(aid, "display");
+                        if matches!(disp.as_str(), "inline" | "contents" | "none") {
+                            continue;
+                        }
+                        let al = an.final_layout();
+                        let hpb = al.padding.left + al.padding.right + al.border.left + al.border.right;
+                        let is_cell_disp = disp == "table-cell";
+                        let abox = base.resolved_style_value(aid, "box-sizing") == "border-box";
+                        let used_content = (al.size.width - hpb).max(0.0);
+
+                        // CSS 2.1 §10.4: max-width caps blocks and tables (including body), not table-cells.
+                        let max_w = if is_cell_disp { 0.0 } else { px(aid, "max-width") };
+                        if max_w > 0.0 {
+                            let max_content = if abox { (max_w - hpb).max(0.0) } else { max_w };
+                            let avail = if used_content > 0.0 { used_content.min(max_content) } else { max_content };
+                            let room = (avail - inset).max(0.0);
                             if room > 0.0 {
-                                width = width.min(room);
+                                cap_room = Some(cap_room.map_or(room, |r| r.min(room)));
+                            }
+                        }
+
+                        // Explicit fixed pixel width (HTML attr, inline style, or stylesheet; excludes auto/%).
+                        if let Some(w_px) = fixed_css_width(an) {
+                            let w_content = if abox { (w_px - hpb).max(0.0) } else { w_px };
+                            let avail = if used_content > 0.0 { used_content.min(w_content) } else { w_content };
+                            let room = (avail - inset).max(0.0);
+                            if room > 0.0 {
+                                cap_room = Some(cap_room.map_or(room, |r| r.min(room)));
                             }
                             break;
                         }
-                        up = parent.parent;
+
+                        inset += hpb;
+                        if !is_cell_disp {
+                            if !as_.get_margin().margin_left.is_auto() {
+                                inset += al.margin.left.max(0.0);
+                            }
+                            if !as_.get_margin().margin_right.is_auto() {
+                                inset += al.margin.right.max(0.0);
+                            }
+                        }
+                        if tag == "html" {
+                            break;
+                        }
                     }
+                    let Some(room) = cap_room else { continue };
+                    if given <= room + 1.0 {
+                        continue;
+                    }
+                    let floor2 = |v: f32| ((v + 1e-3) * 100.0).floor() / 100.0;
+                    if declared_width(el).is_some_and(|(_, in_style)| !in_style) {
+                        let target = if border_box { room } else { (room - pad).max(0.0) };
+                        let px_int = (target + 1e-3).floor().max(0.0) as u32;
+                        changes.push((c, local_name!("width"), px_int.to_string()));
+                    } else {
+                        let old = el.attr(local_name!("style")).unwrap_or("").trim().trim_end_matches(';').to_owned();
+                        let has_imp = old
+                            .split(';')
+                            .filter_map(|d| d.split_once(':'))
+                            .rfind(|(k, _)| k.trim().eq_ignore_ascii_case("width"))
+                            .is_some_and(|(_, v)| v.to_ascii_lowercase().contains("!important"));
+                        let imp = if has_imp { " !important" } else { "" };
+                        let add = format!("box-sizing:border-box{imp};width:{}px{imp}", floor2(room));
+                        changes.push((c, local_name!("style"), if old.is_empty() { add } else { format!("{old};{add}") }));
+                    }
+                    continue;
                 }
-                let sum: f32 = row.iter().map(|(_, g, _)| g).sum();
-                let all_given = row.iter().all(|(_, g, pad)| *g > *pad);
+                let all_given = row.iter().all(|(_, g, _, _)| g.is_some());
+                let sum: f32 = row.iter().filter_map(|(_, g, _, _)| *g).sum();
                 // A row that doesn't fit its table, or that fills a share-sized table exactly (it
                 // pushed the table to its own size: 0121's 398 in 398, where a browser has 375).
                 // A row with room to spare is left to Blitz (`stretch_fixed_cells` spreads it).
@@ -3175,7 +3315,8 @@ fn oversized_cells(doc: &mut HtmlDocument) -> usize {
                 }
                 // Each cell its share of the row, padding and borders inside it, as a browser
                 // shrinks (or spreads) them to fit.
-                for (c, given, pad) in row {
+                for (c, given, pad, border_box) in row {
+                    let Some(given) = given else { continue };
                     let Some(el) = base.get_node(c).and_then(|n| n.element_data()) else { continue };
                     let floor = |v: f32| (v * 100.0).floor() / 100.0;
                     // Written where the sender wrote it, so it ranks as theirs did against their
@@ -3187,7 +3328,7 @@ fn oversized_cells(doc: &mut HtmlDocument) -> usize {
                         let add = format!("box-sizing:border-box;width:{}%", floor(given / sum * 100.0));
                         changes.push((c, local_name!("style"), if old.is_empty() { add } else { format!("{old};{add}") }));
                     } else {
-                        let content = (given / sum * width - pad).max(0.0);
+                        let content = if border_box { given / sum * width } else { (given / sum * width - pad).max(0.0) };
                         changes.push((c, local_name!("width"), format!("{}%", floor(content / width * 100.0))));
                     }
                 }

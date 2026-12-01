@@ -23,6 +23,8 @@ pub enum Group {
     Settings,
     /// A question's answer: the conversations it comes from (the app's know.rs).
     Answer,
+    /// Fresh sign-in codes and links (the app's mail/signin.rs).
+    SignIn,
 }
 
 impl Group {
@@ -37,6 +39,7 @@ impl Group {
             Group::Appearance => "Appearance",
             Group::Settings => "Settings",
             Group::Answer => "Answer",
+            Group::SignIn => "Sign-in",
         }
     }
 }

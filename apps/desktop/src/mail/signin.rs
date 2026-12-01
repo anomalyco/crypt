@@ -1,0 +1,225 @@
+//! Sign-in mail in the inbox: a magic link or a one-time code that just came, offered where the
+//! person is looking (parts/signin.rs draws it). inbox_core::signin reads the words, the engine
+//! adds what only the message has (its link, when it stops working: Summary.signin), and the
+//! code comes from glance.rs's own rule over the row's subject and start.
+//!
+//! Where they come from: the newest conversations of every inbox, all splits, asked of the
+//! engine whenever the directory moves on (a sign-in filed under Other still shows on
+//! Important), and the list on screen. Nothing here is kept on disk: a sign-in lasts an hour at
+//! most, and what was used or put away is remembered for this session.
+
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::rc::Rc;
+
+use inbox_api::{Answer, Fault, Key, Row, Summary, ViewQuery};
+use inbox_core::signin as words;
+use inbox_core::{MailScope, PresetId, Route};
+
+use super::{Mail, Req};
+
+/// How many of the inboxes' newest conversations are looked at.
+const PAGE: usize = 30;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// A magic link: one press signs in.
+    Link,
+    /// A one-time code to type.
+    Code,
+    /// A device code to type on another screen, usually with the page to type it on.
+    Device,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignIn {
+    pub kind: Kind,
+    /// Who it signs in to: "Harbor" of "Sign in to Harbor", else the sender's name.
+    pub service: String,
+    /// The code as it's typed (a device code keeps its hyphen).
+    pub code: Option<String>,
+    /// https, on the sender's own domain (the engine's reading). None: Open opens the mail.
+    pub link: Option<String>,
+    /// When it stops counting (ms since the Unix epoch).
+    pub ends: i64,
+    /// Whether ends is the mail's own word ("expires in 15 minutes"), not the 15-minute rule.
+    pub stated: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Found {
+    pub key: Key,
+    pub date_ms: i64,
+    pub sign: SignIn,
+}
+
+/// The fresh sign-ins as last counted, with what they were counted at: the page's and the
+/// list's versions, and the second.
+type Counted = Option<((u64, u64, i64), Rc<Vec<Found>>)>;
+
+/// The sign-ins' state in the mail model.
+#[derive(Default)]
+pub(super) struct SignIns {
+    /// The newest conversations of every inbox, as the engine last answered.
+    page: Vec<Summary>,
+    /// The directory revision the page was asked at, and whether that ask is out.
+    asked: Option<u64>,
+    busy: bool,
+    /// Copied, opened or put away here: not offered again.
+    used: HashSet<Key>,
+    /// Moves on whenever what's offered may have changed (a page, a use, an expiry).
+    rev: u64,
+    /// What was offered at the last count, kept for the frame's readers.
+    found: RefCell<Counted>,
+}
+
+/// A row's sign-in, read from its subject, its start and the engine's facts; None on mail the
+/// impostor guard flags and on everything that isn't one.
+pub fn of_row(t: &Summary) -> Option<SignIn> {
+    let f = &t.facts;
+    if t.impostor.is_some() || !words::intent(&f.subject, &f.preview) {
+        return None;
+    }
+    let facts = t.signin.clone().unwrap_or_default();
+    let expires = facts.expires.or_else(|| words::lasts(&f.preview).map(|ms| f.date + ms));
+    let ends = words::ends(f.date, expires);
+    let service = words::service(&f.subject, &f.sender);
+    let make = |kind, code, link| Some(SignIn { kind, service: service.clone(), code, link, ends, stated: expires.is_some() });
+    if let Some(code) = words::device_code(&f.subject, &f.preview) {
+        return make(Kind::Device, Some(code), facts.link);
+    }
+    if let Some(code) = super::glance::code(&f.subject, &f.preview) {
+        return make(Kind::Code, Some(code), None);
+    }
+    if facts.link.is_some() || words::says_link(&f.subject) {
+        return make(Kind::Link, None, facts.link);
+    }
+    None
+}
+
+/// The engine's ask for the page: the inboxes' newest, every split.
+pub(crate) fn query() -> ViewQuery {
+    ViewQuery { route: Route { scope: MailScope::Inboxes, all: true, ..Route::default() }, limit: PAGE, ..ViewQuery::new(PresetId::Column) }
+}
+
+/// "expires in 14 min", or how long ago it came when it states no expiry.
+pub fn when_words(s: &SignIn, date_ms: i64, now_ms: i64) -> String {
+    if s.stated {
+        let left = ((s.ends - now_ms).max(0) + 59_999) / 60_000;
+        return format!("expires in {left} min");
+    }
+    match (now_ms - date_ms) / 60_000 {
+        ..=0 => "just now".to_owned(),
+        n => format!("{n} min ago"),
+    }
+}
+
+impl Mail {
+    /// The now sign-ins are counted at: the clock as the app keeps it.
+    fn signin_now(&self) -> i64 {
+        self.clock.now_ms
+    }
+
+    /// Every fresh sign-in in the inbox not used or put away here, newest first.
+    pub fn signins(&self) -> Rc<Vec<Found>> {
+        let now = self.signin_now();
+        let stamp = (self.signins.rev, self.list.version, now / 1000);
+        if let Some((s, v)) = self.signins.found.borrow().as_ref()
+            && *s == stamp
+        {
+            return v.clone();
+        }
+        let mut seen: HashSet<&Key> = HashSet::new();
+        let mut out = Vec::new();
+        let held = self.list.held().iter().filter_map(|r| match r {
+            Row::Thread(t) | Row::Member { row: t, .. } => Some(t),
+            _ => None,
+        });
+        for t in self.signins.page.iter().chain(held) {
+            if !seen.insert(&t.key) || self.signins.used.contains(&t.key) || self.list.removed.contains(&t.key) {
+                continue;
+            }
+            if let Some(sign) = of_row(t).filter(|s| words::fresh(t.facts.date, s.stated.then_some(s.ends), now) && now < s.ends) {
+                out.push(Found { key: t.key.clone(), date_ms: t.facts.date, sign });
+            }
+        }
+        out.sort_by_key(|f| std::cmp::Reverse(f.date_ms));
+        let v = Rc::new(out);
+        *self.signins.found.borrow_mut() = Some((stamp, v.clone()));
+        v
+    }
+
+    /// A row's own sign-in action, shown while two or more are fresh (one is the strip's).
+    pub fn signin_of_row(&self, key: &Key) -> Option<Found> {
+        let all = self.signins();
+        if all.len() < 2 {
+            return None;
+        }
+        all.iter().find(|f| f.key == *key).cloned()
+    }
+
+    /// A row's sign-in while it's fresh, however many there are (its spoken label).
+    pub fn signin_fresh(&self, key: &Key) -> Option<Found> {
+        self.signins().iter().find(|f| f.key == *key).cloned()
+    }
+
+    /// What the list's rows show of sign-ins moved on (for the list's version).
+    pub fn signins_rev(&self) -> u64 {
+        self.signins.rev
+    }
+
+    /// Used (copied, opened) or put away: offered no more.
+    pub(super) fn use_signins(&mut self, keys: impl IntoIterator<Item = Key>) {
+        self.signins.used.extend(keys);
+        self.signins.rev += 1;
+        self.revs.list += 1;
+    }
+
+    /// The page's ask, when the directory has moved on since the last one.
+    pub(super) fn signin_request(&mut self) -> Option<Req> {
+        let revision = self.dir.revision;
+        if !self.ready || self.signins.busy || self.signins.asked == Some(revision) {
+            return None;
+        }
+        self.signins.busy = true;
+        self.signins.asked = Some(revision);
+        Some(Req::SignIns)
+    }
+
+    /// The ask never went (the engine away): asked again at the next pump.
+    pub(super) fn signin_unsent(&mut self) {
+        self.signins.busy = false;
+        self.signins.asked = None;
+    }
+
+    pub(super) fn signin_answer(&mut self, result: Result<Answer, Fault>) {
+        self.signins.busy = false;
+        // A failed read keeps the last page; the next revision asks again.
+        if let Ok(Answer::View(v)) = result {
+            self.signins.page = v.rows.into_iter().filter_map(|r| if let Row::Thread(t) = r { Some(t) } else { None }).collect();
+            self.signins.rev += 1;
+            self.revs.list += 1;
+        }
+    }
+
+    /// Time moved on (wall clock ms, the app's own now): the clock follows while a sign-in is
+    /// offered, so its minutes count down and it goes when it ends. The next moment worth a
+    /// look: the next minute while one shows, or when the soonest ends.
+    pub fn signin_tick(&mut self, now_ms: i64) -> Option<i64> {
+        let before = self.signins();
+        if before.is_empty() {
+            return None;
+        }
+        if now_ms > self.clock.now_ms {
+            self.clock.now_ms = now_ms;
+        }
+        let after = self.signins();
+        if after.len() != before.len() {
+            self.signins.rev += 1;
+            self.revs.list += 1;
+        }
+        let soonest = after.iter().map(|f| f.sign.ends).min()?;
+        let minute = (now_ms / 60_000 + 1) * 60_000;
+        Some(soonest.min(minute))
+    }
+}

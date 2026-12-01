@@ -174,6 +174,10 @@ pub struct Settings {
     /// Saved replies, put in a message with ";" and their name, or from ⌘K (the app's snippets.rs).
     #[serde(default)]
     pub snippets: Vec<Snippet>,
+    /// The morning brief's line over the inbox ("Since last night: …"); off unless turned on. A
+    /// profile from before it was a choice has none stored, and reads as off.
+    #[serde(default)]
+    pub morning_brief: bool,
 }
 
 /// A saved reply: its name, as typed after ";", and what it says ({first name} and {name} are
@@ -235,6 +239,7 @@ impl Default for Settings {
             auto_images: true,
             trusted_senders: std::collections::BTreeSet::new(),
             snippets: Vec::new(),
+            morning_brief: false,
         }
     }
 }

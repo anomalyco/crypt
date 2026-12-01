@@ -14,6 +14,7 @@ pub mod mailbox;
 pub mod model;
 mod random;
 pub mod settings;
+pub mod signin;
 pub mod time;
 pub mod views;
 

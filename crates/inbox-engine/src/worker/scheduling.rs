@@ -239,6 +239,7 @@ impl Worker {
             .remove(a);
     }
     pub(super) fn set_network(&mut self, path: NetworkPath) -> Result<()> {
+        let back = self.path == NetworkPath::Offline && path != NetworkPath::Offline;
         self.real_path = path;
         if self.peers.is_some() {
             self.mesh_network();
@@ -327,6 +328,10 @@ impl Worker {
             if self.peers.is_none() || self.fetches(&a) && !self.mesh_rests() {
                 self.repair(&a)?;
             }
+        }
+        // Back online: what came meanwhile, now (IMAP's IDLE went with the connection).
+        if back {
+            self.freshen("network");
         }
         Ok(())
     }
@@ -658,26 +663,37 @@ impl Worker {
             if !self.accounts.get(a).is_some_and(|w| w.job.is_some()) {
                 return self.start_sync(a, id, None);
             }
-            // A fresh connection checks the snapshot's high UID. It never advances the
-            // historical cursor; a concurrent page can safely observe the same entry.
-            let remote = self.remote(a)?;
-            let dir = self.dir.clone();
-            let account = a.to_owned();
-            let epoch = self.accounts[a].epoch;
-            let abort = self.jobs.spawn(async move {
-                let result = source_imap::INVENTORY_READ.scope(None, async {
-                    let (src, _, discovery, _) = remote.open(&dir, true).await?;
-                    let stream = discovery.collections.iter().find(|c| c.role == s::Role::Inbox).ok_or(Fault::Invalid)?.key.clone();
-                    let progress = Store::open(&dir, false)?.progress(&account, &stream)?;
-                    let page = src.pull(s::PullRequest { new_only: true, stream, progress, page_size: 32 }).await?;
-                    if let s::PageEnd::Deferred(f) = page.end { return Err(Fault::Provider(f)) }
-                    Ok(page)
-                }).await;
-                Done::Head { a: account, epoch, result }
-            });
-            self.heads.insert(a.into(), HeadWatch { behind: true, wait: id.into_iter().collect(), lane: Lane::new(Priority::Fresh), abort });
-            return Ok(());
+            return self.look_inbox(a, id);
         }
+        self.look_history(a, id)
+    }
+    /// IMAP: the inbox's new mail only, on a connection of its own: the UIDs above the
+    /// snapshot's high one, 32 at most (a round reads the rest). A fresh connection checks the
+    /// snapshot's high UID. It never advances the historical cursor; a concurrent page can safely
+    /// observe the same entry. The caller has checked the account is not cooling down, writing
+    /// or already looking.
+    pub(super) fn look_inbox(&mut self, a: &str, id: Option<u64>) -> Result<()> {
+        let remote = self.remote(a)?;
+        let dir = self.dir.clone();
+        let account = a.to_owned();
+        let epoch = self.accounts[a].epoch;
+        let abort = self.jobs.spawn(async move {
+            let result = source_imap::INVENTORY_READ.scope(None, async {
+                let (src, _, discovery, _) = remote.open(&dir, true).await?;
+                let stream = discovery.collections.iter().find(|c| c.role == s::Role::Inbox).ok_or(Fault::Invalid)?.key.clone();
+                let progress = Store::open(&dir, false)?.progress(&account, &stream)?;
+                let page = src.pull(s::PullRequest { new_only: true, stream, progress, page_size: 32 }).await?;
+                if let s::PageEnd::Deferred(f) = page.end { return Err(Fault::Provider(f)) }
+                Ok(page)
+            }).await;
+            Done::Head { a: account, epoch, result }
+        });
+        self.heads.insert(a.into(), HeadWatch { behind: true, wait: id.into_iter().collect(), lane: Lane::new(Priority::Fresh), abort });
+        Ok(())
+    }
+    /// Gmail: the history since the last look (one history.list, 2 units), or the newest inbox
+    /// mail while a backlog downloads.
+    fn look_history(&mut self, a: &str, id: Option<u64>) -> Result<()> {
         self.store
             .mark_check(a, jiff::Timestamp::now().as_millisecond())?;
         let google::Remote::Google(c, api) = self.remote(a)? else {
@@ -828,9 +844,26 @@ impl Worker {
                 }
             }
             if !self.google_clients.contains_key(&a) {
+                // More new mail than one look reads: a round for the rest, now.
+                if matches!(page.end, s::PageEnd::More(_))
+                    && let Some(w) = self.accounts.get_mut(&a)
+                    && w.job.is_none()
+                {
+                    w.due = Instant::now();
+                }
                 if !page.changes.is_empty() {
                     self.store.ingest_target(&a, page.changes)?;
+                    // As a round's new mail: the person's rules, the screener, then the list,
+                    // and the read-ahead for its previews (else they wait for the next round).
+                    self.autopilot_turn();
+                    if self.fetches(&a) {
+                        self.screen_turn();
+                    }
                     self.changed(vec![a.clone()], vec![], true, true, true, false)?;
+                    if self.fetches(&a) {
+                        self.down.remove(&a);
+                        self.warm(&a)?;
+                    }
                 }
                 delta.complete = true;
                 return Ok(delta);
@@ -952,6 +985,11 @@ impl Worker {
                 .record_sync_time(&a, jiff::Timestamp::now().as_millisecond())?;
             Ok(d)
         });
+        if result.is_ok()
+            && let Some(w) = self.accounts.get_mut(&a)
+        {
+            w.fresh_ms = submission::now();
+        }
         if let Err(f) = result {
             if f.unavailable() || f == Fault::AuthRequired {
                 self.pause_warm(&a);

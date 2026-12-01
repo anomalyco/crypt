@@ -31,6 +31,7 @@ pub mod chips;
 pub mod snippets;
 pub mod rules;
 pub mod glance;
+pub mod signin;
 pub mod impostor;
 pub mod agents;
 pub mod shortcuts;

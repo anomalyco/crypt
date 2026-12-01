@@ -267,6 +267,7 @@ fn run(args: &[String], out: &Path) -> Result<(), String> {
                     "pictures": panel.pictures, "on_page": panel.on_page, "found": panel.found, "copied": panel.copied, "spoken": panel.spoken, "find_ms": panel.find_ms, "overlaps": panel.overlaps, "placeholder_share": panel.placeholder_share,
                     "prepare_ms": panel.timing.map(|t| t.0), "first_tile_ms": panel.timing.map(|t| t.1),
                     "layout_ms": panel.layout_ms,
+                    "ground": panel.ground.map(hex), "edge": panel.edge().map(|(c, _)| hex(c)), "edge_share": panel.edge().map(|(_, s)| s),
                 }));
                 if full && panel.px_w > 0 {
                     let p = out.join("full").join(format!("{n:04}-{theme}-{width}.png"));
@@ -478,6 +479,8 @@ struct Panel {
     reasons: Vec<String>,
     timing: Option<(f64, f64)>,
     layout_ms: f64,
+    /// `PreparedHtml::ground`: the colour the message paints to its edges, when not the page's.
+    ground: Option<[u8; 3]>,
     page: [u8; 4],
     px_w: u32,
     px_h: u32,
@@ -536,6 +539,7 @@ fn render(engine: &HtmlEngine, body: &Body, look: &Look, cap: f32, dark_mode: Op
         reasons: Vec::new(),
         timing: None,
         layout_ms: 0.0,
+        ground: None,
         page,
         px_w: 0,
         px_h: 0,
@@ -566,6 +570,7 @@ fn render(engine: &HtmlEngine, body: &Body, look: &Look, cap: f32, dark_mode: Op
     panel.blocked = doc.blocked_remote_urls().len();
     panel.timing = Some((ms, doc.stats().first_tile_paint_ms));
     panel.layout_ms = doc.stats().layout_ms();
+    panel.ground = doc.ground();
     let band = doc.surface_mode() == SurfaceMode::LightPaperCard;
     panel.surface = if band { "band" } else { "page" };
     let verdict = doc.fallback_verdict();
@@ -622,6 +627,30 @@ fn render(engine: &HtmlEngine, body: &Body, look: &Look, cap: f32, dark_mode: Op
     panel.px_h = h;
     panel.rgba = rgba;
     panel
+}
+
+fn hex(c: [u8; 3]) -> String {
+    format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2])
+}
+
+impl Panel {
+    /// The commonest colour down the painted body's left and right edges, and its share of them
+    /// (the pixels' own account of the message's ground, to check `ground` against).
+    fn edge(&self) -> Option<([u8; 3], f32)> {
+        let (w, h) = (self.px_w as usize, self.px_h as usize);
+        if w == 0 || h == 0 || self.rgba.len() < w * h * 4 {
+            return None;
+        }
+        let mut counts: std::collections::HashMap<[u8; 3], usize> = std::collections::HashMap::new();
+        for y in 0..h {
+            for x in [0, w - 1] {
+                let p = (y * w + x) * 4;
+                *counts.entry([self.rgba[p], self.rgba[p + 1], self.rgba[p + 2]]).or_default() += 1;
+            }
+        }
+        let (&c, &n) = counts.iter().max_by_key(|(c, n)| (**n, **c))?;
+        Some((c, n as f32 / (2 * h) as f32))
+    }
 }
 
 const MARGIN: f32 = 20.0;

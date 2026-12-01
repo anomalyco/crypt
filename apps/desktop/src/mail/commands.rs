@@ -100,6 +100,10 @@ const FILTER_UNREAD: &[Hotkey] = &[Hotkey::shift(Key::Char('u'))];
 const FILTER_STARRED: &[Hotkey] = &[Hotkey::shift(Key::Char('s'))];
 /// Leaving a list from the conversation (⌘U, as other mail apps have it).
 pub(crate) const UNSUBSCRIBE: &[Hotkey] = &[Hotkey::primary(Key::Char('u'))];
+/// The newest fresh sign-in's code, and its link (mail/signin.rs). While writing these are the
+/// composer's Add Cc and To, so they're offered only outside it.
+pub(crate) const SIGNIN_COPY: &[Hotkey] = &[Hotkey { key: Key::Char('c'), shift: true, primary: true }];
+pub(crate) const SIGNIN_OPEN: &[Hotkey] = &[Hotkey { key: Key::Char('o'), shift: true, primary: true }];
 
 /// Every single-letter command, whether or not it can run where the keys are: the keyboard
 /// tells a refused command (its letters after it mustn't act) from a letter that's no command.
@@ -219,6 +223,11 @@ pub(super) fn build(s: &Mail) -> Vec<Command> {
     // A new message covers the list: nothing is done to the row behind it. So does the
     // attachment browser.
     let covered = s.composing_new() || s.browsing();
+    // The link under the pointer or with the keys as the menu opened: Copy link and Open link
+    // first; else Copy link… for one of the message's (mail/links.rs).
+    if !covered {
+        super::links::commands(s, &mut out);
+    }
     match s.alone_target().map(|k| Item::Thread(k.clone())).or_else(|| s.cursor()).filter(|_| !covered && !(s.in_drafts() && s.finder().is_none() && s.list_shown())) {
         Some(Item::Thread(key)) => {
             if let Some(t) = s.summary(&key) {
@@ -483,6 +492,22 @@ pub(super) fn build(s: &Mail) -> Vec<Command> {
     // A sign-in code: the open conversation's, or the cursor's row's while it's fresh.
     if let Some((key, code)) = s.code_target().filter(|_| !covered) {
         out.push(cmd(Conversation, format!("{} {code}", crate::parts::glance::COPY_CODE), Event::Glance(crate::mail::smart::Act::CopyCode(key, code.clone())), &[]));
+    }
+    // Fresh sign-ins across the inboxes (signin.rs): the newest code and link on their keys.
+    if !covered && *s.reply() == Reply::Closed && !s.composing_new() {
+        let (mut copy_key, mut open_key) = (true, true);
+        for f in s.signins().iter().take(4) {
+            let who = &f.sign.service;
+            if let Some(code) = &f.sign.code {
+                let keys = if std::mem::take(&mut copy_key) { SIGNIN_COPY } else { &[] };
+                out.push(cmd(Group::SignIn, format!("Copy code {code} · {who}"), Event::Glance(crate::mail::smart::Act::CopyCode(f.key.clone(), code.clone())), keys));
+            }
+            if f.sign.kind == super::signin::Kind::Link {
+                let keys = if std::mem::take(&mut open_key) { SIGNIN_OPEN } else { &[] };
+                let words = if f.sign.link.is_some() { format!("Open sign-in link · {who}") } else { format!("Open sign-in email · {who}") };
+                out.push(cmd(Group::SignIn, words, Event::Glance(crate::mail::smart::Act::SignIn(f.key.clone(), f.sign.link.clone())), keys));
+            }
+        }
     }
     if s.can_undo() {
         out.push(cmd(Conversation, "Undo", Event::Undo, UNDO));
@@ -1209,6 +1234,9 @@ fn alias(event: &Event) -> &'static str {
         Event::Rule(super::rules::Act::New(_)) => "rule rules autopilot filter automate automation when if",
         Event::Split(_) => "tab split saved search filter tab",
         Event::Glance(crate::mail::smart::Act::CopyCode(..)) => "otp 2fa verification sign-in login passcode",
+        Event::Glance(crate::mail::smart::Act::SignIn(..)) => "magic link sign-in login log in verify",
+        Event::Link(_) => "url address web",
+        Event::CommandsWith(v) if v == super::links::PICK_VERB => "url address web",
         Event::Contributed(id) => crate::contributed::words(id),
         Event::Files(_) => "attachments documents pictures photos",
         Event::ForwardAttachment => "eml original",

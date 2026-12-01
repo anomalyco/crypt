@@ -294,7 +294,7 @@ fn view(s: &DemoApp, cx: &mut Cx<DemoApp>) -> El {
         |app, ev, _tx| match ev {
             HtmlViewEvent::HoverLink(url) => app.hovered_url = url,
             HtmlViewEvent::OpenLink(url) => app.last_clicked_url = Some(url),
-            HtmlViewEvent::CopiedText(_) => {}
+            HtmlViewEvent::CopiedText(_) | HtmlViewEvent::Menu(_) => {}
         },
     );
     column = column.child(body_el);

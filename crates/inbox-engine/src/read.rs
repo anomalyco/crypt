@@ -382,7 +382,7 @@ pub(super) fn directory(store: &Store, revision: u64, meta: &Meta) -> Result<Dir
                     }
                 }
                 "imap" => {
-                    let (n, started, done) = store.imap_inventory(&info.id)?;
+                    let (n, started, done) = store.imap_inventory(&info.id, false)?;
                     if started == 0 {
                         BackfillState::NotStarted
                     } else if done == n {
@@ -665,6 +665,22 @@ pub(crate) fn newest_impostor(store: &Store, a: &str, c: &str, owners: &[String]
         clipped: false,
     };
     Ok(guarded(store, a, header, owners).2)
+}
+/// The sign-in a conversation's newest message holds (inbox_core::signin): its link, from its
+/// original HTML or its text, and when it says it stops working (date: the message's). None when
+/// it holds neither.
+pub(crate) fn newest_signin(store: &Store, a: &str, c: &str, date: i64) -> inbox_store::Result<Option<SignInFacts>> {
+    /// The most of a message's HTML read for its link.
+    const HTML_MAX: usize = 512 * 1024;
+    let Some(m) = store.newest_message(a, c)? else { return Ok(None) };
+    let text = m.text.as_deref().unwrap_or(&m.preview);
+    // HTML the reader itself would refuse (over its limit, unreadable) gives no link; the row
+    // stands, and the text may still have one.
+    let html = store.html_original(a, c, &m.id).ok().flatten();
+    let html = html.as_deref().map(|b| String::from_utf8_lossy(&b[..b.len().min(HTML_MAX)]));
+    let link = inbox_core::signin::link(html.as_deref(), text, m.from.address.as_deref());
+    let expires = inbox_core::signin::lasts(text).map(|ms| date + ms);
+    Ok((link.is_some() || expires.is_some()).then_some(SignInFacts { link, expires }))
 }
 #[allow(clippy::too_many_arguments)]
 fn reader_page(

@@ -573,8 +573,9 @@ pub enum Command {
     Remove(String),
     Sync(String),
     /// Look for new mail now: one account, or every account (None). Clears the backoff, so a
-    /// failing account tries again at once ("Try now"); call it on window activation and from
-    /// "Check for New Mail". Answers `Configured` at once; results arrive as usual.
+    /// failing account tries again at once ("Try now"); call it from "Check for New Mail" and
+    /// after a wake. (Window activation is `SetForeground(true)`, which has its own quick look.)
+    /// Answers `Configured` at once; results arrive as usual.
     CheckNow(Option<String>),
     /// What arrived since `after` (a seq from an earlier page; 0 for all kept): messages that
     /// came in after their account was first caught up, still unread and in an inbox, never
@@ -584,6 +585,10 @@ pub enum Command {
     /// Whether a window of the app is active. While it is, new mail is checked every 15 s
     /// (Gmail: one history.list, 2 quota units; IMAP without IDLE: one sync round); otherwise
     /// at the poll interval (60 s). IMAP servers with IDLE report new mail as it arrives.
+    /// Coming forward (false to true) has a quick look for new mail on each account that hasn't
+    /// finished one in the last 15 s and has none under way: Gmail one history.list, IMAP the
+    /// inbox's new UIDs on a connection of its own (and IDLE set up again if it went). No backoff
+    /// is cleared; the network coming back (`NetworkChanged` from Offline) looks the same way.
     SetForeground(bool),
     CheckNew(String),
     NetworkChanged(NetworkPath),

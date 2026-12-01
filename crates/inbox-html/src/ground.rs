@@ -310,6 +310,102 @@ pub(crate) fn drop_grounds(doc: &mut HtmlDocument, design: &[NodeId], white_as_p
     out
 }
 
+/// How close (CSS px) to the message's left or right edge a box must come to count as reaching it.
+const EDGE: f32 = 3.0;
+
+/// The colour the message paints to its own edges, top to bottom, under everything else: the
+/// sender's page (`bgcolor` or `background-color` on the body or html, or on the outermost
+/// wrapper that spans the whole message), as drawn, after the dark pass. The chain of boxes that
+/// each cover the whole message is followed from the root down, and its innermost solid colour is
+/// the ground. None where there's no such colour (the reader's page shows at the edges), where it's
+/// the reader's own (`backdrop`, within a hair), or where it isn't sure: a picture or a gradient
+/// on that chain; another colour, a picture or a border reaching the left or right edge (a
+/// full-width band or hero would be left inset if the ground carried on past it); or the edges
+/// of the painted `tiles` not in that colour.
+pub(crate) fn page_ground(doc: &HtmlDocument, tiles: &[&crate::PaintedTile], backdrop: [u8; 4]) -> Option<[u8; 3]> {
+    let base: &BaseDocument = doc;
+    let root = base.try_root_element()?;
+    let page_w = root.final_layout().size.width;
+    let page_h = crate::content_height(base);
+    if page_w <= 0.0 || page_h <= 0.0 {
+        return None;
+    }
+    let shown = |id: NodeId| base.get_node(id).is_some_and(|n| n.is_element() && n.primary_styles().is_some() && base.resolved_style_value(id, "display") != "none");
+    let rect = |id: NodeId| {
+        let n = base.get_node(id)?;
+        let at = n.absolute_position(0.0, 0.0);
+        let size = n.final_layout().size;
+        (size.width > 0.0 && size.height > 0.0).then_some((at.x, at.y, size.width, size.height))
+    };
+    // The root's background is the canvas's, painted under all of the message (content that runs on
+    // below its box too, as in a browser); a box inside it covers the message only where its own
+    // box does.
+    let covers = |id: NodeId| id == root.id || rect(id).is_some_and(|(x, y, w, h)| x <= 0.5 && x + w >= page_w - 0.5 && y <= 0.5 && y + h >= page_h - 0.5);
+    let colour_of = |id: NodeId| solid_gradient(&base.resolved_style_value(id, "background-image")).or_else(|| solid(&base.resolved_style_value(id, "background-color")));
+    // Down the boxes that each cover the whole message (html, body, a 100% wrapper table, its
+    // row and cell), the innermost colour painted over the ones around it.
+    let mut ground = None;
+    let mut chain = HashSet::new();
+    let mut at = Some(root.id);
+    while let Some(id) = at.take() {
+        if !covers(id) || chain.len() > 64 {
+            break;
+        }
+        chain.insert(id);
+        if picture(base, id) {
+            return None;
+        }
+        if let Some(c) = colour_of(id) {
+            ground = Some(c);
+        }
+        let node = base.get_node(id)?;
+        at = node.children.iter().copied().rfind(|&c| shown(c) && covers(c));
+    }
+    let ground = ground?;
+    let near = |a: [u8; 3], b: [u8; 3], by: u8| a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= by);
+    if near(ground, [backdrop[0], backdrop[1], backdrop[2]], 3) {
+        return None;
+    }
+    // Nothing else drawn against the left or right edge: a band, a picture, a rule or a box's
+    // border there would show the ground carried on beyond it as a frame.
+    for (id, node) in base.tree().iter() {
+        if chain.contains(&id) || !node.is_element() || node.primary_styles().is_none() {
+            continue;
+        }
+        let Some((x, _, w, _)) = rect(id) else { continue };
+        let (left, right) = (x <= EDGE, x + w >= page_w - EDGE);
+        if !(left || right) || !shown(id) {
+            continue;
+        }
+        let tag = node.element_data().map_or("", |e| e.name.local.as_ref());
+        if matches!(tag, "img" | "svg" | "video" | "picture" | "canvas" | "iframe") || picture(base, id) {
+            return None;
+        }
+        if colour_of(id).is_some_and(|c| !near(c, ground, 2)) {
+            return None;
+        }
+        let border = node.final_layout().border;
+        let side = |s: &str, w: f32| w > 0.0 && solid(&base.resolved_style_value(id, &format!("border-{s}-color"))).is_some_and(|c| !near(c, ground, 2));
+        if (left && side("left", border.left)) || (right && side("right", border.right)) {
+            return None;
+        }
+    }
+    // And the pixels say so: the painted edges are the ground, but for a stray antialiased one. Within
+    // a hair: a card's wide shadow or a faint overlay reaching the edges (#e9edf3 drawn over an
+    // #eef2f7 page) would show as a seam where the ground carries on.
+    for tile in tiles {
+        let (w, h) = (tile.width_px as usize, tile.height_px as usize);
+        if w == 0 || h == 0 || tile.rgba.len() < w * h * 4 {
+            continue;
+        }
+        let off = (0..h).flat_map(|y| [y * w, y * w + w - 1]).filter(|&p| !near([tile.rgba[p * 4], tile.rgba[p * 4 + 1], tile.rgba[p * 4 + 2]], ground, 2)).count();
+        if off * 50 > h * 2 {
+            return None;
+        }
+    }
+    Some(ground)
+}
+
 fn set_styles(doc: &mut HtmlDocument, changes: &[(NodeId, String)]) {
     let qual = QualName::new(None, ns!(), local_name!("style"));
     let mut m = doc.mutate();

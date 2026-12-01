@@ -69,9 +69,22 @@ fn open_link(url: &str) -> Option<HtmlViewEvent> {
     (inbox_html::link_opens(url) != inbox_html::LinkOpen::Never).then(|| HtmlViewEvent::OpenLink(url.to_owned()))
 }
 
+/// What a secondary press in a message (right-click, control-click, or the Menu key and Shift+F10
+/// on a link with the keys) was on: the host's menu for it opens at `at`, in window points.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MenuAt {
+    /// The link's destination, as the message wrote it.
+    pub link: Option<String>,
+    /// The link's words, as assistive technology reads them.
+    pub words: String,
+    /// The message's selected text, if any.
+    pub selection: Option<String>,
+    pub at: (f32, f32),
+}
+
 /// Events emitted by `html_body_view` to the host app. The component never opens URLs or
 /// mutates global state on its own.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum HtmlViewEvent {
     /// Pointer entered, moved onto, or left a link destination.
     HoverLink(Option<String>),
@@ -79,6 +92,8 @@ pub enum HtmlViewEvent {
     OpenLink(String),
     /// User copied selected text (already written to \`Tx::copy\`; reported for toast/status).
     CopiedText(String),
+    /// A secondary press on a link or on selected text: the host's context menu.
+    Menu(MenuAt),
 }
 
 struct CachedTile {
@@ -604,6 +619,12 @@ impl HtmlViewState {
         self.inner.borrow().doc.leading_blank_pt()
     }
 
+    /// The colour the message paints to its own edges, when it isn't the reader's page
+    /// (`PreparedHtml::ground`): a host can carry it on past the message's sides.
+    pub fn ground(&self) -> Option<[u8; 3]> {
+        self.inner.borrow().doc.ground()
+    }
+
     /// Whether the mail was scaled down to fit its width.
     pub fn fitted(&self) -> bool {
         self.inner.borrow().doc.fitted()
@@ -638,6 +659,26 @@ impl HtmlViewState {
 
     pub fn hovered_link(&self) -> Option<&str> {
         self.hovered_link.as_deref()
+    }
+
+    /// What a secondary press at (x, y), in the document's points, is on: the link there (its
+    /// destination and words) and the selected text. None on neither.
+    fn menu_at(&self, link: Option<(String, String)>, x: f32, y: f32, at: (f32, f32)) -> Option<MenuAt> {
+        let st = self.inner.borrow();
+        if st.doc.relayout_pending() || st.doc.released() {
+            return None;
+        }
+        let link = link.or_else(|| {
+            let nodes = st.a11y.as_ref()?;
+            nodes.iter().rev().find(|n| n.url.is_some() && x >= n.rect[0] && x < n.rect[0] + n.rect[2] && y >= n.rect[1] && y < n.rect[1] + n.rect[3]).map(|n| (n.url.clone().unwrap_or_default(), n.text.clone()))
+        });
+        let link = link.filter(|(u, _)| !reader_own(u));
+        let selection = if st.doc.has_selection() { st.doc.selected_text().filter(|t| !t.trim().is_empty()) } else { None };
+        if link.is_none() && selection.is_none() {
+            return None;
+        }
+        let (link, words) = link.map_or((None, String::new()), |(u, w)| (Some(u), w));
+        Some(MenuAt { link, words, selection, at })
     }
 
     pub fn tile_count(&self) -> usize {
@@ -1077,7 +1118,7 @@ pub fn html_body_view<S: 'static>(
             .h(height_pt)
             .children(roots.into_iter().map(|i| a11y_tree::<S>(&state.key_tag, &nodes, &children_of, i, on_event, access_mut.clone())))
     });
-    let (m_ref, m_mut, m_drag, m_key) = (access_mut.clone(), access_mut.clone(), access_mut.clone(), access_mut.clone());
+    let (m_ref, m_mut, m_drag, m_key, m_menu) = (access_mut.clone(), access_mut.clone(), access_mut.clone(), access_mut.clone(), access_mut.clone());
     // As wide as the message was laid out, or narrower when the column is (a window being
     // resized): then it lays out again at its new width, and until that lands what doesn't fit
     // is cut at its edge rather than running past the pane.
@@ -1139,6 +1180,16 @@ pub fn html_body_view<S: 'static>(
             }
             used
         });
+    // A right-click on the selection (or a link the layer over it missed): the host's menu. Only
+    // where the platform has native menus: the web keeps the browser's own.
+    if rune::popup_menu_supported() {
+        body = body.on_secondary_press_local(move |s: &mut S, p: PointerEvent, tx: &mut Tx| {
+            let at = m_menu(s).and_then(|v| v.guard("menu", || v.menu_at(None, p.x - pad_x, p.y - pad_y, (p.window_x, p.window_y))).flatten());
+            if let Some(m) = at {
+                on_event(s, HtmlViewEvent::Menu(m), tx);
+            }
+        });
+    }
 
     if let Some(p) = paper {
         body = body.px(pad_x).py(pad_y).fill(mix(p.fill, p.under, p.dim.clamp(0.0, 1.0)));
@@ -1234,6 +1285,7 @@ fn a11y_node<S: 'static>(tag: &str, i: usize, n: &A11yNode, origin: [f32; 2], on
             }
             Some(url) => {
                 let (open, enter) = (url.clone(), url.clone());
+                let menu = (access.clone(), url.clone(), n.text.clone());
                 // Where it really goes, read after its words (the reader's foot line, for VoiceOver).
                 let goes = inbox_html::check_link(&n.text, &url).map(|c| if c.mismatch { format!("Goes to {}, not where its words say", c.host) } else { format!("Goes to {}", c.host) });
                 // Rune presses an element on Space; Return, as for a link in a browser, here.
@@ -1243,7 +1295,8 @@ fn a11y_node<S: 'static>(tag: &str, i: usize, n: &A11yNode, origin: [f32; 2], on
                     Some(d) => e.description(d),
                     None => e,
                 };
-                e.href(url)
+                let e = e
+                    .href(url)
                     .focusable(true)
                     .radius(3.0)
                     .cursor(Cursor::Pointer)
@@ -1270,7 +1323,20 @@ fn a11y_node<S: 'static>(tag: &str, i: usize, n: &A11yNode, origin: [f32; 2], on
                             return true;
                         }
                         false
-                    })
+                    });
+                // Right-click, or the Menu key and Shift+F10 with the keys on it: its menu (where
+                // the platform has native menus; the web keeps the browser's own).
+                if !rune::popup_menu_supported() {
+                    return e;
+                }
+                e.on_secondary_press(move |s: &mut S, p: rune::PointerPress, tx: &mut Tx| {
+                    let (access, url, words) = &menu;
+                    let link = Some((url.clone(), words.clone()));
+                    let at = access(s).and_then(|v| v.guard("menu", || v.menu_at(link, x, y, (p.x, p.y))).flatten());
+                    if let Some(m) = at {
+                        on_event(s, HtmlViewEvent::Menu(m), tx);
+                    }
+                })
             }
             None => e.role("link"),
         },
