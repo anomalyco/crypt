@@ -1,0 +1,128 @@
+{
+  "about": "Loader decisions on top of catalog.json (the research, kept as it was written). Each entry replaces the named fields of one record and says why. build.rs reads both and refuses an entry for an id or a field it doesn't know. Keys: any catalog field, plus add_domains, add_mx_suffixes and trust (\"checked\" or \"unchecked\", required wherever imap or smtp is set to a server).",
+  "records": {
+    "gmail": {
+      "why": "Today's table and known(), in use and tested: Gmail's IMAP and SMTP for the app-password route, its app-password page, its tint (G's blue, gsi/client). Google's MX is the Workspace record's (a domain of one's own at Google is Workspace).",
+      "mx_suffixes": [],
+      "imap": { "host": "imap.gmail.com", "port": 993, "security": "implicit" },
+      "smtp": { "host": "smtp.gmail.com", "port": 465, "security": "implicit" },
+      "trust": "checked",
+      "password": "app-password-if-2fa",
+      "app_password_url": "https://myaccount.google.com/apppasswords",
+      "brand_color": "#4285F4"
+    },
+    "google-workspace": {
+      "why": "Today's table: Workspace by Google's MX (google.com, googlemail.com), with Gmail's servers and app-password page, and Google's blue.",
+      "mx_suffixes": ["google.com", "googlemail.com"],
+      "imap": { "host": "imap.gmail.com", "port": 993, "security": "implicit" },
+      "smtp": { "host": "smtp.gmail.com", "port": 465, "security": "implicit" },
+      "trust": "checked",
+      "password": "app-password-if-2fa",
+      "app_password_url": "https://myaccount.google.com/apppasswords",
+      "brand_color": "#4285F4"
+    },
+    "microsoft-outlook": {
+      "why": "Today's table keeps outlook.co.uk; Microsoft's MX hosts belong to Microsoft 365 (a domain of one's own at Microsoft); the tint is the logo's blue square (#00A4EF, checked in ms-symbollockup_mssymbol_19.svg). enable_imap stays as the catalog has it: Microsoft's own page says POP and IMAP access is disabled by default.",
+      "add_domains": ["outlook.co.uk"],
+      "mx_suffixes": [],
+      "brand_color": "#00A4EF"
+    },
+    "microsoft-365": {
+      "why": "Today's by_mx (mail.protection.outlook.com and anything at outlook.com) plus the catalog's Microsoft MX hosts (protection.outlook.com, mx.microsoft): all a domain of one's own at Microsoft. Tint as Outlook.com's.",
+      "mx_suffixes": ["mail.protection.outlook.com", "protection.outlook.com", "mx.microsoft", "outlook.com"],
+      "brand_color": "#00A4EF"
+    },
+    "icloud": {
+      "why": "Today's known(): the whole address as the username (Apple's page 102525 says the full address works when the name part doesn't), the account's security page for app passwords, and MX at icloud.com. Tint: the catalog's #0071E3 (machine-found in icloud.com's CSS); the sheet's #42B8FB is not in icloud.com/favicon.ico, its cited source, at any size.",
+      "username": "address",
+      "app_password_url": "https://account.apple.com/account/manage/section/security",
+      "add_mx_suffixes": ["icloud.com"]
+    },
+    "yahoo": {
+      "why": "Today's app-password page (the account's security page) and tint (#7D2EFF, the app icon's fill). yahoo.co.jp moves to the catalog's yahoo-japan: Yahoo! JAPAN is its own service with its own servers.",
+      "app_password_url": "https://login.yahoo.com/account/security",
+      "brand_color": "#7D2EFF"
+    },
+    "aol": {
+      "why": "Today's known(): an app password always, from the account's security page (the catalog has no page and says only with two-step sign-in, from an article that no longer reads without a script). Tint #3399FF (aol.com's msapplication-TileColor #39f).",
+      "password": "app-password",
+      "app_password_url": "https://login.aol.com/account/security",
+      "brand_color": "#3399FF"
+    },
+    "fastmail": {
+      "why": "Today's app-password page (Fastmail's own settings page, not the help article) and tint (#0067B9, found in fastmail.com's CSS; the catalog's #243959 is unchecked).",
+      "app_password_url": "https://app.fastmail.com/settings/security/apps",
+      "brand_color": "#0067B9"
+    },
+    "pobox": {
+      "why": "A domain of one's own at messagingengine.com is Fastmail's (today's by_mx); Pobox addresses are still known by their own domain.",
+      "mx_suffixes": []
+    },
+    "zoho-com": {
+      "why": "Today's name and app-password page. enable_imap stays as the catalog has it: Zoho's own page says to enable IMAP access in webmail before configuring a client.",
+      "name": "Zoho Mail",
+      "app_password_url": "https://accounts.zoho.com/home#security/app_password"
+    },
+    "gmx-com": {
+      "why": "Today's known(): SMTP on 587 STARTTLS (GMX's support page documents it beside 465), an app password with two-step sign-in, GMX's settings page, gmx.us, and the tint from GMX's favicon.svg (#2289F7; the catalog's #00368B is unchecked). IMAP switched on first: support.gmx.com/pop-imap/toggle.html says POP3/IMAP sync is deactivated by default.",
+      "add_domains": ["gmx.us"],
+      "smtp": { "host": "mail.gmx.com", "port": 587, "security": "starttls" },
+      "trust": "checked",
+      "password": "app-password-if-2fa",
+      "app_password_url": "https://www.gmx.com/mail/settings/",
+      "enable_imap": { "required": true, "url": "https://support.gmx.com/pop-imap/toggle.html" },
+      "brand_color": "#2289F7"
+    },
+    "gmx-net": {
+      "why": "Today's known(): the whole address as the username (GMX's server page doesn't say the local part), SMTP on 587 STARTTLS (GMX's first choice on that page), an app password with two-step sign-in (hilfe.gmx.net/sicherheit/2fa/anwendungsspezifisches-passwort.html) from GMX's settings page. enable_imap stays as the catalog has it (GMX: IMAP ist standardmäßig ausgeschaltet).",
+      "username": "address",
+      "smtp": { "host": "mail.gmx.net", "port": 587, "security": "starttls" },
+      "trust": "checked",
+      "password": "app-password-if-2fa",
+      "app_password_url": "https://www.gmx.net/mail/settings/"
+    },
+    "yandex": {
+      "why": "Today's known(): an app password (Yandex's own client page: create an app password, then enter your username and the app password) from Yandex ID's app-password page. Tint: the catalog's #F8604A (machine-found on yandex.com); the sheet's #F86024 is not in mail.yandex.com's favicon.",
+      "password": "app-password",
+      "app_password_url": "https://id.yandex.com/security/app-passwords"
+    },
+    "mail-ru": {
+      "why": "Today's known(): an app password (help.mail.ru: create a special password for the mail program; the usual password won't sign in) from the account's security page.",
+      "password": "app-password",
+      "app_password_url": "https://id.mail.ru/security"
+    },
+    "proton": {
+      "why": "Today's table: protonmail.ch, the one-line note, Proton's purple (#6D4AFF, found on proton.me/mail; unchecked in the catalog).",
+      "add_domains": ["protonmail.ch"],
+      "note": "Proton Mail needs Proton Mail Bridge running on this computer.",
+      "brand_color": "#6D4AFF"
+    },
+    "gandi-mail": {
+      "why": "The same provider as gandi (same name, same servers): one record answers its MX.",
+      "mx_suffixes": []
+    },
+    "ovh-mx-plan": {
+      "why": "The same provider as ovhcloud (same IMAP host; OVHcloud documents SMTP on both 587 and 465): one record answers its MX.",
+      "mx_suffixes": []
+    },
+    "abv": {
+      "why": "No IMAP (the record's kind); its SMTP host alone is never used.",
+      "smtp": null
+    },
+    "sina": {
+      "why": "Its help page is published over http only; the app opens https pages only.",
+      "app_password_url": null,
+      "enable_imap": { "required": true, "url": null }
+    },
+    "sina-cn": {
+      "why": "Its help page is published over http only; the app opens https pages only.",
+      "app_password_url": null,
+      "enable_imap": { "required": true, "url": null }
+    },
+    "sina-vip": {
+      "why": "Its help page is published over http only; the app opens https pages only.",
+      "app_password_url": null,
+      "enable_imap": { "required": true, "url": null }
+    }
+  }
+}

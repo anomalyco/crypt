@@ -902,8 +902,10 @@ pub(crate) fn search_page(
     // them in their place): an exact subject, an exact sender, then mail from the people the
     // person writes to most. Picked among the 100 newest matches.
     let mut top = 0;
-    // The person's own name or address is on all their mail: newest first, nothing above it.
-    if offset == 0 && snap.hits.len() > 1 && !st.names_the_person(&p)? {
+    // The person's own name or address is on all their mail: newest first, nothing above it. So
+    // is a search of filters alone (the app's ⇧U, "is:unread"): there's nothing to rank by.
+    let filters_only = plain.is_empty() && p.filters.from.is_empty() && p.filters.to.is_empty() && p.filters.subject.is_empty();
+    if offset == 0 && snap.hits.len() > 1 && !filters_only && !st.names_the_person(&p)? {
         let words = text.trim().to_lowercase();
         let plain_text = p.filters.from.is_empty() && p.filters.subject.is_empty() && p.filters.to.is_empty() && !words.contains(':');
         let strip = |s: &str| {

@@ -23,7 +23,70 @@ pub(crate) struct Reply {
     pub codes: Vec<Code<'static>>,
     /// Untagged responses no parser could read, even after repair; skipped, not fatal.
     pub skipped: usize,
+    pub first_issue: Option<&'static str>,
 }
+impl Reply {
+    pub fn uids(self) -> Result<Vec<u32>> {
+        self.data.into_iter().find_map(|d| match d {
+            Data::Search(items, _) => Some(items.into_iter().map(|n| n.get()).collect()),
+            _ => None,
+        }).ok_or(Error::Protocol)
+    }
+}
+// RFC 9051 servers can return ESEARCH for an ordinary UID SEARCH. The codec
+// handles SEARCH; translate only the bounded UID result for our one outstanding tag.
+fn inventory_esearch(raw: &[u8]) -> Option<Data<'static>> {
+    let raw = raw.strip_suffix(b"\r\n")?;
+    let mut fields = raw.splitn(3, |b| *b == b' ');
+    if fields.next()? != b"*" || !fields.next()?.eq_ignore_ascii_case(b"ESEARCH") { return None }
+    let mut rest = fields.next()?;
+    if rest.get(..5).is_some_and(|tag| tag.eq_ignore_ascii_case(b"(TAG ")) {
+        let tag = &rest[5..];
+        let end = string_end(tag, 0)?;
+        let value = &tag[..end];
+        let matches = value == b"\"G\"" || value.first() == Some(&b'{')
+            && value.iter().position(|b| *b == b'\n').is_some_and(|i| &value[i+1..] == b"G");
+        if !matches { return None }
+        rest = tag[end..].strip_prefix(b") ")?;
+    }
+    let (marker, mut rest) = rest.split_at(rest.iter().position(|b| *b == b' ').unwrap_or(rest.len()));
+    if !marker.eq_ignore_ascii_case(b"UID") { return None }
+    let mut ids = Vec::new();
+    let mut count = None;
+    let mut extrema = false;
+    while !rest.is_empty() {
+        let fields = rest.strip_prefix(b" ")?;
+        let space = fields.iter().position(|b| *b == b' ')?;
+        let key = &fields[..space];
+        let tail = &fields[space+1..];
+        let end = value_end(tail)?;
+        let value = &tail[..end];
+        rest = &tail[end..];
+        if key.eq_ignore_ascii_case(b"ALL") {
+            for range in std::str::from_utf8(value).ok()?.split(',') {
+                let (lo, hi) = range.split_once(':').unwrap_or((range, range));
+                let (a, b) = (lo.parse::<u32>().ok()?, hi.parse::<u32>().ok()?);
+                if a.min(b) == 0 || u64::from(a.abs_diff(b)) + 1 > (100_000 - ids.len()) as u64 { return None }
+                ids.extend((a.min(b)..=a.max(b)).filter_map(std::num::NonZeroU32::new));
+            }
+        } else if key.eq_ignore_ascii_case(b"COUNT") {
+            count = Some(std::str::from_utf8(value).ok()?.parse::<usize>().ok()?);
+        } else if key.eq_ignore_ascii_case(b"MIN") || key.eq_ignore_ascii_case(b"MAX") {
+            extrema = true;
+        }
+        // Additional return data can be a tagged extension value, including a list.
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    if count.is_some_and(|n| n != ids.len()) || extrema && ids.is_empty() { return None }
+    Some(Data::Search(ids, None))
+}
+enum QueryMode {
+    Ordinary,
+    Inventory,
+    MessageId,
+}
+
 pub(crate) struct Wire {
     stream: Stream,
     client: Client,
@@ -142,6 +205,205 @@ fn repaired(raw: &[u8]) -> Option<Data<'static>> {
         _ => None,
     }
 }
+// Recovery is used only for inventory FETCHes rejected by the ordinary codec. Walk
+// complete values in the already-framed response; parentheses in strings and arbitrary
+// bytes inside a counted literal are payload, never protocol syntax.
+fn string_end(raw: &[u8], at: usize) -> Option<usize> {
+    match raw.get(at)? {
+        b'"' => {
+            let mut i = at + 1;
+            loop {
+                match raw.get(i)? {
+                    b'"' => return Some(i + 1),
+                    b'\\' => i += 2,
+                    b'\r' | b'\n' => return None,
+                    _ => i += 1,
+                }
+            }
+        }
+        b'{' => {
+            let start = at + 1;
+            let n = raw[start..].iter().take_while(|b| b.is_ascii_digit()).count();
+            let len: usize = std::str::from_utf8(&raw[start..start+n]).ok()?.parse().ok()?;
+            let close = start + n + usize::from(raw.get(start+n) == Some(&b'+'));
+            if raw.get(close..close+3)? != b"}\r\n" { return None }
+            (close+3).checked_add(len).filter(|end| *end <= raw.len())
+        }
+        _ => None,
+    }
+}
+fn value_end(raw: &[u8]) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut i = 0;
+    while let Some(b) = raw.get(i) {
+        match b {
+            b'"' | b'{' => i = string_end(raw, i)?,
+            b'(' => { depth += 1; i += 1; }
+            b')' if depth != 0 => { depth -= 1; i += 1; }
+            b' ' | b')' if depth == 0 => break,
+            b'\r' | b'\n' => return None,
+            _ => i += 1,
+        }
+    }
+    (depth == 0 && i > 0).then_some(i)
+}
+// The RFC spells an absent address/parameter list NIL; old servers also use ().
+// No empty parenthesized list is valid inside a BODYSTRUCTURE or ENVELOPE.
+fn empty_lists(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut start = 0;
+    while i < raw.len() {
+        if matches!(raw[i], b'"' | b'{') {
+            i = string_end(raw, i)?;
+        } else if raw[i..].starts_with(b"()") {
+            out.extend_from_slice(&raw[start..i]);
+            out.extend_from_slice(b"NIL");
+            i += 2;
+            start = i;
+        } else { i += 1; }
+    }
+    if out.is_empty() { return None }
+    out.extend_from_slice(&raw[start..]);
+    Some(out)
+}
+fn inventory_fetch(raw: &[u8]) -> (Option<Data<'static>>, Option<&'static str>) {
+    fn decode(prefix: &[u8], field: &[u8]) -> Option<Data<'static>> {
+        let frame = [prefix, field, b")\r\n"].concat();
+        match imap_codec::ResponseCodec::new().decode(&frame).ok()? {
+            (b"", imap_next::imap_types::response::Response::Data(d @ Data::Fetch { .. })) => Some(d.into_static()),
+            _ => None,
+        }
+    }
+    let Some(open) = raw.iter().take(32).position(|b| *b == b'(') else { return (None, None) };
+    let prefix = &raw[..=open];
+    if !prefix.starts_with(b"* ") || !prefix.to_ascii_uppercase().ends_with(b" FETCH (") { return (None, None) }
+    let mut rest = &raw[open+1..];
+    let mut first_issue = None;
+    let mut accepted = Vec::new();
+    let mut seq = None;
+    for _ in 0..64 {
+        if rest == b")\r\n" {
+            return (seq.and_then(|seq| Some(Data::Fetch { seq, items: accepted.try_into().ok()? })), first_issue);
+        }
+        let Some(space) = rest.iter().take(64).position(|b| *b == b' ') else { break };
+        let name = &rest[..space];
+        let value = &rest[space+1..];
+        let kind = if name.eq_ignore_ascii_case(b"INTERNALDATE") { "date" }
+            else if name.eq_ignore_ascii_case(b"RFC822.SIZE") { "size" }
+            else if name.eq_ignore_ascii_case(b"UID") { "UID" }
+            else if name.eq_ignore_ascii_case(b"FLAGS") { "flags" }
+            else if name.eq_ignore_ascii_case(b"MODSEQ") { "modseq" }
+            else if name.eq_ignore_ascii_case(b"ENVELOPE") { "address list" }
+            else if name.eq_ignore_ascii_case(b"BODYSTRUCTURE") { "body structure" }
+            else if name.get(..5).is_some_and(|n| n.eq_ignore_ascii_case(b"BODY[")) { "literal" }
+            else { "extension" };
+        let Some(n) = value_end(value) else { return (None, Some(first_issue.unwrap_or(kind))) };
+        let field = &rest[..space+1+n];
+        let recovered = decode(prefix, field).or_else(|| {
+            let fixed = match kind {
+                "body structure" | "address list" => empty_lists(field).or_else(|| requote(field))?,
+                "literal" if value[..n].starts_with(b"{") && value[..n].contains(&0) => {
+                    field.iter().map(|&b| if b == 0 { b' ' } else { b }).collect()
+                }
+                _ => return None,
+            };
+            decode(prefix, &fixed)
+        });
+        if let Some(Data::Fetch { seq: number, items }) = recovered {
+            seq = Some(number);
+            accepted.extend(items.into_inner());
+        } else {
+            first_issue.get_or_insert(kind);
+        }
+        rest = &value[n..];
+        if let Some(next) = rest.strip_prefix(b" ") { rest = next; }
+        else if rest != b")\r\n" { break; }
+    }
+    (None, Some(first_issue.unwrap_or("fetch items")))
+}
+
+// Tell the inventory scheduler the number of decrypted bytes before the next socket read.
+// Returning a synthetic event lets it yield without discarding the codec's partial frame.
+struct Metered<'a> { client: &'a mut Client, bytes: usize }
+impl imap_next::State for Metered<'_> {
+    type Event = std::result::Result<Event, usize>;
+    type Error = imap_next::client::Error;
+    fn enqueue_input(&mut self, bytes: &[u8]) {
+        self.client.enqueue_input(bytes);
+        self.bytes += bytes.len();
+    }
+    fn next(&mut self) -> std::result::Result<Self::Event, imap_next::Interrupt<Self::Error>> {
+        if self.bytes != 0 { return Ok(Err(std::mem::take(&mut self.bytes))) }
+        self.client.next().map(Ok)
+    }
+}
+fn throttle(code: Option<&Code<'_>>, text: &str) -> bool {
+    let code = matches!(code, Some(Code::Other(c)) if c.inner().split(|b| *b == b' ').next()
+        .is_some_and(|c| c.eq_ignore_ascii_case(b"THROTTLED") || c.eq_ignore_ascii_case(b"LIMIT")));
+    let text = text.to_ascii_lowercase();
+    code || text.contains("too many connections") || text.contains("too many simultaneous connections")
+        || text.contains("connection limit") || text.contains("rate limit") || text.contains("throttl")
+}
+fn slow_down() -> Error {
+    Error::Provider(inbox_source::ProviderFailure::local(inbox_source::FailureKind::RateLimited, "rateLimited"))
+}
+
+const SEARCH_DOMAIN: &str = "client at IMAP SEARCH Message-ID";
+
+pub(super) fn search_failure(token: &'static str) -> Error {
+    Error::Provider(inbox_source::ProviderFailure {
+        domain: SEARCH_DOMAIN,
+        ..inbox_source::ProviderFailure::local(inbox_source::FailureKind::InvalidResponse, token)
+    })
+}
+
+// This codec predates RFC 4731. For a single Message-ID only, recover enumerated
+// UIDs (never sequence numbers). Three distinct hits already mean ambiguous.
+fn esearch_uids(raw: &[u8]) -> Option<Data<'static>> {
+    use imap_next::imap_types::sequence::SequenceSet;
+    use std::num::NonZeroU32;
+    if raw.len() > 4096 {
+        return None;
+    }
+    let mut words = std::str::from_utf8(raw).ok()?.split_ascii_whitespace();
+    if words.next()? != "*" || !words.next()?.eq_ignore_ascii_case("ESEARCH") {
+        return None;
+    }
+    let mut word = words.next()?;
+    if word.eq_ignore_ascii_case("(TAG") {
+        if words.next()? != "\"G\")" {
+            return None;
+        }
+        word = words.next()?;
+    }
+    if !word.eq_ignore_ascii_case("UID") {
+        return None;
+    }
+    let mut all = None;
+    let mut count = None;
+    let mut extrema = false;
+    while let Some(key) = words.next() {
+        let value = words.next()?;
+        if key.eq_ignore_ascii_case("ALL") && all.is_none() && !value.contains('*') {
+            let set = SequenceSet::try_from(value).ok()?;
+            all = Some(set.iter(NonZeroU32::MAX).take(3).collect::<Vec<_>>());
+        } else if key.eq_ignore_ascii_case("COUNT") {
+            if count.replace(value.parse::<u32>().ok()?).is_some() { return None; }
+        } else if key.eq_ignore_ascii_case("MIN") || key.eq_ignore_ascii_case("MAX") {
+            value.parse::<NonZeroU32>().ok()?;
+            extrema = true;
+        } else {
+            return None;
+        }
+    }
+    let ids = all.unwrap_or_default();
+    if count.is_some_and(|n| n.min(3) as usize != ids.len()) || extrema && ids.is_empty() {
+        return None;
+    }
+    Some(Data::Search(ids, None))
+}
+
 impl Wire {
     async fn welcome(&mut self) -> Result<()> {
         match self
@@ -151,6 +413,8 @@ impl Wire {
             .map_err(transport)?
         {
             Event::GreetingReceived { greeting } if greeting.kind == GreetingKind::Ok => Ok(()),
+            Event::GreetingReceived { greeting } if crate::INVENTORY_READ.try_with(|_| ()).is_ok()
+                && throttle(greeting.code.as_ref(), greeting.text.inner()) => Err(slow_down()),
             _ => Err(Error::Protocol),
         }
     }
@@ -326,7 +590,25 @@ impl Wire {
             Data::Exists(n) => Some(*n),
             _ => None,
         });
-        Ok((generation.ok_or(Error::Protocol)?, exists.ok_or(Error::Protocol)?, modseq))
+        Ok((generation.ok_or_else(|| Error::Provider(crate::reply_problem("IMAP EXAMINE", "UIDVALIDITY")))?,
+            exists.ok_or_else(|| Error::Provider(crate::reply_problem("IMAP EXAMINE", "EXISTS")))?, modseq))
+    }
+    /// STATUS UNSEEN is a count; EXAMINE's UNSEEN code is the first unread position.
+    pub async fn unseen_count(&mut self, name: &str) -> Result<Option<u32>> {
+        use imap_next::imap_types::status::{StatusDataItem, StatusDataItemName};
+        let wanted = imap_next::imap_types::mailbox::Mailbox::try_from(name.to_owned()).map_err(|_| Error::Protocol)?;
+        let cmd = CommandBody::Status { mailbox: wanted.clone(), item_names: vec![StatusDataItemName::Unseen].into() };
+        let reply = match self.command(cmd).await {
+            Ok(reply) => reply,
+            Err(Error::Refused) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        Ok(reply.data.into_iter().find_map(|d| match d {
+            Data::Status { mailbox, items } if mailbox == wanted => items.iter().find_map(|item| match item {
+                StatusDataItem::Unseen(n) => Some(*n), _ => None,
+            }),
+            _ => None,
+        }))
     }
     pub async fn examine(&mut self, name: &str) -> Result<(u32, u32)> {
         let r = self
@@ -364,6 +646,36 @@ impl Wire {
         Ok(qresync && r.data.iter().any(|d| matches!(d, Data::Enabled { capabilities } if capabilities.iter().any(|c| c.to_string().eq_ignore_ascii_case("QRESYNC")))))
     }
     pub async fn query(&mut self, input: &str) -> Result<Reply> {
+        self.query_inner(input, QueryMode::Ordinary).await
+    }
+
+    pub async fn inventory(&mut self, input: &str) -> Result<Reply> {
+        self.query_inner(input, QueryMode::Inventory).await
+    }
+
+    pub(super) async fn message_id_uids(&mut self, value: &str) -> Result<Vec<u32>> {
+        // bare_id validated the generated ID; neither form needs a synchronizing literal.
+        let reply = self.query_inner(&format!("UID SEARCH HEADER Message-ID \"{value}\""), QueryMode::MessageId).await?;
+        let mut uids = std::collections::BTreeSet::new();
+        let mut seen = false;
+        for data in reply.data {
+            if let Data::Search(ids, _) = data {
+                seen = true;
+                for uid in ids {
+                    uids.insert(uid.get());
+                    if uids.len() > 2 {
+                        return Err(Error::Uncertain);
+                    }
+                }
+            }
+        }
+        if !seen {
+            return Err(search_failure("other"));
+        }
+        Ok(uids.into_iter().collect())
+    }
+
+    async fn query_inner(&mut self, input: &str, mode: QueryMode) -> Result<Reply> {
         let cmd = format!("G {input}\r\n");
         let (tail, c) = CommandCodec::new()
             .decode(cmd.as_bytes())
@@ -372,24 +684,16 @@ impl Wire {
             || !matches!(
                 c.body,
                 CommandBody::List { .. }
-                    | CommandBody::Fetch { uid: true, .. }
+                    | CommandBody::Fetch { .. }
                     | CommandBody::Search { uid: true, .. }
             )
         {
             return Err(Error::Protocol);
         }
-        self.command(c.into_static().body).await
+        self.command_inner(c.into_static().body, mode).await
     }
     pub async fn search_uids(&mut self, q: &str) -> Result<Vec<u32>> {
-        self.query(q)
-            .await?
-            .data
-            .into_iter()
-            .find_map(|d| match d {
-                Data::Search(items, _) => Some(items.into_iter().map(|n| n.get()).collect()),
-                _ => None,
-            })
-            .ok_or(Error::Protocol)
+        self.query(q).await?.uids()
     }
     /// IDLE in the selected mailbox until the server reports a change or `max` passes, then
     /// DONE. True when something changed (new mail, a removal, flags).
@@ -434,18 +738,45 @@ impl Wire {
         Ok(changed)
     }
     pub(super) async fn command(&mut self, body: CommandBody<'static>) -> Result<Reply> {
+        self.command_inner(body, QueryMode::Ordinary).await
+    }
+
+    async fn command_inner(&mut self, body: CommandBody<'static>, mode: QueryMode) -> Result<Reply> {
+        let inventory = matches!(mode, QueryMode::Inventory);
+        let message_id_search = matches!(mode, QueryMode::MessageId);
+        let search = inventory && matches!(body, CommandBody::Search { uid: true, .. });
         let partial =
             self.reply_items == 128 && matches!(body, CommandBody::Fetch { uid: true, .. });
+        let sync = crate::INVENTORY_READ.try_with(Clone::clone).ok();
+        let download = sync.as_ref().and_then(Option::as_ref);
+        if let Some(d) = download { d.wait(0).await; }
         let cmd = Command::new("G", body).map_err(|_| Error::Protocol)?;
         self.client.enqueue_command(cmd);
-        timeout(Duration::from_secs(30), async {
+        let work = async {
+            let mut first = Some(std::time::Instant::now());
+            let mut meter = Metered { client: &mut self.client, bytes: 0 };
+            let mut unexpected = None;
+            let mut search_ids = None;
+            let mut search_lines = 0;
             let mut reply = Reply {
                 data: vec![],
                 codes: vec![],
                 skipped: 0,
+                first_issue: None,
             };
             loop {
-                let ev = match self.stream.next(&mut self.client).await {
+                let next = if let Some(d) = download {
+                    match timeout(Duration::from_secs(30), self.stream.next(&mut meter)).await.map_err(|_| Error::Offline)? {
+                        Ok(Ok(ev)) => Ok(ev),
+                        Ok(Err(bytes)) => {
+                            if let Some(start) = first.take() { d.response(start.elapsed()); }
+                            d.wait(bytes).await;
+                            continue;
+                        }
+                        Err(e) => Err(e),
+                    }
+                } else { self.stream.next(&mut *meter.client).await };
+                let ev = match next {
                     Ok(ev) => ev,
                     Err(imap_next::stream::Error::State(
                         imap_next::client::Error::MalformedMessage { discarded_bytes },
@@ -453,11 +784,32 @@ impl Wire {
                         let raw = discarded_bytes.declassify();
                         // Partial fetches: GreenMail omits the space before a partial literal.
                         let bound = if partial { 16 * 1024 } else { 9 * 1024 * 1024 };
-                        match partial_literal(raw, bound).or_else(|| repaired(raw)) {
+                        let esearch = message_id_search && raw.split(|b| b.is_ascii_whitespace()).nth(1)
+                            .is_some_and(|token| token.eq_ignore_ascii_case(b"ESEARCH"));
+                        let data = if esearch {
+                            esearch_uids(raw)
+                        } else {
+                            partial_literal(raw, bound).or_else(|| repaired(raw)).or_else(|| {
+                                if !inventory { return None }
+                                if search { return inventory_esearch(raw) }
+                                let (data, issue) = inventory_fetch(raw);
+                                if let Some(issue) = issue { reply.first_issue.get_or_insert(issue); }
+                                data
+                            })
+                        };
+                        match data {
                             Some(data) => Event::DataReceived { data },
                             // One response no parser can read must not fail its neighbours:
                             // count it and go on; the caller sees what is missing.
                             None if raw.starts_with(b"* ") => {
+                                if search && raw.split(|b| b.is_ascii_whitespace()).nth(1)
+                                    .is_some_and(|v| v.eq_ignore_ascii_case(b"ESEARCH") || v.eq_ignore_ascii_case(b"SEARCH")) {
+                                    reply.first_issue = Some("SEARCH");
+                                }
+                                if message_id_search {
+                                    let token = raw.split(|b| b.is_ascii_whitespace()).nth(1).unwrap_or_default();
+                                    unexpected.get_or_insert(if esearch { "ESEARCH" } else if token.eq_ignore_ascii_case(b"SEARCH") { "SEARCH" } else { "other" });
+                                }
                                 reply.skipped += 1;
                                 continue;
                             }
@@ -467,6 +819,16 @@ impl Wire {
                     Err(e) => return Err(transport(e)),
                 };
                 match ev {
+                    Event::StatusReceived { status: Status::Bye(_) } if sync.is_some() => return Err(slow_down()),
+                    Event::StatusReceived { status: Status::Tagged(t) } if sync.is_some() && t.body.kind == StatusKind::No
+                        && throttle(t.body.code.as_ref(), t.body.text.inner()) => return Err(slow_down()),
+                    Event::StatusReceived { status: Status::Untagged(b) } if sync.is_some() && b.kind == StatusKind::No
+                        && throttle(b.code.as_ref(), b.text.inner()) => return Err(slow_down()),
+                    Event::DataReceived { data: Data::Search(ids, _) } if search => {
+                        search_lines += 1;
+                        if search_lines > self.reply_items { return Err(Error::Limit) }
+                        search_ids.get_or_insert_with(std::collections::BTreeSet::new).extend(ids);
+                    }
                     Event::DataReceived { data } => {
                         if reply.data.len() >= self.reply_items {
                             return Err(Error::Limit);
@@ -489,17 +851,29 @@ impl Wire {
                         if let Some(c) = t.body.code {
                             reply.codes.push(c);
                         }
+                        if let Some(token) = unexpected {
+                            return Err(search_failure(token));
+                        }
+                        if search && reply.first_issue.is_some() { return Err(Error::Protocol) }
+                        if let Some(ids) = search_ids {
+                            reply.data.push(Data::Search(ids.into_iter().collect(), None));
+                        }
                         return Ok(reply);
                     }
                     Event::StatusReceived {
                         status: Status::Tagged(t),
-                    } if t.tag.inner() == "G" => return Err(Error::Refused),
+                    } if t.tag.inner() == "G" && message_id_search => {
+                        let token = if t.body.kind == StatusKind::No { "NO" } else { "BAD" };
+                        return Err(search_failure(unexpected.unwrap_or(token)));
+                    }
+                    Event::CommandRejected { .. } if message_id_search => return Err(search_failure("literal")),
+                    Event::StatusReceived { status: Status::Tagged(t) } if t.tag.inner() == "G" => return Err(Error::Refused),
                     Event::CommandSent { .. } => (),
+                    _ if inventory => return Err(Error::Provider(inbox_source::ProviderFailure::local(inbox_source::FailureKind::InvalidResponse, "unexpected response"))),
                     _ => return Err(Error::Protocol),
                 }
             }
-        })
-        .await
-        .map_err(|_| Error::Offline)?
+        };
+        if download.is_some() { work.await } else { timeout(Duration::from_secs(30), work).await.map_err(|_| Error::Offline)? }
     }
 }

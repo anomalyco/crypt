@@ -8,7 +8,7 @@ use std::path::Path;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub fn handles(c: &[&str]) -> bool {
-    matches!(c, ["service", "status" | "stop"] | ["service", "hosts"] | ["service", "hosts", "add" | "remove", _] | ["pair"] | ["remote"] | ["remote", "on" | "off"] | ["password", ..])
+    matches!(c, ["service", "status" | "stop"] | ["service", "hosts"] | ["service", "hosts", "add" | "remove", _] | ["pair"] | ["pair", "--setup"] | ["remote"] | ["remote", "on" | "off"] | ["password", ..])
 }
 
 /// The process of the service that has the profile open, when one answers.
@@ -45,6 +45,10 @@ pub fn run(profile: &Path, c: &[&str]) -> Result<()> {
             let mut now = hosts(&call(profile, "GET", "/api/hosts", None)?);
             if let [verb, name] = change {
                 let name = name.trim().to_ascii_lowercase();
+                if *verb == "add" && now.contains(&name) {
+                    for host in &now { println!("{host}"); }
+                    return Ok(());
+                }
                 now.retain(|host| *host != name);
                 if *verb == "add" {
                     now.push(name);
@@ -57,6 +61,12 @@ pub fn run(profile: &Path, c: &[&str]) -> Result<()> {
             if now.is_empty() {
                 println!("none");
             }
+        }
+        ["pair", "--setup"] => {
+            let devices = call(profile, "GET", "/api/devices", None)?;
+            if !devices.as_array().ok_or(CallError::Malformed)?.is_empty() { return Ok(()); }
+            let p = call(profile, "POST", "/api/pair?setup=1", Some(&json!({})))?;
+            println!("{}", p["path"].as_str().ok_or(CallError::Malformed)?);
         }
         ["pair"] => {
             let p = call(profile, "POST", "/api/pair", Some(&json!({})))?;

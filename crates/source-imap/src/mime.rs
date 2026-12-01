@@ -245,8 +245,7 @@ pub fn header(
     // An oversized header is read up to the limit, at a line break.
     let raw = if raw.len() > 256 * 1024 {
         problem = Some("headerTooLarge");
-        let cut = raw[..256 * 1024].windows(2).rposition(|v| v == b"
-").unwrap_or(256 * 1024);
+        let cut = raw[..256 * 1024].iter().rposition(|b| *b == b'\n').unwrap_or(256 * 1024);
         &raw[..cut]
     } else {
         raw
@@ -267,7 +266,8 @@ pub fn header(
             Item::InternalDate(t) => Some(t.as_ref().timestamp_millis()),
             _ => None,
         })
-        .or_else(|| m.date().map(|d| d.to_timestamp() * 1000))
+        .filter(|ms| *ms >= -62_135_596_800_000) // year 1; keep valid pre-epoch mail
+        .or_else(|| m.date().map(|d| d.to_timestamp().saturating_mul(1000)).filter(|ms| (-62_135_596_800_000..=s::MAX_DATE_MS).contains(ms)))
         .unwrap_or(0);
     let title = m.subject().unwrap_or("(no subject)").to_owned();
     let threaded = m.references().is_some_and(|v| !v.is_empty())

@@ -198,6 +198,7 @@ pub fn run(path: &Path, c: &[&str], fixture: bool) -> Result<()> {
     let mut o = e::Options::new(path);
     o.this_is_the_profile = THIS_IS_THE_PROFILE.load(std::sync::atomic::Ordering::Relaxed);
     o.http_diagnostics = diagnostic;
+    o.delivery_diagnostic = c.first() == Some(&"delivery-check") && c.contains(&"--allow-send");
     o.fixture = fixture || c.contains(&"--fixture");
     // A fixture transport must never start an ordinary profile's credential recovery.
     if !o.fixture
@@ -216,11 +217,6 @@ pub fn run(path: &Path, c: &[&str], fixture: bool) -> Result<()> {
     if c.contains(&"--unmetered") {
         o.network_path = e::NetworkPath::Unmetered;
     }
-    // delivery-check --allow-send: these two accounts may send for this run only.
-    // (Round 12: the accounts named, wherever the options are: --from and --to take a value.)
-    if c.first() == Some(&"delivery-check") && c.contains(&"--allow-send") {
-        o.send_for_run = delivery::accounts_named(&c[1..]).into_iter().map(str::to_owned).collect();
-    }
     // Test: an expensive path, or Low Data Mode (--fixture --path metered|constrained).
     match TEST_PATH.get().map(String::as_str) {
         Some("metered") => o.network_path = e::NetworkPath::Metered,
@@ -229,6 +225,10 @@ pub fn run(path: &Path, c: &[&str], fixture: bool) -> Result<()> {
         Some("offline") => o.network_path = e::NetworkPath::Offline,
         _ => (),
     }
+    // A command here runs once and reads what's stored: it never fetches ahead (previews,
+    // offline copies), which only the service does for the app. The exceptions are the test
+    // commands that measure fetching ahead: preview-timing, and --unmetered's fixture runs.
+    o.prefetch = c.first() == Some(&"preview-timing") || c.contains(&"--unmetered");
     o.automatic_sync = c.first() == Some(&"watch") || c.first() == Some(&"eta-follow") || c.get(1) == Some(&"send-follow") || (c.first() == Some(&"mail") && matches!(c.get(1), Some(&("draft-type" | "draft-follow" | "draft-flush" | "draft-resolve")))) || auto_check || (c.first() == Some(&"launch") && c.contains(&"--idle-s")) || c.first() == Some(&"repair");
     o.poll_interval = ms(c, "--poll-ms", 60000)?;
     let started = Instant::now();
@@ -778,8 +778,9 @@ fn dispatch(cl: &mut Client, c: &[&str], path: &Path) -> Result<()> {
                     .transpose()?,
                 fixture_secret_file: file,
                 smtp: opts.get("--smtp").and_then(|v| v.rsplit_once(':')).and_then(|(host, port)| {
-                    Some(e::SmtpServer { host: host.into(), port: port.parse().ok()?, tls: if flags.contains("--smtp-starttls") { e::Tls::Starttls } else { e::Tls::Implicit } })
+                    Some(e::SmtpServer { host: host.into(), port: port.parse().ok()?, tls: if flags.contains("--smtp-starttls") { e::Tls::Starttls } else { e::Tls::Implicit }, chosen: false })
                 }),
+                receive_only: false,
                 password: super::imap::password()?,
             };
             let identity = if opts.contains_key("--address") || opts.contains_key("--identity-name")

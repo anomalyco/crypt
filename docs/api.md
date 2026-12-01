@@ -116,6 +116,29 @@ Lifetimes are fixed; using a session updates `seen_ms` but never extends `expire
 
 An `Authorization` header is the whole credential: a token that fails never falls through to a cookie. If a request carries a cookie, or no `Authorization` at all, then anything that changes state (every method but `GET` and `HEAD`) and every WebSocket upgrade must also carry exactly one `Origin` naming the scheme and authority it arrived at. An app sending a Bearer with no cookie needs no Origin.
 
+### Account credentials from a client
+
+Use the connected service's authenticated client API for IMAP, SMTP and provider sign-in.
+The service stores the credential in its own store. Only direct loopback, an allowed HTTPS
+proxy on loopback, the HTTPS tunnel or the existing TLS device connection on the tailnet
+(or explicitly enabled LAN) qualifies. A forwarded request with no allowed proxy name,
+no TLS assertion or conflicting protocol headers is refused before the body or socket
+upgrade. Proxies must overwrite forwarding headers. Peers replicating mail cannot submit
+account commands or receive credentials.
+
+For OAuth, keep the WebSocket that started the request. Request paste mode when the browser
+is on another computer. The service sends the authorization URL to that connection; it
+keeps state and the PKCE verifier. A remote web page takes the full loopback return address
+immediately. A desktop client can receive it on its own loopback; if that port is unavailable,
+paste the address. Submit `GoogleRedirect { request, url }` on the **same live socket** for
+either provider. The service checks the returned address and state, consumes the hand-over
+once, exchanges the code and stores the grant. Reconnecting requires starting sign-in again.
+A future phone client needs the same socket hand-over plus an OS-supported redirect for the
+registration it uses; no refresh token is sent to it. Redirects to a customer's HTTPS domain
+for web-application Google registrations aren't supported; register the documented loopback
+URI or use a Desktop app client. Gmail's app-password path uses IMAP/SMTP and requires an
+app password issued by Google (2-Step Verification and account policy permitting it).
+
 ## The socket
 
 `GET /api/connect` upgrades to a WebSocket. `Authorization: Bearer <token>` is the usual credential; a browser sends its cookie instead. A refused credential is answered before the upgrade with `401` or `403` (a browser asking for HTML is sent to `/login`). Text frames only, one JSON message each.
@@ -631,27 +654,33 @@ The person's own agents (OpenCode, Claude Code, any MCP client) reach the mail o
 
 Set it up once, with the paths this Mac has (Settings › Agents copies the line with them filled in):
 
-    opencode mcp add inbox --global -- '/Applications/Crypt.app/Contents/Helpers/inboxctl' --profile '<profile>' mcp
-    claude mcp add --scope user inbox -- '/Applications/Crypt.app/Contents/Helpers/inboxctl' --profile '<profile>' mcp
+    opencode mcp add inbox --global -- '/Applications/Crypt.app/Contents/Helpers/inboxctl' --profile '<profile>' mcp --client opencode
+    claude mcp add --scope user inbox -- '/Applications/Crypt.app/Contents/Helpers/inboxctl' --profile '<profile>' mcp --client claude-code
 
 `inboxctl mcp` carries MCP over stdio to the running service: one JSON-RPC message a line, each posted to `POST /mcp` with the registration's secret (read again for every message, so a restarted service is found). When the service isn't running a request is answered `-31000` ("Crypt isn't running on this Mac."). `POST /mcp` itself is this computer's programs' alone (the `Local` principal); a request with an `Origin` is `403`, so no page reaches it. `GET /mcp` is `405`; `DELETE /mcp` ends an earlier revision's session.
 
 ### What each agent may do
 
-A client is known by the name it gives (`clientInfo.name`): "opencode", "claude-code". Reading and organizing are open to every client; sending, and changing the setup, are off for each until the person allows them:
+The owner binds a stable ID in the bridge launch command (`mcp --client opencode`, for example). The MCP request’s `clientInfo.name` cannot choose its grants. A bare `mcp` remains usable for reading and organizing, without elevated grants; update an older launch command to select its existing client ID. Reading and organizing are open to every client; sending, and changing the setup, are off for each until the person allows them:
 
 | Tier | What | Who allows it |
 | --- | --- | --- |
 | read | lists, search, reading, status, the hooks | always |
-| organize | what undo takes back, drafts, labels, reminders, the default From | always |
-| send | sending, test sends, unsubscribing, answering invitations | Settings › Agents, or `inboxctl agents allow CLIENT send` typed at a terminal |
-| manage | accounts, other Macs, remote access, devices, hooks, files on this Mac, anything new | the same, with `manage` |
+| organize | what undo takes back, drafts, labels and reminders | always |
+| send | sending, scheduling, unsubscribing, answering invitations | Settings › Agents, or `inboxctl agents allow CLIENT send` typed at a terminal |
+| manage | accounts, other Macs, remote access, devices, desktop settings and views | the same, with `manage` |
 
-No tool changes a tier, reads the service's password, or confirms another Mac's pairing code (the person compares it on both Macs). No answer carries a secret: keys named like a password, secret or token are hidden. A send goes through the hold, the send check and the engine's never-twice rule, as the app's does. The tiers shape what an agent's tools will do; a program that already runs as the person can read the registration secret itself.
+No tool changes a tier, reads the service's password, or confirms another Mac's pairing code (the person compares it on both Macs). No answer carries a secret: keys named like a password, secret or token are hidden. A send goes through the hold and the engine's never-twice rule, as the app's does. The tiers shape what an agent's tools will do; a program that already runs as the person can read the registration secret itself.
 
 `GET /api/agents` (local) lists the clients that have connected, `{"clients":[{"id","name","send","manage","first_ms","seen_ms"}],"hooks":{…}}` (the hooks as `list_hooks` answers them); `PUT /api/agents/clients/{id}` with `{"send":bool}` or `{"manage":bool}` changes one; `DELETE` forgets it. These routes are never tools.
 
+### Desktop settings and views
+
+The native app seeds missing desktop preferences from the person's existing settings. The service keeps them in the profile's `desktop-preferences.json`. Its local authenticated `PUT /api/desktop/preferences` accepts either `{"seed":{…}}` (fill missing values only) or `{"changes":{…}}` (replace just these keys). Both return `{"revision":N,"values":{…}}`. A local `GET /api/desktop/preferences?after=N` waits for a change or the poll timeout. Agent tools validate their published schema and tier before reading or changing this state. Folder roles, account state and mail continue to use the engine store. Foreground operations (such as opening a mailbox) require the native app to be running.
+
 ### Tools
+
+MCP `tools/list` and `inboxctl help GROUP --json` are projections of the same registry. Each tool includes `inputSchema`, `description`, `x-crypt-group` and `x-crypt-tier`. Confirmed mutations require the literal JSON boolean `confirm: true`. See the [grouped command index](inboxctl.md#desktop-controls) for the catalog. The legacy tools below are also present.
 
 | Tool | Tier | What |
 | --- | --- | --- |
@@ -679,7 +708,7 @@ Several Macs: each Mac's agents, and what each may do, are that Mac's own. What 
 
 ### Hooks: when new mail comes in
 
-A hook runs something once for each new message it matches: a command on this Mac, a POST to a loopback URL, or a prompt to an OpenCode session on this Mac. They are kept in the profile's `hooks.json`, written by the person or by an agent allowed to change the setup (`set_hooks`):
+A hook runs something once for each new message it matches: a command on this Mac, a POST to a loopback URL, or a prompt to an OpenCode session on this Mac. They are kept in the profile's `hooks.json`, written by the person; a Manage client can clear them with a confirmed empty collection:
 
     {"hooks":[
       {"name":"Ana to my session","when":{"from":"ana@example.com"},
@@ -693,7 +722,7 @@ A command gets `{"hook","message":{"conversation","account","message","from","ad
 
 ### Actions: the person's own buttons
 
-Actions show in the app as if built in: ⌘K, a conversation's right-click menu and the open conversation's More. They are declared in the profile's `actions.json` in the providers' declared-actions vocabulary (docs/adapters-design.md §6), by the person or by an agent allowed to change the setup (`set_actions`):
+Actions show in the app as if built in: ⌘K, a conversation's right-click menu and the open conversation's More. They are declared in the profile's `actions.json` in the providers' declared-actions vocabulary (docs/adapters-design.md §6), by the person; a Manage client can clear the collection with confirmation:
 
     {"actions":[
       {"id":"me.summarize","version":1,"name":"Summarize in OpenCode","target":"entry","effect":"read",

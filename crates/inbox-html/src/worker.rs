@@ -33,7 +33,30 @@ mod native {
                 let init_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 let _ = ready_tx.send(init_ms).ok();
                 let mut state = WorkerState::new(font_ctx);
-                while let Ok(cmd) = rx.recv() {
+                let mut interactive: std::collections::VecDeque<WorkerCmd> = std::collections::VecDeque::new();
+                let mut prepares: std::collections::VecDeque<WorkerCmd> = std::collections::VecDeque::new();
+                let push = |cmd: WorkerCmd, interactive: &mut std::collections::VecDeque<WorkerCmd>, prepares: &mut std::collections::VecDeque<WorkerCmd>| {
+                    if matches!(cmd, WorkerCmd::Prepare { .. }) {
+                        prepares.push_back(cmd);
+                    } else {
+                        interactive.push_back(cmd);
+                    }
+                };
+                loop {
+                    while let Ok(cmd) = rx.try_recv() {
+                        push(cmd, &mut interactive, &mut prepares);
+                    }
+                    let next = interactive.pop_front().or_else(|| prepares.pop_front());
+                    let cmd = match next {
+                        Some(c) => c,
+                        None => match rx.recv() {
+                            Ok(c) => {
+                                push(c, &mut interactive, &mut prepares);
+                                continue;
+                            }
+                            Err(_) => break,
+                        },
+                    };
                     // A panic in any command (a paint, a relayout, a hit test) costs that one
                     // answer, never the worker: the caller's reply channel closes and it falls
                     // back (a blank tile, the old height), and later messages still render.

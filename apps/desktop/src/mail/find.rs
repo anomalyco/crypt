@@ -5,7 +5,30 @@
 //! The engine accepts every query: a value it can't use (before:soon, is:urgent, a label that
 //! isn't there) is dropped without a word. These checks say so in place instead.
 
+use std::cell::RefCell;
 use std::ops::Range;
+
+thread_local! {
+    /// The person's own addresses, for from:me and to:me (`set_me`).
+    static ME: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The person's own addresses, as the directory has them: from:me and to:me search for them.
+pub fn set_me(addresses: Vec<String>) {
+    let mut out: Vec<String> = Vec::new();
+    for a in addresses.into_iter().map(|a| a.trim().to_lowercase()).filter(|a| a.contains('@')) {
+        if !out.contains(&a) {
+            out.push(a);
+        }
+    }
+    ME.with_borrow_mut(|me| *me = out);
+}
+
+/// A word with a minus before it, which other mail apps leave out of the results: the engine
+/// can't, and would look for the word itself.
+fn left_out(raw: &str) -> bool {
+    raw.len() > 1 && raw.starts_with('-')
+}
 
 /// Tokens the engine would ignore: their bytes and why.
 pub type Problems = Vec<(Range<usize>, String)>;
@@ -49,8 +72,12 @@ pub fn tokens(q: &str) -> Vec<Token> {
     out
 }
 
+/// The filters ⇧U and ⇧S put in the words (`Event::Filter`), as the chips do.
+pub const UNREAD: &str = "is:unread";
+pub const STARRED: &str = "is:starred";
+
 pub const IS_VALUES: &[&str] = &["unread", "read", "starred", "unstarred", "unanswered", "waiting"];
-pub const HAS_VALUES: &[&str] = &["attachment"];
+pub const HAS_VALUES: &[&str] = &["attachment", "attachments"];
 /// The role words in: takes besides a label's name.
 pub const ROLE_WORDS: &[&str] = &["inbox", "sent", "drafts", "starred", "trash", "spam", "archive", "all"];
 
@@ -92,6 +119,10 @@ pub fn problems(q: &str, labels: &[String]) -> Problems {
             }
             continue;
         }
+        if left_out(&q[t.range.clone()]) {
+            out.push((t.range.clone(), format!("Crypt can't leave words out yet: “{}” isn't searched.", &q[t.range.clone()])));
+            continue;
+        }
         let Some(op) = &t.op else { continue };
         let v = t.value.to_lowercase();
         // The word being typed is let be while it can still become something valid; one that
@@ -100,6 +131,7 @@ pub fn problems(q: &str, labels: &[String]) -> Problems {
             continue;
         }
         let why = match op.as_str() {
+            "from" | "to" | "cc" if v == "me" && ME.with_borrow(Vec::is_empty) => Some(format!("{op}:me needs an account of your own.")),
             "from" | "to" | "cc" | "subject" | "filename" => None,
             "is" if !IS_VALUES.contains(&v.as_str()) => Some(format!("is: takes {}.", IS_VALUES.join(", "))),
             "has" if !HAS_VALUES.contains(&v.as_str()) => Some("has: takes attachment.".to_owned()),
@@ -129,12 +161,12 @@ pub fn suggestions(q: &str, people: &[(String, String)], labels: &[String]) -> O
     let quote = |v: &str| if v.contains(char::is_whitespace) { format!("\"{v}\"") } else { v.to_owned() };
     let choices = match op.as_str() {
         "from" | "to" => pick(
-            people
-                .iter()
-                .map(|(name, address)| {
+            ME.with_borrow(|me| (!me.is_empty()).then(|| ("me".to_owned(), format!("{op}:me "))))
+                .into_iter()
+                .chain(people.iter().map(|(name, address)| {
                     let shown = if name.is_empty() || name == address { address.clone() } else { format!("{name} · {address}") };
                     (shown, format!("{op}:{} ", quote(address)))
-                })
+                }))
                 .collect(),
         ),
         "in" | "label" => pick(ROLE_WORDS.iter().map(|w| (w.to_string(), format!("in:{w} "))).chain(labels.iter().map(|l| (l.clone(), format!("in:{} ", quote(l))))).collect()),
@@ -192,8 +224,10 @@ pub fn words(q: &str) -> Vec<String> {
 pub fn engine_text(q: &str) -> String {
     tokens(q)
         .iter()
-        .filter(|t| !(t.op.is_some() && t.value.is_empty()))
+        .filter(|t| !(t.op.is_some() && t.value.is_empty()) && !left_out(&q[t.range.clone()]))
         .map(|t| match t.op.as_deref() {
+            // from:me and to:me: the person's own addresses, any of them (OR joins them).
+            Some(op @ ("from" | "to" | "cc")) if t.value.eq_ignore_ascii_case("me") && ME.with_borrow(|me| !me.is_empty()) => ME.with_borrow(|me| me.iter().map(|a| format!("{op}:{a}")).collect::<Vec<_>>().join(" OR ")),
             // A value is: or has: doesn't take would be ignored and match everything; it's
             // looked for as a word instead, as the field's mark says.
             Some("is") if !IS_VALUES.contains(&t.value.to_lowercase().as_str()) => t.value.clone(),

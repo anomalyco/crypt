@@ -1,5 +1,6 @@
-//! What the app says outside its window about the inbox: the Dock badge (the inboxes' unread
-//! count) and a notification for each conversation that gets new unread mail.
+//! What the app says outside its window about the inbox: the Dock badge (Important's unread
+//! count, as its tab and the menu bar's item say it) and a notification for each conversation
+//! that gets new unread mail: who it's from, its subject and its first words.
 //!
 //! What's new comes from the engine's arrivals feed (`NewMail { after, limit }`): messages that
 //! arrived after their account was first caught up, unread, in an inbox, never the person's own.
@@ -67,8 +68,16 @@ pub(super) fn tend(s: &mut App) {
     if s.native.headless {
         return;
     }
-    let badge = s.native.prefs.badge.then(|| u32::try_from(s.mail.directory().inbox.unread).unwrap_or(u32::MAX));
-    if s.native.watch.badge != Some(badge) {
+    // By default one number everywhere: Important's unread (its tab, the menu bar's item), the
+    // inboxes' where the inbox isn't split, not set until the engine has said which; or every
+    // inbox's unread, or none (Settings).
+    let count = match s.native.prefs.badge_choice() {
+        super::Badge::Off => Some(None),
+        super::Badge::All => Some(Some(s.mail.directory().inbox.unread)),
+        super::Badge::Important => super::status::badge_count(s).map(Some),
+    };
+    let badge = count.map(|n| n.map(|n| u32::try_from(n).unwrap_or(u32::MAX)));
+    if let Some(badge) = badge.filter(|b| s.native.watch.badge != Some(*b)) {
         #[cfg(target_os = "windows")]
         if let Some(w) = s.native.window.as_ref() {
             let n = badge.unwrap_or(0);
@@ -235,13 +244,14 @@ fn look(s: &mut App, page: HashMap<Key, (String, bool)>, feed: Option<(Vec<Arriv
         let rights = dir.rights(&key.account);
         let id = format!("inbox:{}:{}", key.account, key.id);
         let sender = if a.from.trim().is_empty() { a.address.clone().unwrap_or_default() } else { a.from.clone() };
-        let subject = crate::words::subject(&a.subject);
-        // With two accounts or more, which one it came to, under the subject.
+        // Who and what: the sender, then the subject and the start of the message under it, as
+        // Mail's banners read. With two accounts or more, which one it came to after the sender.
         let own = dir.accounts.iter().filter(|x| x.info.kind != "synthetic").count();
-        let body = match dir.account(&key.account) {
-            Some(x) if own > 1 => format!("{subject}\n{}", x.info.name),
-            _ => subject,
+        let sender = match dir.account(&key.account) {
+            Some(x) if own > 1 => format!("{sender} · {}", x.info.name),
+            _ => sender,
         };
+        let body = banner_body(&a.subject, &a.preview);
         #[cfg(not(target_os = "linux"))]
         let mut n = rune_mac::notify::Notification::new(id.clone(), sender).body(body).info("account", key.account.clone()).info("thread", key.id.clone());
         #[cfg(target_os = "linux")]
@@ -299,6 +309,24 @@ fn look(s: &mut App, page: HashMap<Key, (String, bool)>, feed: Option<(Vec<Arriv
         }
     }
     w.seen = page;
+}
+
+/// A banner's two lines: the subject, then the message's first words (cut at a word near 140
+/// characters; the system cuts what doesn't fit).
+pub(super) fn banner_body(subject: &str, preview: &str) -> String {
+    let subject = crate::words::subject(subject);
+    let preview = preview.split_whitespace().collect::<Vec<_>>().join(" ");
+    if preview.is_empty() {
+        return subject;
+    }
+    let cut = if preview.chars().count() > 140 {
+        let head: String = preview.chars().take(140).collect();
+        let at = head.rfind(' ').filter(|i| *i > 80).unwrap_or(head.len());
+        format!("{}…", head[..at].trim_end_matches([',', '.', ';', ':', ' ']))
+    } else {
+        preview
+    };
+    format!("{subject}\n{cut}")
 }
 
 /// A click on one of the app's notifications: the conversation opens, or its button acts.

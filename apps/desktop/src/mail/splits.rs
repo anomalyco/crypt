@@ -253,7 +253,7 @@ impl Mail {
         }
         self.close_finder(fx);
         let now = self.last_now;
-        if let Some(first) = self.tabs().into_iter().next().filter(|t| !t.active) {
+        if let Some(first) = self.live_tabs().into_iter().next().filter(|t| !t.active) {
             fx.extend(self.step_inner(first.event, now));
         }
         true
@@ -485,11 +485,6 @@ impl Mail {
                 }
             }
         }
-    }
-
-    /// The band and list swap whole in one frame for these, nothing fading.
-    pub fn split_swaps(&self, e: &Event) -> bool {
-        matches!(e, Event::Split(_)) || (!self.labels.splits.is_empty() && matches!(e, Event::StepTab(_) | Event::SetTab(_))) || (self.split_shown().is_some() && matches!(e, Event::Back | Event::SetScope(_)))
     }
 
     /// The command menu's rows for the split on screen, and for a search that could be one.

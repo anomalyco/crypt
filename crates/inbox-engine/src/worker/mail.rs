@@ -175,15 +175,16 @@ async fn perform(
     };
     let op = bound(j, fields)?;
     let (ack, reply) = oneshot::channel();
+    let witness = if j.verb == "move" && j.witness.is_none() {
+        Some(src.move_witness(&j.entry, &j.dest).await?)
+    } else {
+        None
+    };
     send.send(Push::Claim {
         job: j.clone(),
         epoch,
         fields: fields.clone(),
-        witness: if j.verb == "move" && j.witness.is_none() {
-            Some(src.move_witness(&j.entry, &j.dest).await?)
-        } else {
-            None
-        },
+        witness: witness.clone(),
         ack,
     })
     .await
@@ -215,7 +216,15 @@ async fn perform(
         if matches!(target.outcome, s::Outcome::CopiedUnconfirmed) {
             return Ok(Settlement::new("copied-unconfirmed"));
         }
-        let replacement = target.replacement.clone();
+        let mut replacement = target.replacement.clone();
+        // Moved, where to not said (no COPYUID): found by its witness.
+        if matches!(target.outcome, s::Outcome::Uncertain)
+            && j.verb == "move"
+            && let Some(w) = witness.as_ref().or(j.witness.as_ref())
+            && let s::MoveLocation::Destination(k) = src.locate_move(&j.entry, &j.dest, w).await?
+        {
+            replacement = Some(k);
+        }
         let key = replacement.as_deref().unwrap_or(&j.entry);
         let Some(now) = inspect(src, key).await? else {
             return Ok(Settlement::new("gone"));

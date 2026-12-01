@@ -24,7 +24,7 @@ pub enum Command {
     /// in with the account's own kept password, which goes only to the account's own server: its
     /// incoming host, the same registrable domain, or the sending server already kept
     /// ("smtpPasswordNeeded" otherwise). A client on another device types the password, and only
-    /// for an account with no sending server yet ("smtpAlreadySet" otherwise).
+    /// for a new sending server or to reauthenticate the existing login ("smtpAlreadySet" if redirected).
     TestSmtp {
         account: String,
         host: String,
@@ -100,12 +100,11 @@ pub enum Command {
     CleanDrafts(String),
     /// Unsubscribe from a list a message came through (its `header.unsubscribe`): OneClick
     /// POSTs RFC 8058's "List-Unsubscribe=One-Click" to the first https target and answers
-    /// `Configured` (a non-2xx answer is Provider "unsubscribeRefused"); Mail sends the first
-    /// mailto target through the normal sending path, held and undoable, and answers
-    /// `Submission`. Both need the account's send check ("sendCheckRequired"). Agent hands the
+    /// `Configured` (a non-2xx answer is Provider "unsubscribeRefused"); Mail sends to the first
+    /// mailto target through the normal hold and Undo, and answers `Submission`. Agent hands the
     /// first https target (one-click's rule for where it may point) and the account's address to
     /// the connected OpenCode server's agent, which opens the page in a browser and finishes it;
-    /// it needs OpenCode connected (Permission "openCodeOff"), not the send check, and answers
+    /// it needs OpenCode connected (Permission "openCodeOff"), and answers
     /// `Configured` once the agent says it is done, else Provider Refused "unsubscribeSignIn",
     /// "unsubscribeNoBrowser" or "unsubscribeAgentFailed", or Unavailable "openCodeAway".
     /// One run a page at a time (another while it runs: Busy).
@@ -264,7 +263,7 @@ pub enum Command {
     /// files, read from its original bytes; nothing marked read). Answers Invitations.
     Invitation { key: Key, message: String },
     /// Round 12: answer an invitation (Accepted, Tentative or Declined): an iMIP REPLY to its
-    /// organiser from the address it names, through the normal send (hold, undo, send gate).
+    /// organiser from the address it names, through the normal send (hold and undo).
     /// Refused "notInvited" when it names none of the account's addresses. Answers Submission.
     RespondInvitation { key: Key, message: String, uid: String, answer: InvitationAnswer },
     /// Round 13: check the account against the provider's own counts now (its Inbox).
@@ -602,6 +601,12 @@ pub enum Command {
         account: String,
         scope: String,
     },
+    /// An account's conversations on screen and the next screenful, in order (at most 200): their
+    /// list previews are read first, and on an expensive or constrained network only theirs.
+    RowsInView {
+        account: String,
+        conversations: Vec<String>,
+    },
     SyncPages {
         account: String,
         max_pages: usize,
@@ -781,12 +786,10 @@ impl Command {
             Self::TestSmtp { password, .. } => password.is_none(),
             Self::PrepareImap { connection, .. } => connection.names_a_path(),
             Self::Test(i) | Self::Add(i) => i.names_a_path(),
-            Self::RunSendCheck { .. }
-            | Self::RenameAccount { .. }
+            Self::RunSendCheck { .. } | Self::BeginSendCheck { .. } | Self::ConfirmSendCheck(_) => true,
+            Self::RenameAccount { .. }
             | Self::People { .. }
             | Self::Files { .. }
-            | Self::BeginSendCheck { .. }
-            | Self::ConfirmSendCheck(_)
             | Self::DriveOutgoing(_)
             | Self::RetrySend(_)
             | Self::BeginDraft { .. }
@@ -894,6 +897,7 @@ impl Command {
             | Self::CloseReaderFor { .. }
             | Self::SetImapIdentity { .. }
             | Self::VisibleScope { .. }
+            | Self::RowsInView { .. }
             | Self::SyncPages { .. }
             | Self::CompareGoogleStar { .. }
             | Self::StarGoogleMessage { .. }
@@ -989,6 +993,7 @@ impl Command {
             Self::CheckNow(_)
             | Self::SetForeground(_)
             | Self::VisibleScope { .. }
+            | Self::RowsInView { .. }
             | Self::SenderGroups
             | Self::ScreenedSenders => true,
             Self::RunSendCheck { .. }
@@ -1234,6 +1239,7 @@ impl Command {
             | Self::CloseReader
             | Self::SetImapIdentity { .. }
             | Self::VisibleScope { .. }
+            | Self::RowsInView { .. }
             | Self::SyncPages { .. }
             | Self::CompareGoogleStar { .. }
             | Self::StarGoogleMessage { .. }

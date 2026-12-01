@@ -1,4 +1,5 @@
 //! Account-bound, transport-independent changes. All resource keys are scoped to the source.
+pub mod download;
 pub mod domain;
 
 /// An environment variable that exists for tests (a test profile's servers, a stand-in's
@@ -56,6 +57,9 @@ pub struct ProviderFailure {
 }
 impl ProviderFailure {
     pub fn sentence(&self) -> &'static str {
+        if self.reason == "noSecretService" {
+            return "No Secret Service is available; run inboxctl --profile PATH credentials file on the server to store passwords in private files.";
+        }
         match self.kind {
             FailureKind::RateLimited => "The provider asked Crypt to slow down.",
             FailureKind::Permission => "The provider denied permission for this mail request.",
@@ -501,6 +505,7 @@ pub fn unreadable(e: &SourceError) -> Option<&'static str> {
     match e {
         SourceError::Protocol => Some("unreadableMessage"),
         SourceError::Limit => Some("messageTooLarge"),
+        SourceError::Provider(p) if p.at().is_some_and(|at| at.starts_with("IMAP ")) && matches!(p.kind, FailureKind::InvalidResponse | FailureKind::Limit) => Some(p.reason_at()),
         SourceError::Provider(p) if matches!(p.kind, FailureKind::InvalidResponse | FailureKind::Limit) => Some("unreadableMessage"),
         SourceError::Provider(p) if p.kind == FailureKind::InvalidRequest && p.status == Some(400) => Some("unreadableMessage"),
         _ => None,
@@ -643,6 +648,10 @@ pub struct PullRequest {
 }
 pub enum PageEnd {
     More(String),
+    /// A committed IMAP inventory window, distinct from a completed delta checkpoint.
+    Window(String),
+    /// No deletion or completed inventory can be inferred for this folder.
+    Deferred(ProviderFailure),
     Complete(String),
 }
 pub struct ChangePage {

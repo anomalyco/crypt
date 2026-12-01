@@ -5,7 +5,7 @@
 use blitz_dom::{BaseDocument, NodeId};
 use blitz_html::HtmlDocument;
 use markup5ever::{QualName, local_name, ns};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 /// What `drop` found (and, unless `INBOX_HTML_KEEP_GROUNDS` is set, took away).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -44,10 +44,11 @@ pub(crate) fn solid(css: &str) -> Option<[u8; 3]> {
     }
 }
 
-/// A page tone: every channel 236 or more and the three within 14 (`preprocess::white_only`).
+/// A pure/near-white page tone: only blends unframed white mail onto Crypt's light page,
+/// preserving explicit dark, tinted, and light-grey email canvases.
 fn page_like(c: [u8; 3]) -> bool {
     let (lo, hi) = (c[0].min(c[1]).min(c[2]), c[0].max(c[1]).max(c[2]));
-    lo >= 236 && hi - lo <= 14
+    lo >= 250 && hi - lo <= 6
 }
 
 fn picture(base: &BaseDocument, id: NodeId) -> bool {
@@ -159,15 +160,11 @@ pub(crate) fn drop_grounds(doc: &mut HtmlDocument, design: &[NodeId], white_as_p
                 up = base.get_node(p).and_then(|n| n.parent);
             }
         }
-        let inside_colours: Vec<[u8; 3]> = painted.iter().filter(|p| inside_design(p.id)).filter_map(|p| p.colour).collect();
-        // A design that paints its own card (a box most of its width, taller than a band) shows
-        // the sender's page around it; one that paints none has its words on the wrapper, its card.
-        let card_paints = painted.iter().any(|p| inside_design(p.id) && p.colour.is_some() && p.w >= reference * 0.6 && p.h >= 40.0);
-        let page_of_card = |p: &Painted| match p.colour {
-            Some(c) if page_like(c) => true,
-            Some(c) => (card_paints || !card_grounds.contains(&p.id)) && !inside_colours.iter().any(|k| k.iter().zip(c).all(|(x, y)| x.abs_diff(y) <= 6)),
-            None => false,
-        };
+        // Preserve every explicit dark or coloured/tinted email background so the email keeps
+        // its own canvas to the edges of its box; only pure-white page wrappers blend into the
+        // reader's page when `white_as_page` is enabled.
+        let _ = (&card_grounds, reference);
+        let page_of_card = |p: &Painted| white_as_page && p.colour.is_some_and(page_like);
         for p in &painted {
             if (p.page_element || around.contains(&p.id)) && !design.contains(&p.id) && page_of_card(p) {
                 gone.push(p.id);
@@ -577,225 +574,7 @@ pub(crate) fn collapse_hidden_pictures(doc: &mut HtmlDocument) -> usize {
     changes.len()
 }
 
-/// How tall (CSS px) the band is that a run of picture-only rows waits as.
-const PICTURE_RUN_BAND: f32 = 40.0;
 
-/// The band's look: a hairline outline, no fill, its count centred.
-const PICTURE_RUN_STYLE: &str = "display:flex !important;align-items:center;justify-content:center;box-sizing:border-box !important;width:100% !important;max-width:100% !important;height:40px !important;min-height:0 !important;margin:6px 0 !important;padding:0 10px !important;border:1px solid rgba(127,127,127,0.30) !important;border-radius:6px;background:none !important;color:#64748b;font-size:13px !important;line-height:18px !important;font-weight:400;font-style:normal;text-align:center;text-decoration:none;letter-spacing:0;text-transform:none;white-space:nowrap;overflow:hidden";
-
-/// How many blocked pictures `id` holds when it holds nothing else anyone sees (no words, no
-/// picture that shows, no control); `None` when it does. Hidden things and dividers count 0.
-fn pictures_only(base: &BaseDocument, id: NodeId, memo: &mut HashMap<NodeId, Option<usize>>, depth: u32) -> Option<usize> {
-    if let Some(&v) = memo.get(&id) {
-        return v;
-    }
-    let v = (|| {
-        let node = base.get_node(id)?;
-        if let Some(t) = node.text_data() {
-            return t.content.chars().all(|c| c.is_whitespace() || matches!(c, '\u{a0}' | '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}' | '\u{34f}' | '\u{ad}')).then_some(0);
-        }
-        let Some(el) = node.element_data() else { return Some(0) };
-        if node.primary_styles().is_none() || base.resolved_style_value(id, "display") == "none" {
-            return Some(0);
-        }
-        if el.attrs().iter().any(|a| &*a.name.local == "data-inbox-blocked-img") {
-            return Some(usize::from(!el.attrs().iter().any(|a| &*a.name.local == "data-inbox-rule")));
-        }
-        if depth > 32 || matches!(el.name.local.as_ref(), "img" | "svg" | "video" | "picture" | "input" | "button" | "iframe" | "canvas" | "textarea" | "select") {
-            return None;
-        }
-        let kids: Vec<NodeId> = node.children.to_vec();
-        let mut n = 0;
-        for c in kids {
-            n += pictures_only(base, c, memo, depth + 1)?;
-        }
-        Some(n)
-    })();
-    memo.insert(id, v);
-    v
-}
-
-/// How tall `id` is laid out: a table row has no box of its own in Blitz (its cells are laid out
-/// on the table's grid), so it's as tall as its tallest cell.
-fn box_height(base: &BaseDocument, id: NodeId, depth: u32) -> f32 {
-    let Some(node) = base.get_node(id).filter(|n| n.is_element()) else { return 0.0 };
-    let h = node.final_layout().size.height;
-    if h > 0.0 || depth > 3 {
-        return h;
-    }
-    node.children.iter().map(|&c| box_height(base, c, depth + 1)).fold(0.0, f32::max)
-}
-
-/// Runs of rows that hold nothing but blocked pictures (a promotion's stacked banners, a product
-/// grid's rows of tiles) wait as one quiet band saying how many pictures it stands for, not a
-/// wall of outlines (appearance 89). In a run of two or more such rows (and taller than a band and
-/// a half), the first keeps one band filling it (a table row: its first cell, spanning the row);
-/// the rest of the run is hidden. Show prepares the message again from its source with the
-/// pictures, so none of this outlives it. Returns how many runs; the caller resolves again.
-pub(crate) fn collapse_picture_runs(doc: &mut HtmlDocument) -> usize {
-    if std::env::var_os("INBOX_HTML_NO_PICTURE_RUNS").is_some() {
-        return 0;
-    }
-    let base: &BaseDocument = doc;
-    let Some(body) = base.tree().iter().find(|(_, n)| n.element_data().is_some_and(|e| &*e.name.local == "body")).map(|(id, _)| id) else { return 0 };
-    let mut memo: HashMap<NodeId, Option<usize>> = HashMap::new();
-    let elements = |id: NodeId| -> Vec<NodeId> { base.get_node(id).map(|n| n.children.iter().copied().filter(|&c| base.get_node(c).is_some_and(|k| k.is_element())).collect()).unwrap_or_default() };
-    let tag = |id: NodeId| -> String { base.get_node(id).and_then(|n| n.element_data()).map(|e| e.name.local.to_string()).unwrap_or_default() };
-    // (the run's rows, the row keeping the band, how many pictures)
-    let mut runs: Vec<(Vec<NodeId>, NodeId, usize)> = Vec::new();
-    let mut stack = vec![body];
-    while let Some(parent) = stack.pop() {
-        let Some(node) = base.get_node(parent) else { continue };
-        let children: Vec<NodeId> = node.children.to_vec();
-        // Rows: table rows, or boxes stacked as blocks; never cells side by side, floats or
-        // words between them.
-        let rows = children.iter().all(|&c| {
-            let Some(k) = base.get_node(c) else { return true };
-            if k.text_data().is_some() {
-                return pictures_only(base, c, &mut memo, 0) == Some(0);
-            }
-            if !k.is_element() || k.primary_styles().is_none() {
-                return true;
-            }
-            let d = base.resolved_style_value(c, "display");
-            d == "none"
-                || d == "table-row"
-                || (matches!(d.as_str(), "block" | "table" | "flex" | "grid" | "list-item" | "flow-root")
-                    && base.resolved_style_value(c, "float") == "none"
-                    && !matches!(base.resolved_style_value(c, "position").as_str(), "absolute" | "fixed"))
-        });
-        let kids = elements(parent);
-        let mut in_run: HashSet<NodeId> = HashSet::new();
-        if std::env::var_os("INBOX_HTML_DEBUG_RUNS").is_some() {
-            let only: Vec<Option<usize>> = kids.iter().map(|&c| pictures_only(base, c, &mut memo, 0)).collect();
-            if only.iter().filter(|o| o.is_some_and(|n| n > 0)).count() >= 2 {
-                let shown: Vec<String> = kids.iter().zip(&only).map(|(&c, o)| format!("{}:{}:{}", tag(c), base.resolved_style_value(c, "display"), o.map_or("-".to_owned(), |n| n.to_string()))).collect();
-                eprintln!("runs: {} rows={rows} [{}]", tag(parent), shown.join(" "));
-            }
-        }
-        if rows {
-            let mut run: Vec<NodeId> = Vec::new();
-            let (mut with, mut count, mut height) = (0usize, 0usize, 0.0f32);
-            for (k, &c) in kids.iter().enumerate() {
-                let only = pictures_only(base, c, &mut memo, 0);
-                match only {
-                    Some(0) => {
-                        if !run.is_empty() {
-                            run.push(c);
-                        }
-                    }
-                    Some(n) => {
-                        run.push(c);
-                        with += 1;
-                        count += n;
-                        height += box_height(base, c, 0);
-                    }
-                    None => {}
-                }
-                let last = k + 1 == kids.len();
-                if only.is_none() || last {
-                    while run.last().is_some_and(|&r| pictures_only(base, r, &mut memo, 0) == Some(0)) {
-                        run.pop();
-                    }
-                    if with >= 2 && count >= 2 && height > PICTURE_RUN_BAND * 1.5 && let Some(&host) = run.first() {
-                        in_run.extend(run.iter().copied());
-                        runs.push((std::mem::take(&mut run), host, count));
-                    }
-                    run.clear();
-                    (with, count, height) = (0, 0, 0.0);
-                }
-            }
-        }
-        // Anything not taken that holds pictures may hold a run of its own rows.
-        for &c in &kids {
-            if !in_run.contains(&c) && pictures_only(base, c, &mut memo, 0) != Some(0) {
-                stack.push(c);
-            }
-        }
-    }
-    if std::env::var_os("INBOX_HTML_DEBUG_RUNS").is_some() {
-        eprintln!("runs found: {}", runs.len());
-    }
-    if runs.is_empty() {
-        return 0;
-    }
-    // Where the band goes in the row that keeps it: through a table to its first row holding
-    // pictures, and a table row's first cell, spanning the row; the rest of each is dropped.
-    struct Band {
-        hide: Vec<NodeId>,
-        drop: Vec<NodeId>,
-        cell: NodeId,
-        span: usize,
-        count: usize,
-    }
-    let mut bands: Vec<Band> = Vec::new();
-    for (rows, host, count) in runs {
-        let (mut cell, mut drop, mut span) = (host, Vec::new(), 1);
-        loop {
-            let kids = elements(cell);
-            match tag(cell).as_str() {
-                "table" | "tbody" | "thead" | "tfoot" => {
-                    let Some(&first) = kids.iter().find(|&&k| pictures_only(base, k, &mut memo, 0).is_some_and(|p| p > 0)) else { break };
-                    drop.extend(kids.iter().copied().filter(|&k| k != first));
-                    cell = first;
-                }
-                "tr" => {
-                    let cells: Vec<NodeId> = kids.iter().copied().filter(|&k| matches!(tag(k).as_str(), "td" | "th")).collect();
-                    let Some(&first) = cells.first() else { break };
-                    span = cells.len();
-                    drop.extend(kids.iter().copied().filter(|&k| k != first));
-                    cell = first;
-                    break;
-                }
-                _ => break,
-            }
-        }
-        // A cell or table can't hold a box of its own here: give up on that run.
-        if matches!(tag(cell).as_str(), "table" | "tbody" | "thead" | "tfoot" | "tr") {
-            continue;
-        }
-        bands.push(Band { hide: rows.into_iter().filter(|&r| r != host).collect(), drop, cell, span, count });
-    }
-    let old_style = |id: NodeId| -> String { base.get_node(id).and_then(|n| n.element_data()).and_then(|e| e.attr(local_name!("style"))).unwrap_or("").trim().trim_end_matches(';').to_owned() };
-    let styled: Vec<(NodeId, String)> = bands
-        .iter()
-        .flat_map(|b| {
-            let mut v: Vec<(NodeId, String)> = b.hide.iter().map(|&h| (h, format!("{};display:none !important", old_style(h)))).collect();
-            v.push((b.cell, format!("{};height:auto !important;min-height:0 !important;padding-top:0 !important;padding-bottom:0 !important;background-image:none !important", old_style(b.cell))));
-            v
-        })
-        .collect();
-    let n = bands.len();
-    if std::env::var_os("INBOX_HTML_DEBUG_RUNS").is_some() {
-        eprintln!("runs: {n} bands: {:?}", bands.iter().map(|b| (tag(b.cell), b.span, b.count, b.hide.len(), b.drop.len())).collect::<Vec<_>>());
-    }
-    let qual = QualName::new(None, ns!(), local_name!("style"));
-    let mut m = doc.mutate();
-    for (id, s) in &styled {
-        m.set_attribute(*id, qual.clone(), s.trim_start_matches(';'));
-    }
-    for b in &bands {
-        for &d in &b.drop {
-            m.remove_node(d);
-        }
-        if b.span > 1 {
-            m.set_attribute(b.cell, QualName::new(None, ns!(), local_name!("colspan")), &b.span.to_string());
-        }
-        let band = m.create_element(
-            QualName::new(None, ns!(html), local_name!("span")),
-            vec![
-                blitz_dom::Attribute { name: QualName::new(None, ns!(), "data-inbox-blocked-img".into()), value: String::new() },
-                blitz_dom::Attribute { name: QualName::new(None, ns!(), "data-inbox-picture-run".into()), value: b.count.to_string() },
-                blitz_dom::Attribute { name: qual.clone(), value: PICTURE_RUN_STYLE.to_owned() },
-            ],
-        );
-        let words = m.create_text_node(&format!("{} images", b.count));
-        m.append_children(band, &[words]);
-        m.replace_children(b.cell, &[band]);
-    }
-    drop(m);
-    n
-}
 
 /// A box sized as a share of a table cell's height (`height:100%` on a div or a table inside
 /// it) when the table's height isn't fixed. A browser lays it out as auto then (the cell's height

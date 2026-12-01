@@ -53,6 +53,8 @@ pub trait Host: 'static {
     fn html_event(&mut self, event: HtmlViewEvent, tx: &mut Tx);
     /// The message being written.
     fn composer(&self) -> &Composer;
+    /// The composer's own view state (its recipients' rows shown, files dragged over it).
+    fn compose_mut(&mut self) -> &mut Composer;
     fn compose_edit(&mut self, field: ComposeField) -> &mut TextEdit;
     fn compose_edited(&mut self, field: ComposeField, tx: &mut Tx);
     /// Enter in a recipient field: the first suggestion, else what's typed, becomes a token.

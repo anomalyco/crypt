@@ -85,8 +85,8 @@ pub struct Source {
 /// The morning brief, as the mail here has it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Morning {
-    /// Conversations from people since last night, still unread, newest first (at most three),
-    /// and how many there are in all.
+    /// Conversations from people since last night, still unread, newest first (at most fifty:
+    /// the app names three, one person once), and how many there are in all.
     pub overnight: Vec<Named>,
     pub overnight_total: usize,
     /// Invitations that start today, soonest first (at most two): `who` is the event's title.
@@ -94,7 +94,7 @@ pub struct Morning {
     /// Reminders that come back today, soonest first (at most two).
     pub back: Vec<Named>,
     /// Conversations someone's still waiting on the person to answer from before last night, newest
-    /// first (at most three), and how many in all.
+    /// first (at most fifty), and how many in all.
     pub waiting: Vec<Named>,
     pub waiting_total: usize,
 }

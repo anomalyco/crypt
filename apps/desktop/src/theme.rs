@@ -9,8 +9,8 @@
 //! carries the day and the clock's settings, so a list's dates redraw at midnight).
 //!
 //! Contrast targets, on the page in light and dark and on every fill text sits on (rows
-//! under the cursor, the sidebar, raised sheets, chips): text and body at least 7:1, muted 4.5:1,
-//! faint 3:1 (never the only way to read something a person must act on), the accent 4.5:1 as
+//! under the cursor, the sidebar, raised sheets, chips): text and body at least 7:1, muted and
+//! faint 4.5:1 (faint never the only way to read something a person must act on), the accent 4.5:1 as
 //! text and 3:1 as a dot on any row fill. Row fills step clearly by lightness: hover, the open
 //! conversation's row, the cursor's. Increase Contrast darkens text and greys a step further,
 //! doubles hairlines and deepens the fills.
@@ -91,6 +91,9 @@ pub struct Ink {
     pub hover: Color,
     /// The cursor's row while keys act elsewhere.
     pub selected: Color,
+    /// The mail list's cursor row while keys act on the list: its one sign (no bar), so a clear
+    /// step past `selected`.
+    pub list_cursor: Color,
     /// The cursor's row while keys act on the list.
     pub cursor: Color,
     /// The conversation shown in the reader, in the list beside it: a clear step past hover.
@@ -183,15 +186,19 @@ pub fn palette(look: Look) -> Ink {
             // Overlays a clear step up from the scrimmed page, with an edge to match (D5).
             raised: tinted(pl + 0.062),
             text: grey(v(0.94, 0.985)),
-            muted: grey(v(0.75, 0.82)),
-            // With Increase Contrast 4.5:1 even on a pressed row over a raised panel (the
-            // switcher's count, 70): 4.86:1 there.
-            faint: grey(v(0.635, 0.78)),
+            // 0.76: a keycap's letters on the command menu's chosen row, 4.6:1 (was 4.47 at 0.75).
+            muted: grey(v(0.76, 0.82)),
+            // Superhuman's quiet text is white at 50%; 0.66 is the least lightness that holds
+            // 4.5:1 on the cursor's row (white at 11%, 4.5:1 there; 0.635 read 4.1:1). With
+            // Increase Contrast 4.5:1 even on a pressed row over a raised panel (the switcher's
+            // count, 70): 4.86:1 there.
+            faint: grey(v(0.66, 0.78)),
             body: grey(v(0.9, 0.96)),
             rule: over(v(0.08, 0.17)),
             edge: over(v(0.13, 0.24)),
             hover: over(v(0.045, 0.06)),
             selected: over(v(0.075, 0.105)),
+            list_cursor: over(v(0.11, 0.145)),
             cursor: over(v(0.095, 0.13)),
             selection: over(v(0.125, 0.17)),
             pressed: over(v(0.13, 0.18)),
@@ -215,12 +222,14 @@ pub fn palette(look: Look) -> Ink {
             raised: oklch(1.0, 0.0, 0.0),
             text: grey(v(0.235, 0.17)),
             muted: grey(v(0.455, 0.40)),
-            faint: grey(v(0.565, 0.47)),
+            // 4.5:1 on the cursor's row (ink at 11%; 0.565 read 3.5:1 there and 4.4:1 on the page).
+            faint: grey(v(0.505, 0.47)),
             body: grey(v(0.235, 0.17)),
             rule: over(v(0.085, 0.17)),
             edge: over(v(0.09, 0.22)),
             hover: over(v(0.04, 0.055)),
             selected: over(v(0.075, 0.10)),
+            list_cursor: over(v(0.11, 0.14)),
             cursor: over(v(0.09, 0.125)),
             selection: over(v(0.125, 0.16)),
             pressed: over(v(0.13, 0.17)),
@@ -471,9 +480,17 @@ pub const LIGHTS: f32 = 40.0;
 /// (set by the view before anything is built), and the right column's.
 pub mod frame {
 
-    /// The right column comes in at this window width, this wide.
+    /// The right column comes in at this window width, at least this wide.
     pub const SIDE_FROM: f32 = 1080.0;
     pub const SIDE: f32 = 280.0;
+    /// Its share of the window past that, as Superhuman's context pane keeps about a quarter, up to
+    /// a width its lines still fill.
+    pub const SIDE_SHARE: f32 = 0.25;
+    pub const SIDE_MAX: f32 = 400.0;
+    /// The right column's width in a window this wide (where it shows).
+    pub fn side(window: f32) -> f32 {
+        (window * SIDE_SHARE).floor().clamp(SIDE, SIDE_MAX)
+    }
     pub const SIDE_PAD: f32 = 20.0;
     /// Below this width rows take two lines (a phone's browser).
     pub const PHONE: f32 = 520.0;
@@ -502,6 +519,10 @@ pub mod frame {
     pub fn touch() -> bool {
         phone() || TOUCH.get()
     }
+    /// The pointer is a finger, whatever the width: a narrow window on a computer still has keys.
+    pub fn finger() -> bool {
+        TOUCH.get()
+    }
     thread_local! {
         static SAFE: std::cell::Cell<[f32; 4]> = const { std::cell::Cell::new([0.0; 4]) };
     }
@@ -527,6 +548,28 @@ pub mod frame {
     /// A control's square, and the band's row: a finger's on a phone's width or a touch screen.
     pub fn target() -> f32 {
         if touch() { 40.0 } else { 32.0 }
+    }
+    thread_local! {
+        static ZERO_SHIFT: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
+    }
+    /// At Inbox zero the right column's room joins the list's: how far the zero's words move
+    /// right to stand on the window's centre (0 otherwise).
+    pub fn set_zero_shift(room: f32) {
+        ZERO_SHIFT.set(room);
+    }
+    pub fn zero_shift() -> f32 {
+        ZERO_SHIFT.get()
+    }
+    thread_local! {
+        static LIGHTS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    }
+    /// Whether the macOS traffic lights sit over the content this frame (not in full screen,
+    /// where the band needs no strip of their own over its controls).
+    pub fn set_lights(on: bool) {
+        LIGHTS.set(on);
+    }
+    pub fn lights() -> bool {
+        LIGHTS.get()
     }
     thread_local! {
         static BODY: std::cell::Cell<f32> = const { std::cell::Cell::new(800.0) };
@@ -562,9 +605,10 @@ pub mod frame {
     pub fn end() -> f32 {
         if phone() { 16.0 } else if width() < 760.0 { 24.0 } else { 34.0 }
     }
-    /// The sender's column.
+    /// The sender's column: about a fifth of the list, as Superhuman's (188 px of a 918 px list,
+    /// 402 of 1,890), held between 132 and 320.
     pub fn sender() -> f32 {
-        (width() * 0.22).clamp(132.0, 200.0).floor()
+        (width() * 0.21).clamp(132.0, 320.0).floor()
     }
 }
 
@@ -597,8 +641,12 @@ pub mod reading {
     /// Quoted history, once unfolded: a step down and back.
     pub const QUOTE: TextStyle = TextStyle::new(14.0, 400.0).lh(22.0);
     pub const QUOTE_NARROW: TextStyle = TextStyle::new(13.5, 400.0).lh(21.0);
-    pub const MEASURE_WIDE: f32 = 720.0;
-    /// The reading column starts this far from the reader pane's leading edge (not centred):
+    /// The text measure where the pane has room, at every width past that: Superhuman's own
+    /// (its thread is 640 px + 8rem, a card 640 px + 4rem with 2rem of padding: part 1's
+    /// superhuman.md), so a 600 point newsletter sits in it with air either side and prose runs
+    /// about 85 characters.
+    pub const MEASURE: f32 = 640.0;
+    /// The least margin either side of the reading column, which is centred in the reader pane:
     /// 48, 32 under 760 points of pane, 20 under 560. The list's text edge and the band take
     /// the same (docs/style.md, "Gutter").
     pub const GUTTER: f32 = 48.0;
@@ -606,7 +654,7 @@ pub mod reading {
     /// Text narrower than this takes the narrow body.
     pub const NARROW: f32 = 560.0;
     /// The title in a narrow pane.
-    pub const TITLE_NARROW: TextStyle = TextStyle::new(21.0, 620.0).lh(28.0);
+    pub const TITLE_NARROW: TextStyle = TextStyle::new(19.0, 400.0).lh(28.0);
     /// A message's sender.
     pub const SENDER: TextStyle = TextStyle::new(14.5, 600.0).lh(21.0);
     /// A folded message's line.

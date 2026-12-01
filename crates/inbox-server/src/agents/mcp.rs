@@ -29,7 +29,7 @@ const CURRENT: &str = SUPPORTED[0];
 const LATEST_EARLIER: &str = SUPPORTED[1];
 /// Where a current revision's request carries its protocol version, and where it names its client.
 const VERSION_META: &str = "io.modelcontextprotocol/protocolVersion";
-const CLIENT_META: &str = "io.modelcontextprotocol/clientInfo";
+const BRIDGE_CLIENT: &str = "x-crypt-bridge-client";
 /// The headers a current revision's request repeats its version, its method and its tool's name in,
 /// and the one an earlier revision's session is named in.
 const MCP_VERSION: &str = "mcp-protocol-version";
@@ -149,23 +149,20 @@ pub(crate) async fn post(State(served): State<Arc<Served>>, method: Method, head
         }
         None => false,
     };
+    // The owner configures a bridge identity outside the MCP message. Its local bearer
+    // authenticates the header; clientInfo is display metadata, never a grant.
+    let bound = headers.get(BRIDGE_CLIENT).and_then(|h| h.to_str().ok()).filter(|id| super::clients::id_of(id) == *id);
+    let client = bound.unwrap_or("unbound");
     if !current && method == "initialize" {
-        return initialize(&served, &agents, &id, params);
+        return initialize(&served, &agents, &id, params, client);
     }
-    let client = if current {
-        client_name(meta.and_then(|meta| meta.get(CLIENT_META))).to_owned()
-    } else {
-        match headers.get(MCP_SESSION).and_then(|value| value.to_str().ok()) {
-            Some(session) => match agents.sessions.lookup(session) {
-                Some((client, _version)) => client,
-                None => return failure(StatusCode::NOT_FOUND, &id, -32001, "Session not found; initialize again."),
-            },
-            // An earlier client that never initialized, as the first revision's did.
-            None => "unknown".to_owned(),
-        }
-    };
-    let row = agents.clients.seen(&client);
-    let caller = tools::Caller { client: row.id, name: row.name };
+    if !current && let Some(session) = headers.get(MCP_SESSION).and_then(|v| v.to_str().ok())
+        && agents.sessions.lookup(session).is_none_or(|(saved, _)| saved != client)
+    {
+        return failure(StatusCode::NOT_FOUND, &id, -32001, "Session not found; initialize again.");
+    }
+    let row = agents.clients.seen(client);
+    let caller = tools::Caller { client: bound.map_or_else(String::new, |_| row.id), name: row.name };
     let result = match method {
         "server/discover" => serde_json::json!({
             "supportedVersions": SUPPORTED,
@@ -221,8 +218,7 @@ pub(crate) async fn delete(State(served): State<Arc<Served>>, method: Method, he
 }
 
 /// An earlier revision's `initialize`: the answer carries the session id later requests name.
-fn initialize(served: &Served, agents: &Agents, id: &Value, params: &Value) -> Response {
-    let client = client_name(params.get("clientInfo"));
+fn initialize(served: &Served, agents: &Agents, id: &Value, params: &Value, client: &str) -> Response {
     let version = params
         .get("protocolVersion")
         .and_then(Value::as_str)
@@ -325,10 +321,6 @@ fn unfold(value: &str) -> Option<String> {
     String::from_utf8(base64::engine::general_purpose::STANDARD.decode(encoded).ok()?).ok()
 }
 
-/// The name a client gives itself in its `clientInfo`; "unknown" when it gives none.
-fn client_name(info: Option<&Value>) -> &str {
-    info.and_then(|info| info.get("name")).and_then(Value::as_str).unwrap_or("unknown")
-}
 
 /// A new session id: 16 random bytes as 32 lowercase hex characters.
 fn session_id() -> Option<String> {

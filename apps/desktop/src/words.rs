@@ -141,8 +141,14 @@ pub fn trouble_acts(t: &Trouble) -> bool {
 /// here, in the engine's numbers (`mail::dir::eta_secs`, `downloaded`). The sidebar's foot
 /// says it with the time alone, Settings' account row with both. Never beside "Up to date"
 /// (5W4): the newest mail is in, but the mailbox isn't.
-pub fn older_mail(eta_secs: Option<u64>, downloaded: Option<&str>) -> String {
+pub fn older_mail(account: &inbox_api::Account, eta_secs: Option<u64>, downloaded: Option<&str>) -> String {
     let left = eta_secs.map(crate::mail::dir::eta_short);
+    if account.info.kind != "google" && let Some(left) = &left {
+        return match downloaded {
+            Some(n) => fill("Older mail · {left} in this step · {n}", &[("left", left), ("n", n)]),
+            None => fill("Older mail · {left} in this step", &[("left", left)]),
+        };
+    }
     match (left, downloaded) {
         (Some(left), Some(n)) => fill("Older mail · {left} left · {n}", &[("left", &left), ("n", n)]),
         (Some(left), None) => fill("Older mail · {left} left", &[("left", &left)]),
@@ -247,10 +253,6 @@ pub const CANNOT_OPEN: &str = "Crypt can't open your mail.";
 pub const DISK_FULL_TITLE: &str = "Your Mac's disk is full.";
 #[cfg(not(target_os = "macos"))]
 pub const DISK_FULL_TITLE: &str = "Your disk is full.";
-#[cfg(target_os = "macos")]
-pub const SETTINGS_THIS_COMPUTER: &str = "Settings: This Mac";
-#[cfg(not(target_os = "macos"))]
-pub const SETTINGS_THIS_COMPUTER: &str = "Settings: This computer";
 pub const NOT_WRITABLE_TITLE: &str = "Crypt can't save to its folder.";
 pub const CHECKING_MAIL: &str = "Checking your mail…";
 pub const CHECKING_MAIL_DETAIL: &str = concat!("Crypt found a problem with the mail on ", mac!(), " and is checking it. Your mail is safe with your accounts.");
@@ -385,12 +387,11 @@ pub const CLIENT_NAME_REFUSED: &str = "Crypt couldn't use that name. Try another
 /// another.
 pub const CLIENT_SAVE_REFUSED: &str = "Crypt couldn't keep this client. Try again.";
 /// An account that can't send from Inbox yet (IMAP: its outgoing server isn't set up).
-pub const NO_SMTP: &str = "Sending needs this account's outgoing mail server, which Crypt can't set up yet.";
+pub const NO_SMTP: &str = "This account has no outgoing mail server.";
 
 pub const READ_ONLY: &str = "Crypt can read this account's mail but not change it.";
 /// Letting Inbox change an IMAP or Microsoft account's mail on its server (ConfigureImapWrites).
-pub const WRITES_ASK: &str = "Let Crypt change mail on this server?";
-pub const WRITES_WHAT: &str = "Archive, delete, star, mark read and move will change this account's mail on its server, as they do here. Nothing is deleted from the server that you didn't delete.";
+pub const WRITES_WHAT: &str = "What you archive, delete, star, mark read and move here changes on this account's server too.";
 pub const WRITES_ON: &str = "Crypt can change this account's mail now.";
 /// Allowed, but the server can't move mail between folders (no IMAP MOVE).
 pub const WRITES_NO_MOVE: &str = "Crypt can star and mark this account's mail read now. This server can't move mail between folders, so archiving, deleting and moving stay with your other mail app.";
@@ -521,6 +522,17 @@ pub const ARCHIVE: &str = "Mark done";
 /// On a button.
 pub const DONE: &str = "Done";
 pub const MARKED_DONE: &str = "Marked done";
+/// What setting a reminder says: "Reminder set for 8:00 AM tomorrow" (Superhuman's "Reminder set").
+pub fn reminder_set(when: &str) -> String {
+    fill("Reminder set for {when}", &[("when", when)])
+}
+pub const TOMORROW: &str = "Tomorrow";
+/// When a conversation waiting in Reminders comes back: "Comes back 8:00 AM Saturday".
+pub fn comes_back(when: &str) -> String {
+    fill("Comes back {when}", &[("when", when)])
+}
+/// The inbox's first split, or the whole inbox, emptied.
+pub const INBOX_ZERO: &str = "Inbox zero";
 pub const UNARCHIVE: &str = "Move back to inbox";
 pub const REMIND: &str = "Remind me";
 pub const REMINDERS: &str = "Reminders";
@@ -558,6 +570,19 @@ pub fn not_a_time(typed: &str) -> String {
     fill("“{typed}” isn't a time ahead that Crypt can read.", &[("typed", typed)])
 }
 pub const SENDING_DONE: &str = "Sending, marked done";
+/// A message's notice as it goes (W5): in its hold, when it goes ("Sends in 8 s", with Undo);
+/// past it, being handed to the server; then the server has it.
+pub fn sends_in(secs: u64) -> String {
+    fill("Sends in {n} s", &[("n", &secs.to_string())])
+}
+pub const SENDING: &str = "Sending…";
+pub const SENT: &str = "Sent";
+/// Undo on a message in its hold, until its draft is back (S5).
+pub const UNDOING: &str = "Undoing…";
+pub const UNDONE: &str = "Undone";
+/// A suggested recipient with the name of someone the person writes to at another address,
+/// never written to itself: the impostor guard's `Name` sign, where it's offered (W7).
+pub const NOT_USUAL_ADDRESS: &str = "not the address you write to";
 pub const TARGET_GONE: &str = "That conversation isn't here any more.";
 pub const REMIND_INBOX: &str = "Reminders are for mail in an inbox.";
 #[cfg(target_os = "macos")]
@@ -573,6 +598,8 @@ pub const PIN: &str = "Pin to tabs";
 pub const UNPIN: &str = "Remove from tabs";
 pub const SHOW_ASIDE: &str = "Show conversation details";
 pub const HIDE_ASIDE: &str = "Hide conversation details";
+/// The command menu's way to the morning brief's Hide button.
+pub const HIDE_BRIEF: &str = "Hide the morning brief until tomorrow";
 pub const DELETE: &str = "Delete";
 pub const STAR: &str = "Star";
 pub const UNSTAR: &str = "Unstar";
@@ -628,11 +655,16 @@ pub fn moved_elsewhere(folders: bool) -> &'static str {
 }
 pub const NEXT_CONVERSATION: &str = "Next conversation";
 pub const PREVIOUS_CONVERSATION: &str = "Previous conversation";
+pub const FIRST_CONVERSATION: &str = "First conversation";
+pub const LAST_CONVERSATION: &str = "Last conversation";
 pub const NEXT_MESSAGE: &str = "Next message";
 pub const PREVIOUS_MESSAGE: &str = "Previous message";
 pub const FIRST_NEW: &str = "First new message";
 pub const NEWEST: &str = "Newest message";
 pub const FOLD: &str = "Show or hide message";
+pub const SHOW_ALL_MESSAGES: &str = "Show all messages";
+pub const FOLD_ALL_MESSAGES: &str = "Fold all messages";
+pub const OPEN_ATTACHMENTS: &str = "Open attachments";
 pub const QUOTED: &str = "Show or hide quoted text";
 pub const MESSAGE_DETAILS: &str = "Message details";
 pub const COPY_SENDER: &str = "Copy sender's address";
@@ -741,14 +773,157 @@ pub fn delete_label_question(name: &str, impact: Option<(usize, usize, usize)>) 
 }
 
 /// Said in the sidebar's foot while damage to the mail on this Mac waits for a restart to repair it.
-// Google sign-in with a client of the person's own (no app-wide client).
-pub const CLIENT_NEEDED: &str = "Crypt needs your own Google Cloud client to sign in: create one for a Desktop app, then paste its ID and secret here, or drop the file it downloads.";
-pub const CLIENT_FILE: &str = "Choose the downloaded file…";
-pub const CLIENT_FILE_NOT: &str = "That isn't a client's download (client_secret….json).";
+// Adding an account: each step's one sentence, its button and its links.
+/// The address step's first line for a new person: where their mail and sign-ins stay.
+pub const FIRST_WORDS: &str = "Your mail and sign-ins stay on this Mac; there's no Crypt account.";
+/// The address step's link to Crypt's privacy page.
+pub const PRIVACY: &str = "Privacy";
+/// Crypt's privacy page.
+pub const PRIVACY_URL: &str = "https://anoma.ly/crypt/privacy/";
+pub const CONTINUE: &str = "Continue";
+pub const CHECKING: &str = "Checking…";
+pub const OTHER_WAYS: &str = "Other ways to connect";
+pub const USE_APP_PASSWORD: &str = "Use an app password";
+pub const USE_OWN_CLIENT: &str = "Use your own Google client";
+pub const USE_ANOTHER_CLIENT: &str = "Use another Google client";
+pub const USE_OWN_APP: &str = "Use your own app registration";
+pub const USE_ANOTHER_APP: &str = "Use another app registration";
+pub const MAKE_APP_PASSWORD: &str = "Make an app password";
+pub const SERVER_SETTINGS: &str = "Server settings";
+/// What the sign-in page will ask for, before it opens.
+pub fn provider_asks(provider: &str) -> String {
+    fill("{provider} will ask to let Crypt read, organize and send your mail.", &[("provider", provider)])
+}
+/// Google's warning before its sign-in, said before the browser opens.
+pub const GOOGLE_WARNS: &str = "Google is still reviewing Crypt, so its page will warn you first.";
+/// The add-your-mail sheet's line once it knows whose mail an address is: what that provider's
+/// way in asks of the person, in one sentence (`name`: what it's called here).
+pub fn provider_help(p: &inbox_api::providers::Provider, name: &str) -> String {
+    use inbox_api::providers::{Kind, Password};
+    match p.kind {
+        Kind::Google => provider_asks("Google"),
+        Kind::Microsoft => provider_asks("Microsoft"),
+        Kind::Bridge => p.note.map_or_else(|| fill("{name} can't be added with a password.", &[("name", name)]), str::to_owned),
+        // On one line: the provider's own words follow on Continue, where they can wrap.
+        // Its record's own words follow under the button where it has them: this line only says so.
+        Kind::Unsupported if p.note.is_some() => fill("Crypt can't add {name} addresses.", &[("name", name)]),
+        Kind::Unsupported => fill(NO_IMAP, &[("name", name)]),
+        Kind::Imap if p.enable_imap.is_some() && p.password == Password::AppPassword => fill("{name} needs IMAP turned on first, then an app password.", &[("name", name)]),
+        Kind::Imap if p.enable_imap.is_some() => fill("{name} needs IMAP turned on in its settings first.", &[("name", name)]),
+        Kind::Imap if p.password == Password::AppPassword => fill("{name} needs an app password; the next step shows where.", &[("name", name)]),
+        // Only with two-step sign-in on (otherwise its usual password works).
+        Kind::Imap if p.password == Password::AppPasswordIf2fa => fill("Use your {name} password (an app password if two-step is on).", &[("name", name)]),
+        Kind::Imap => fill("Sign in with your {name} password.", &[("name", name)]),
+    }
+}
+/// The password step's sentence for a provider Crypt knows: its name, and the one thing that
+/// keeps the password from being turned down. With two_step, an app password only with two-step
+/// sign-in on (the engine's needs_two_factor, as its own sentence said it).
+pub fn app_password_from(name: &str, two_step: bool) -> String {
+    if two_step {
+        fill("Use your {name} password, or an app password if you use two-step sign-in.", &[("name", name)])
+    } else {
+        fill("An app password is a separate password {name} makes for mail apps: make one, then paste it here.", &[("name", name)])
+    }
+}
+/// The app password's page once it's open in the browser: make one there, then paste it here.
+pub fn app_password_opened(name: Option<&str>) -> String {
+    match name {
+        Some(name) => fill("{name}'s page is open in your browser: make an app password there, then paste it here.", &[("name", name)]),
+        None => "The page is open in your browser: make an app password there, then paste it here.".to_owned(),
+    }
+}
+/// While a domain of its own is being looked up.
+pub const LOOKING_UP: &str = "Looking up {domain}…";
+pub fn continue_with(provider: &str) -> String {
+    fill("Continue with {provider}", &[("provider", provider)])
+}
+pub fn sign_in_with(provider: &str) -> String {
+    fill("Sign in with {provider}", &[("provider", provider)])
+}
+pub const MODIFY_ASKS: &str = "Google will ask to let Crypt organize and send your mail.";
+pub const WAITING_FOR_BROWSER: &str = "Finish signing in in your browser.";
+/// The line while the sign-in waits in the browser: what's left there, Google's warning included.
+pub fn waiting_for(provider: &str, warns: bool) -> String {
+    if warns {
+        "Finish in your browser: on Google's warning, choose Advanced, then Go to Crypt.".to_owned()
+    } else {
+        fill("Finish signing in to {provider} in your browser.", &[("provider", provider)])
+    }
+}
+/// The line while the browser has sent nothing back: its page may not have loaded.
+pub const BROWSER_LATE: &str = "Nothing has come back from your browser yet: if its page didn't load, check your connection.";
+pub const SIGNING_IN: &str = "Signing in…";
+pub const OPEN_AGAIN: &str = "Open again";
+/// An app password isn't the account's own.
+pub const APP_PASSWORD: &str = "Use an app password, not your usual password.";
+pub const APP_PASSWORD_TWO_STEP: &str = "With two-step sign-in on, use an app password, not your usual password.";
+pub const APP_PASSWORD_GMAIL: &str = "Use an app password, not your Google password; making one needs 2-Step Verification.";
+pub const NOT_AN_ADDRESS: &str = "That isn't a complete address.";
+pub const YOURE_OFFLINE: &str = "You're offline.";
+pub const NO_SERVER_FOUND: &str = "Couldn't find the mail server for {domain}.";
+/// The address step's line when a typed domain is one letter from a provider's own: almost always a typo.
+pub fn did_you_mean(domain: &str) -> String {
+    fill("Did you mean {domain}?", &[("domain", domain)])
+}
+/// The address step's link that takes a provider's own domain instead.
+pub fn use_domain(domain: &str) -> String {
+    fill("Use {domain}", &[("domain", domain)])
+}
+/// The note when a domain's lookup ran out of time: discovery gives up after about two seconds.
+pub const NO_SERVER_TIMEOUT: &str = "{domain} took too long to answer: try again, or fill in its server below.";
+/// The password step's way on after a lookup that ran out of time: look the address up again.
+pub const LOOK_AGAIN: &str = "Try again";
+pub const BRIDGE: &str = "Open Proton Mail Bridge, part of Proton's paid plans, and copy the server and password it shows.";
+/// The note's link to Proton Mail Bridge's page.
+pub const GET_BRIDGE: &str = "Get Proton Mail Bridge";
+/// Proton Mail Bridge's page.
+pub const BRIDGE_URL: &str = "https://proton.me/mail/bridge";
+/// A provider with no IMAP at all.
+pub const NO_IMAP: &str = "{name} has no IMAP, so Crypt can't add it.";
+/// A provider that keeps IMAP off until it's turned on: the password step's first sentence, and
+/// its link to the provider's page.
+pub const ENABLE_IMAP_FIRST: &str = "First, turn on IMAP in your {name} settings.";
+pub const TURN_ON_IMAP: &str = "Turn on IMAP";
+pub const OPTIONAL: &str = "Optional";
+/// The outgoing server turned down the sign-in the mail server took.
+pub const OUTGOING_REFUSED: &str = "{server} didn't accept this username and password.";
+pub const PASSWORD_REFUSED: &str = "That password wasn't accepted.";
+/// The same where the provider takes an app password: the usual one is the likely mistake.
+pub const PASSWORD_REFUSED_APP: &str = "That password wasn't accepted: it takes an app password, not your usual one.";
+pub const GOOGLE_REFUSED: &str = "Google isn't letting Crypt sign in.";
+// Google sign-in with a client of the person's own.
+pub const CLIENT_NEEDED: &str = "In Google Cloud, turn on the Gmail API and create a Desktop app client, then drop its file here or paste it below.";
+pub const CLIENT_FILE: &str = "Choose its file…";
+pub const CLIENT_FILE_NOT: &str = "That isn't a client's file (client_secret….json).";
 pub const PASTE_INSTEAD: &str = "Paste the address instead";
-pub const PASTE_LINE: &str = "Once you've allowed access, copy the whole address from your browser's address bar and paste it here, even if its page didn't load.";
+pub const PASTE_LINE: &str = "Paste the address your browser ended on, even if its page didn't load.";
 /// The same step for a Microsoft address: the person's own app registration (its ID only).
-pub const MS_APP_NEEDED: &str = "Crypt needs your own Microsoft app registration to sign in: register one for any organizational directory and personal accounts, with http://localhost as a mobile and desktop redirect, then paste its Application (client) ID here.";
+pub const MS_APP_NEEDED: &str = "In Microsoft Entra, register an app for any directory and personal accounts with the mobile and desktop redirect http://localhost, then paste its ID.";
+// The first minutes' coach (coach.rs): one lesson at a time at the list's foot.
+pub const COACH_MOVE: &str = "Try the keys: J moves down your mail, K moves up.";
+pub const COACH_OPEN: &str = "Return opens the conversation you're on.";
+pub const COACH_BACK: &str = "Esc takes you back to the list.";
+pub const COACH_DONE: &str = "E marks it done, never deleted. Z undoes it.";
+pub const COACH_COMMANDS: &str = "⌘K finds any command by its name.";
+pub const COACH_END: &str = "That's the basics. ? shows every key.";
+pub const COACH_SKIP: &str = "Hide tips";
+/// The coach's last card, once, where another app opens email links.
+pub const COACH_LINKS: &str = "Email links can open in Crypt.";
+pub const COACH_USE_CRYPT: &str = "Use Crypt";
+pub const COACH_NOT_NOW: &str = "Not now";
+/// The coach's bar, for VoiceOver.
+pub const COACH_LABEL: &str = "Keys to start with";
+/// A personal Microsoft address on a build with no registration of its own: no sign-in yet.
+pub const MS_NOT_READY: &str = "Crypt can't sign in to Outlook.com, Hotmail or Live addresses yet in this beta.";
+/// The address step's line for those two, before Continue (it fits the line's one row).
+pub const MS_NOT_READY_SHORT: &str = "Crypt can't sign in to Outlook or Hotmail yet in this beta.";
+pub const MS_WORK_SHORT: &str = "Work Microsoft accounts need an app registration from IT.";
+/// The address step's button for an address no step can add (no IMAP, or a personal Microsoft
+/// address this build can't sign in): the field cleared for another address.
+pub const USE_ANOTHER_ADDRESS: &str = "Use another address";
+/// A work or school Microsoft address: its organization's registration is the way in.
+pub const MS_WORK: &str = "Work and school Microsoft accounts need an app registration from your organization's IT team.";
 /// What a Microsoft sign-in or account problem's sentence leads to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MsNext {
@@ -756,79 +931,37 @@ pub enum MsNext {
     Entra,
     /// The administrator's consent link, copied to send them.
     CopyConsent,
-    /// Another registration (the app step).
-    New,
 }
 
 /// The engine's Microsoft reasons (docs/engine.md "Round 12: Microsoft accounts"): one sentence
-/// each, what happened and what to do, and its actions. The two that are settings in Microsoft's
-/// admin pages name the setting.
+/// each and its action, where there's one (the next ways to connect are listed under it). Those
+/// that are settings in Microsoft's admin pages name the setting.
 pub fn ms_problem(reason: &str) -> Option<(&'static str, &'static [MsNext])> {
     use MsNext::*;
     Some(match reason {
-        "msConsentNeedsAdmin" => ("Your organization lets only an administrator allow this app. Send them the consent link, then sign in again once they've allowed it.", &[CopyConsent]),
-        "msTenantBlocksApp" => ("Your organization blocks this app for your account. Whoever runs your Microsoft 365 can allow it.", &[]),
-        "msWrongAccountType" => ("This app registration doesn't accept this kind of account. In Microsoft Entra, set its supported account types to any organizational directory and personal accounts, then sign in again.", &[Entra, New]),
-        "msRedirectNotRegistered" => ("This app registration doesn't have http://localhost as a mobile and desktop redirect. Add it in Microsoft Entra, then sign in again.", &[Entra]),
-        "msNotPublicClient" => ("This app registration has “Allow public client flows” turned off. Turn it on in Microsoft Entra, then sign in again.", &[Entra]),
-        "msDeclined" => ("Microsoft's page was left without allowing Crypt, so nothing was added. Sign in again to add it.", &[]),
-        "msImapRefused" => ("Microsoft didn't let Crypt read this mailbox: reading from other mail apps is turned off for it. An administrator turns it on in the Exchange admin center, under the mailbox's Email apps.", &[]),
-        "msNoBuiltInClient" => ("Crypt doesn't carry its own Microsoft app registration yet. Paste the Application (client) ID of yours.", &[New]),
-        "msClientInvalid" => ("Microsoft doesn't know this Application (client) ID. Check it in Microsoft Entra, or paste another.", &[Entra, New]),
-        "msNoAddress" | "msNoRefreshToken" | "msRefused" => ("Microsoft's answer was missing something Crypt needs, so nothing was added. Try again.", &[]),
+        "msConsentNeedsAdmin" => ("Only an administrator of your organization can allow this app.", &[CopyConsent]),
+        "msTenantBlocksApp" => ("Your organization blocks this app.", &[]),
+        "msWrongAccountType" => ("This registration needs to support accounts in any directory and personal accounts.", &[Entra]),
+        "msRedirectNotRegistered" => ("This registration needs http://localhost as a mobile and desktop redirect.", &[Entra]),
+        "msNotPublicClient" => ("This registration needs “Allow public client flows” turned on.", &[Entra]),
+        "msDeclined" => ("Crypt wasn't allowed on Microsoft's page.", &[]),
+        "msImapRefused" => ("Your administrator has to turn on other mail apps for this mailbox.", &[]),
+        "msNoBuiltInClient" => ("Crypt can't sign in to Microsoft by itself yet.", &[]),
+        "msClientInvalid" => ("Microsoft doesn't know this application ID.", &[Entra]),
+        "msNoAddress" | "msNoRefreshToken" | "msRefused" => ("Microsoft's answer couldn't be read.", &[]),
         _ => return None,
     })
-}
-
-/// The send check that switches sending on didn't pass: one sentence that sending is still off
-/// and nothing the person wrote went, then why in plain words (round 17). Nothing here says
-/// the test message was removed: that's the engine's to do and to say.
-pub fn send_check_failed(why: &str) -> String {
-    // Its own sentence: a capital, whatever it begins with ("the server isn't answering…").
-    let mut c = why.chars();
-    let why = c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default();
-    fill("Sending is still off, and nothing you wrote was sent. {why}", &[("why", &why)])
-}
-
-/// "Sign in again" on a Microsoft account: the engine adds Microsoft accounts but can't sign one
-/// in again yet.
-pub const MS_SIGN_IN_AGAIN: &str = "Crypt can't sign a Microsoft account in again yet. Remove it in Settings and add it again: its mail downloads again.";
-
-/// Why the send check didn't pass, from the engine's fault.
-pub fn send_check_why(f: inbox_api::Fault, server: &str, to: &str) -> String {
-    use inbox_api::{FailureKind, Fault};
-    match f {
-        // The engine couldn't read the server's answer (today's real-account failure): Inbox's
-        // fault, not the person's settings.
-        Fault::Provider(p) if p.kind == FailureKind::InvalidResponse => fill("Crypt couldn't read {server}'s answer: that's a fault in Crypt, not in your settings.", &[("server", server)]),
-        Fault::Provider(p) if p.reason == "deliveryNotConfirmed" => fill("The test message hasn't arrived in {to} yet. Try again in a minute.", &[("to", to)]),
-        Fault::Provider(p) if matches!(p.reason, "submissionDisabled" | "msSmtpAuthDisabled" | "smtpAuthDisabled") => MS_SMTP_OFF.to_owned(),
-        Fault::ServerRefused => fill("{server} didn't send the test message.", &[("server", server)]),
-        // The check doesn't go again by itself: never "Inbox tries again".
-        Fault::Provider(p) if matches!(p.kind, FailureKind::Unavailable | FailureKind::Refused) => fill("{server} isn't answering right now. Try again in a few minutes.", &[("server", server)]),
-        Fault::Provider(p) if p.kind == FailureKind::RateLimited => fill("{server} asked Crypt to slow down. Try again in a few minutes.", &[("server", server)]),
-        Fault::Offline => "You're offline. Try again once you're connected.".to_owned(),
-        Fault::AuthRequired => "The account needs to be signed in again first.".to_owned(),
-        Fault::RateLimited(_) => fill("{server} asked Crypt to slow down. Try again in a few minutes.", &[("server", server)]),
-        other => crate::mail::dir::sentence(other).to_owned(),
-    }
 }
 
 /// SMTP AUTH turned off for the tenant or mailbox (SendFailure::SubmissionDisabled): reading
 /// works, sending needs an administrator.
 pub const MS_SMTP_OFF: &str = "Your organization has turned off sending from apps for this mailbox. Reading still works. An administrator allows sending from apps for it in the Microsoft 365 admin center, under the user's Mail settings (Manage email apps).";
-pub const CLIENT_KIND: &str = "A Desktop app client with the Gmail API enabled.";
-
-/// What comes after a Google setup problem: Google's page for it, another client, or signing
-/// the account in again.
+/// What comes after a Google setup problem, besides the next ways to connect: Google's page for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClientNext {
     Google(&'static str),
     /// The Gmail API's page in the client's own project.
     Api,
-    Choose,
-    New,
-    SignInAgain,
     /// The client's ID, to hand to whoever trusts it in the organization's Google Admin.
     CopyId,
 }
@@ -840,18 +973,18 @@ pub const CLIENT_REASONS: [&str; 10] = ["apiNotEnabled", "notTestUser", "adminPo
 pub fn client_problem(reason: &str) -> Option<(&'static str, &'static [ClientNext])> {
     use ClientNext::*;
     Some(match reason {
-        "apiNotEnabled" => ("The Gmail API isn't turned on in this client's Google Cloud project. Turn it on, then sign in again.", &[Api]),
+        "apiNotEnabled" => ("The Gmail API isn't turned on in this client's Google Cloud project.", &[Api]),
         // The app's own: a wait on the person's client called off (Google's "Access blocked"
         // never comes back here).
-        "notTestUser" => ("If Google said “Access blocked”, this client's consent screen is in testing and this address isn't one of its test users. Add it, then sign in again.", &[Google("https://console.cloud.google.com/auth/audience")]),
-        "adminPolicy" => ("Your organization blocks this client: an administrator can trust it in Google Admin (Security, API controls, App access control), or you can add a client made in your organization's Google Cloud.", &[CopyId, New]),
-        "internalClient" => ("This client is only for its own organization's accounts. Use a client of this address's organization, or one that isn't internal.", &[Choose, New]),
-        "scopeNotAllowed" => ("This client's consent screen doesn't ask for Gmail. Add the Gmail scopes to it, then sign in again.", &[Google("https://console.cloud.google.com/auth/scopes")]),
-        "clientDeleted" => ("This client was deleted in Google Cloud. Restore it, or use another client.", &[Choose, New]),
-        "clientDisabled" => ("This client is turned off in Google Cloud. Turn it on, or use another client.", &[Choose, New]),
-        "clientNotFound" => ("Google doesn't know this client anymore. Use another client.", &[Choose, New]),
-        "clientInvalid" => ("Google stopped taking this client's secret. Add the client again with its new secret, then sign in again.", &[New, SignInAgain]),
-        "clientRemoved" => ("This account's client isn't in Crypt anymore. Choose another client for it.", &[Choose, New]),
+        "notTestUser" => ("If Google said “Access blocked”, add this address to the client's test users.", &[Google("https://console.cloud.google.com/auth/audience")]),
+        "adminPolicy" => ("Your organization blocks this client until an administrator trusts its ID in Google Admin.", &[CopyId]),
+        "internalClient" => ("This client is only for its own organization's accounts.", &[]),
+        "scopeNotAllowed" => ("This client's consent screen is missing the gmail.modify scope.", &[Google("https://console.cloud.google.com/auth/scopes")]),
+        "clientDeleted" => ("This client was deleted in Google Cloud.", &[]),
+        "clientDisabled" => ("This client is turned off in Google Cloud.", &[]),
+        "clientNotFound" => ("Google doesn't know this client anymore.", &[]),
+        "clientInvalid" => ("Google doesn't take this client's secret anymore.", &[]),
+        "clientRemoved" => ("This account's client isn't in Crypt anymore.", &[]),
         _ => return None,
     })
 }
@@ -860,18 +993,17 @@ pub const DOWNLOADING_ANYWAY: &str = "Downloading older mail on this connection.
 /// A failed sign-in's fault code (the engine's Fault::code()) as the first run says it.
 pub fn sign_in_fault(code: &str) -> Option<&'static str> {
     Some(match code {
-        "consentDenied" => "Crypt wasn't allowed on Google's page, so nothing was added.",
-        "readDenied" => "Google's page was left with nothing allowed, so Crypt can't read this mail.",
+        "consentDenied" => "Crypt wasn't allowed on Google's page.",
+        "readDenied" => "Nothing was allowed on Google's page.",
         "offline" => concat!(mac!(This), " was offline."),
-        "authRequired" => "The sign-in didn't come back from the browser.",
-        "invalidResponse" => "Google's answer couldn't be read.",
+                "invalidResponse" => "Google's answer couldn't be read.",
         _ => return None,
     })
 }
 
 pub const STORE_REPAIRING: &str = concat!("Crypt is repairing the mail on ", mac!(), ". Your mail is back in a moment.");
 pub const STORE_REFUSED: &str = concat!("Crypt couldn't repair the mail on ", mac!(), ". Quit and reopen Crypt", mac!(there), " to try again.");
-pub const SIGN_IN_UNFINISHED: &str = "Signing in didn't finish";
+pub const SIGN_IN_UNFINISHED: &str = "Signing in didn't finish.";
 pub const STORE_UNREADABLE: &str = concat!("Crypt can't read the mail on ", mac!(), ". Quit and reopen Crypt", mac!(there), " to repair it.");
 pub const STORE_DAMAGED: &str = concat!("Crypt found a problem with the mail on ", mac!(), ". Quit and reopen Crypt", mac!(there), " to repair it.");
 
@@ -1191,6 +1323,7 @@ pub fn backfill_paused(reason: &str) -> &'static str {
 pub fn no_place(key: char) -> Option<&'static str> {
     Some(match key {
         'h' => "There are no reminders.",
+        'o' => "There's no Other here.",
         'd' => "There are no drafts here.",
         't' => "There's no Sent here.",
         'e' => "There's no All mail or Done here.",
@@ -1203,9 +1336,6 @@ pub fn no_place(key: char) -> Option<&'static str> {
 // Settings › OpenCode: what leaves this Mac, and how it stands (the model and the free tier's
 // end are values, not words).
 pub const OPENCODE: &str = "OpenCode";
-pub const OPENCODE_SENDS: &str = "Sender, subject and the start of new mail, and the rules you type, go through OpenCode to the model you choose.";
-/// What a question asked of the mail sends (know.rs), said beside it.
-pub const OPENCODE_ASKS: &str = "A question you ask in the command menu goes to OpenCode's default model with the few passages it finds. So do the words of a search that finds nothing.";
 pub const OPENCODE_NOT_RUNNING: &str = "OpenCode isn't running on this Mac.";
 pub const OPENCODE_OTHER: &str = "Use another server…";
 pub fn opencode_sorting(model: &str) -> String {
@@ -1272,8 +1402,6 @@ pub const WRITE_SAY: &str = "Tell OpenCode what to say";
 pub const WRITING: &str = "Writing…";
 pub const WRITE_CONNECT: &str = "Connect…";
 pub const TRY_AGAIN: &str = "Try again";
-/// Settings › OpenCode: what a draft sends, said the same way whether it's on or off.
-pub const OPENCODE_DRAFTS: &str = "When you ask for a draft (⌘J), the conversation and a few messages you've sent go to OpenCode's default model, as do a message you open that asks you something and a couple of messages you've sent, for short replies.";
 pub fn write_problem(problem: inbox_api::WriteProblem, until: Option<&str>) -> String {
     match (problem, until) {
         (inbox_api::WriteProblem::Off, _) => "OpenCode isn't connected.".to_owned(),
@@ -1307,6 +1435,16 @@ pub fn insert_snippet(name: &str) -> String {
 
 // Settings › Agents: the person's own agents on this Mac, and what each may do.
 pub const AGENTS: &str = "Agents";
+/// Settings' last part, closed until asked for: OpenCode, agents, servers, Google clients.
+pub const ADVANCED: &str = "Advanced";
+pub const SETTINGS_ADVANCED: &str = "Settings: Advanced";
+pub const SETTINGS_SNIPPETS: &str = "Settings: Snippets";
+/// Settings › General: this Mac's notifications, badge, login and email links.
+pub const GENERAL: &str = "General";
+/// Settings › OpenCode, the one sentence: what goes out while it's connected.
+pub const OPENCODE_GOES: &str = "While it's connected, parts of your mail go through OpenCode to its models.";
+/// The menu of OpenCode's models: the one new mail is sorted with.
+pub const OPENCODE_SORTS_WITH: &str = "Sorting new mail with";
 pub const AGENTS_NOTE: &str = "Agents on this Mac can search, read, organize and draft your mail.";
 pub const CLAUDE_CODE: &str = "Claude Code";
 pub const COPY_SETUP: &str = "Copy setup";
@@ -1337,5 +1475,21 @@ pub fn hook_failed(time: &str, result: &str) -> String {
 
 /// The keyboard shortcuts sheet's name, and its command's (title case in native menus).
 pub const KEYBOARD_SHORTCUTS: &str = "Keyboard shortcuts";
+// Superhuman's filters (⇧U, ⇧S), as the command menu and the shortcuts sheet name them.
+pub const FILTER_UNREAD: &str = "Filter: Unread";
+pub const FILTER_STARRED: &str = "Filter: Starred";
 /// The command that forwards a message as an attached .eml file.
 pub const FORWARD_ATTACHMENT: &str = "Forward as attachment";
+
+/// The right column, for someone with no other conversation or file.
+pub const ONLY_CONVERSATION: &str = "Only this conversation";
+
+// Updates and the beta: the app menu (title case there), the window's line and Settings.
+pub const CHECK_FOR_UPDATES: &str = "Check for updates";
+pub const CHECKING_FOR_UPDATES: &str = "Checking for updates…";
+pub const UP_TO_DATE: &str = "Crypt is up to date.";
+pub const UPDATE_READY: &str = "A new version of Crypt is ready.";
+pub const RESTART_TO_UPDATE: &str = "Restart to update";
+/// Help's item: a new message to the team.
+pub const SEND_FEEDBACK: &str = "Send feedback";
+pub const SEND_BETA_FEEDBACK: &str = "Send beta feedback";

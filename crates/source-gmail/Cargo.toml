@@ -29,6 +29,10 @@ tokio = { version = "=1.54.1", features = ["net", "time", "sync", "io-util", "ma
 uuid = { version = "=1.29.3", features = ["v4"] }
 zeroize = "=1.9.2"
 
+[dev-dependencies]
+# The catalog's recorded-answer checks (discover.rs) run discovery on a runtime of their own.
+tokio = { version = "=1.54.1", features = ["rt", "net", "time", "sync", "io-util", "macros"] }
+
 [features]
 # Test mode: test profiles and what they relax, loopback servers, file credentials, INBOX_TEST_*
 # and INBOX_FIXTURE_*. On in every development build; scripts/bundle-mac.sh builds the release

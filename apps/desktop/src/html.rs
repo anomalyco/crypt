@@ -66,10 +66,10 @@ enum Ready {
 struct Entry {
     ready: Option<Ready>,
     /// The look and pictures `ready` was prepared with: None, its remote pictures blocked;
-    /// Some(n), allowed, with the n that had arrived.
-    made: Option<(Look, Option<usize>)>,
+    /// Some((n, pending)), allowed, with the n that had arrived and whether downloads are in flight.
+    made: Option<(Look, Option<(usize, bool)>)>,
     /// The same for the newest preparation asked for.
-    asked: Option<(Look, Option<usize>)>,
+    asked: Option<(Look, Option<(usize, bool)>)>,
     serial: u64,
     blocked: Vec<String>,
     /// How many of `blocked` are pictures someone would see (`PreparedHtml::blocked_pictures`).
@@ -81,8 +81,9 @@ struct Entry {
 /// What Show downloaded for one message, kept for the session (`PICTURES_KEPT` bytes in all).
 #[derive(Default)]
 struct Pictures {
-    /// The pictures that arrived, handed to preparations as they are.
-    got: Arc<HashMap<String, Vec<u8>>>,
+    /// The pictures that arrived, each behind an `Arc` so cloning the map on batch arrivals
+    /// clones 8-byte pointers instead of deep-copying tens of megabytes on the UI thread.
+    got: Arc<HashMap<String, Arc<Vec<u8>>>>,
     /// The addresses that couldn't be fetched (refused, failed, too large, timed out).
     failed: HashSet<String>,
     /// How many addresses were asked for.
@@ -126,7 +127,9 @@ struct Job {
     ahead: bool,
     html: Arc<crate::mail::Body>,
     look: Look,
-    images: Option<Arc<HashMap<String, Vec<u8>>>>,
+    images: Option<Arc<HashMap<String, Arc<Vec<u8>>>>>,
+    /// True while more remote images are still in flight (keep reserved boxes, don't degrade yet).
+    images_pending: bool,
     /// A message whose design width isn't known yet: the least and most width a design is laid
     /// out at, so its first preparation lays a design out at its own width
     /// (`PrepareOptions::design_room`), not at the text column and then again.
@@ -139,7 +142,7 @@ struct Done {
     id: String,
     serial: u64,
     look: Look,
-    images: Option<usize>,
+    images: Option<(usize, bool)>,
     result: Result<PreparedHtml, PrepareError>,
     ms: f64,
     /// `PreparedHtml::approx_bytes`, asked here: it's a round trip to the document's worker,
@@ -160,11 +163,14 @@ pub struct Html {
     key: Option<Key>,
     /// Each message's downloaded pictures, by message id, kept for the session.
     pictures: HashMap<String, Pictures>,
-    /// Senders (lower-case addresses) whose pictures show without asking.
+    /// Senders (lower-case addresses) whose pictures show without asking when auto-load is off.
     trusted: HashSet<String>,
-    /// For a message just laid out again with more pictures: what a screen reader read before,
-    /// so a reading position can be followed into the new layout (`follow`).
-    before: HashMap<String, std::rc::Rc<Vec<inbox_html::A11yNode>>>,
+    /// Messages in the open conversation for which remote images are allowed (auto or explicit),
+    /// recorded before fetch starts so the "Images hidden" row never flashes on first paint.
+    auto_wanted: HashSet<String>,
+    /// For a message just laid out again with more pictures: previous accessibility nodes and
+    /// height so the reader keeps its scroll position steady (`follow` / `scroll_delta`).
+    before: HashMap<String, (std::rc::Rc<Vec<inbox_html::A11yNode>>, f32)>,
     tick: u64,
     serial: u64,
     /// Bumped whenever what the reader shows for a message changes.
@@ -265,6 +271,7 @@ fn recent_limit() -> usize {
 fn prepare(engine: &HtmlEngine, job: Job) -> Done {
     let started = Instant::now();
     let mut opts = options(&job.look, job.images.clone());
+    opts.images_pending = job.images_pending;
     opts.design_room = job.room;
     opts.first_screen_pt = job.screen;
     let source = if job.look.whole {
@@ -288,7 +295,7 @@ fn prepare(engine: &HtmlEngine, job: Job) -> Done {
         look.width = doc.width_pt();
     }
     let bytes = result.as_ref().map_or(0, PreparedHtml::approx_bytes);
-    Done { id: job.id, serial: job.serial, look, images: job.images.as_ref().map(|m| m.len()), result, ms, bytes }
+    Done { id: job.id, serial: job.serial, look, images: job.images.as_ref().map(|m| (m.len(), job.images_pending)), result, ms, bytes }
 }
 
 /// How many prepared heights `Html` remembers.
@@ -383,6 +390,7 @@ impl Html {
             key: None,
             pictures: HashMap::new(),
             trusted: HashSet::new(),
+            auto_wanted: HashSet::new(),
             before: HashMap::new(),
             tick: 0,
             serial: 0,
@@ -445,12 +453,13 @@ impl Html {
             Ready::Text => None,
         }
     }
-    /// The message's remote images are blocked (it was prepared without them and none were
-    /// asked for).
+    /// The message's remote images are blocked (images are off for this message — setting off,
+    /// Spam, or flagged suspicious — and the person has not pressed Show).
     pub fn images_hidden(&self, id: &str) -> bool {
-        // Only tracking pixels (or fonts) blocked: nothing anyone would see, so nothing to say or
-        // offer.
-        !self.pictures.contains_key(id) && self.entries.get(id).is_some_and(|e| e.pictures > 0 && e.made.as_ref().is_some_and(|(_, images)| images.is_none()))
+        // Only tracking pixels (or fonts) blocked, or images already allowed/loading: nothing hidden.
+        !self.auto_wanted.contains(id)
+            && !self.pictures.contains_key(id)
+            && self.entries.get(id).is_some_and(|e| e.pictures > 0 && e.made.as_ref().is_some_and(|(_, images)| images.is_none()))
     }
     /// Message `id` is a fixed design whose white was dropped: line it up with the header
     /// instead of centring it (`PreparedHtml::design_on_page`).
@@ -601,7 +610,10 @@ impl Html {
                 date: clock.print_date(t),
             }
         });
-        let remote = mail.allows_remote(id) || message.and_then(|m| m.header.from.address.as_deref()).is_some_and(|a| self.trusts(a));
+        let remote = match (page, message) {
+            (Some(p), Some(m)) => mail.wants_remote_images(&p.key, m, m.header.from.address.as_deref().is_some_and(|a| self.trusts(a))),
+            _ => mail.allows_remote(id) || message.and_then(|m| m.header.from.address.as_deref()).is_some_and(|a| self.trusts(a)),
+        };
         let html = body.whole();
         // The sender's width rules as the reader decided them, so the printout shows what was read.
         let width_pt = self.view(id).map(HtmlViewState::media_width_pt);
@@ -615,8 +627,12 @@ impl Html {
     /// way (`crate::print::head`).
     pub fn export_bare(&self, mail: &Mail, id: &str) -> Option<String> {
         let body = mail.html_body(id)?;
-        let message = mail.reader().page.as_ref().and_then(|p| p.messages.iter().find(|m| m.header.id == id));
-        let remote = mail.allows_remote(id) || message.and_then(|m| m.header.from.address.as_deref()).is_some_and(|a| self.trusts(a));
+        let page = mail.reader().page.as_ref();
+        let message = page.and_then(|p| p.messages.iter().find(|m| m.header.id == id));
+        let remote = match (page, message) {
+            (Some(p), Some(m)) => mail.wants_remote_images(&p.key, m, m.header.from.address.as_deref().is_some_and(|a| self.trusts(a))),
+            _ => mail.allows_remote(id) || message.and_then(|m| m.header.from.address.as_deref()).is_some_and(|a| self.trusts(a)),
+        };
         let html = body.whole();
         let width_pt = self.view(id).map(HtmlViewState::media_width_pt);
         Some(inbox_html::export_message(html, &body.inline, &inbox_html::ExportOptions { header: None, remote_images: remote, width_pt }))
@@ -657,8 +673,12 @@ impl Html {
     /// How many of message `id`'s pictures a printout leaves out: those the person never showed
     /// (none is fetched to print). 0 when its pictures are allowed for it or its sender.
     pub fn pictures_left_out(&self, mail: &Mail, id: &str) -> usize {
-        let message = mail.reader().page.as_ref().and_then(|p| p.messages.iter().find(|m| m.header.id == id));
-        let allowed = mail.allows_remote(id) || message.and_then(|m| m.header.from.address.as_deref()).is_some_and(|a| self.trusts(a));
+        let page = mail.reader().page.as_ref();
+        let message = page.and_then(|p| p.messages.iter().find(|m| m.header.id == id));
+        let allowed = match (page, message) {
+            (Some(p), Some(m)) => mail.wants_remote_images(&p.key, m, m.header.from.address.as_deref().is_some_and(|a| self.trusts(a))),
+            _ => mail.allows_remote(id) || message.and_then(|m| m.header.from.address.as_deref()).is_some_and(|a| self.trusts(a)),
+        };
         if allowed {
             return 0;
         }
@@ -701,13 +721,40 @@ impl Html {
     /// screen reader reads. None when nothing moved or the words aren't found. Good until the
     /// next `poll`.
     pub fn follow(&self, id: &str, y: f32) -> Option<f32> {
-        let old = self.before.get(id)?;
-        let new = self.view(id)?.accessible();
-        let (k, at) = old.iter().enumerate().find(|(_, n)| n.rect[1] + n.rect[3] > y)?;
+        let (old, old_h) = self.before.get(id)?;
+        let view = self.view(id)?;
+        // Message sits completely above the viewport top: shift by its total height delta.
+        if y >= *old_h - 0.5 {
+            return Some(y + (view.height_pt() - *old_h));
+        }
+        let new = view.accessible();
+        // Prefer anchoring to a stable text/heading/link node (images themselves may change height).
+        let text_like = |r: &inbox_html::A11yRole| !matches!(r, inbox_html::A11yRole::Image);
+        let picked = old
+            .iter()
+            .enumerate()
+            .find(|(_, n)| text_like(&n.role) && !n.text.trim().is_empty() && n.rect[1] + n.rect[3] > y)
+            .or_else(|| old.iter().enumerate().find(|(_, n)| n.rect[1] + n.rect[3] > y));
+        let Some((k, at)) = picked else {
+            return Some(y + (view.height_pt() - *old_h));
+        };
         let offset = y - at.rect[1];
         let near = |j: usize| new.get(j).filter(|n| n.text == at.text && n.role == at.role);
-        let found = (0..=40).find_map(|d| near(k + d).or_else(|| k.checked_sub(d).and_then(near)))?;
+        let found = (0..=200)
+            .find_map(|d| near(k + d).or_else(|| k.checked_sub(d).and_then(near)))
+            .or_else(|| new.iter().find(|n| n.text == at.text && n.role == at.role))?;
         Some(found.rect[1] + offset.min(found.rect[3]))
+    }
+
+    /// Scroll adjustment (points) needed when message `id` relaid out with newly arrived images,
+    /// accounting for both content height changes above the viewport and top-trim changes.
+    pub fn scroll_delta(&self, id: &str, room_top: f32, view_top: f32, old_trim: f32, new_trim: f32) -> Option<f32> {
+        let y = view_top - room_top + old_trim;
+        if y <= 0.0 {
+            return None;
+        }
+        let to = self.follow(id, y)?;
+        Some((to - new_trim) - (y - old_trim))
     }
     /// How wide the reader should set message `id`'s formatted body: `Some(None)` for prose-like
     /// mail (exactly the text column), `Some(Some(w))` for a fixed design `w` points wide (its
@@ -767,16 +814,23 @@ impl Html {
             let Some(p) = self.pictures.get_mut(&id) else { continue };
             match arrival {
                 Arrival::Some(batch) => {
-                    let got = Arc::make_mut(&mut p.got);
-                    for (url, bytes) in batch {
-                        match bytes {
-                            Some(b) => {
-                                p.bytes += b.len();
-                                got.insert(url, b);
+                    let any_bytes = batch.iter().any(|(_, b)| b.is_some());
+                    if any_bytes {
+                        let got = Arc::make_mut(&mut p.got);
+                        for (url, bytes) in batch {
+                            match bytes {
+                                Some(b) => {
+                                    p.bytes += b.len();
+                                    got.insert(url, Arc::new(b));
+                                }
+                                None => {
+                                    p.failed.insert(url);
+                                }
                             }
-                            None => {
-                                p.failed.insert(url);
-                            }
+                        }
+                    } else {
+                        for (url, _) in batch {
+                            p.failed.insert(url);
                         }
                     }
                 }
@@ -802,10 +856,10 @@ impl Html {
             self.last_ms = Some(done.ms);
             let was_html = matches!(entry.ready, Some(Ready::Html(_)));
             // More pictures in the same look: keep what was read before, so the reader can keep
-            // its place (`follow`).
+            // its place (`follow`) and crossfade newly arrived images over their placeholders.
             let more = matches!(&entry.made, Some((look, n)) if *look == done.look && *n != done.images);
             if more && let Some(Ready::Html(v)) = &entry.ready {
-                self.before.insert(done.id.clone(), v.accessible());
+                self.before.insert(done.id.clone(), (v.accessible(), v.height_pt()));
             }
             // Asked at the text column with room for a design, made at the design's width: that's
             // what was asked for now, so the next sync (which knows the width) doesn't ask again.
@@ -819,7 +873,7 @@ impl Html {
             if matches!(done.result, Err(PrepareError::EnginePanic)) {
                 self.panicked.insert(done.id.clone());
             }
-            install(entry, &done.id, done.result, (done.look, done.images), &self.wake);
+            install(entry, &done.id, done.result, (done.look, done.images), more, &self.wake);
             // Debug builds: INBOX_TEST_PANIC=paint|layout|pointer|drag|key arms a panic inside
             // the view of a message whose text says "panic-test" (proves the view's catch).
             if cfg!(debug_assertions)
@@ -915,6 +969,7 @@ impl Html {
         }
         let mut keep = HashSet::new();
         let mut current = HashSet::new();
+        let mut auto_wanted = HashSet::new();
         let mut asks: Vec<(String, Arc<crate::mail::Body>, bool, bool)> = Vec::new();
         let mut dupes = 0usize;
         for (i, m) in page.messages.iter().enumerate() {
@@ -923,8 +978,11 @@ impl Html {
                 continue;
             }
             let Some(body) = mail.html_body(id) else { continue };
-            // Show for this message (remembered for the session), or a sender the person trusts.
-            let wants_images = mail.allows_remote(id) || m.header.from.address.as_deref().is_some_and(|a| self.trusts(a));
+            let trusted = m.header.from.address.as_deref().is_some_and(|a| self.trusts(a));
+            let wants_images = mail.wants_remote_images(&page.key, m, trusted);
+            if wants_images {
+                auto_wanted.insert(id.clone());
+            }
             // Once each: a page can list a message twice while its pages gather.
             if !current.insert(id.clone()) {
                 dupes += 1;
@@ -932,6 +990,7 @@ impl Html {
             }
             asks.push((id.clone(), body.clone(), wants_images, false));
         }
+        self.auto_wanted = auto_wanted;
         // A long conversation is prepared outward from where the reader is, to the cap on kept
         // documents: the formatted message in the window (its view knows where it sits, after
         // scrolling, and was drawn this last second), else the message the keys are on, else the
@@ -1024,15 +1083,31 @@ impl Html {
             {
                 // Its trackers are never loaded, images shown or not (parts/glance.rs).
                 let blocked = crate::parts::glance::without_trackers(&id, &body, blocked);
-                self.fetch(id.clone(), blocked);
+                if blocked.is_empty() {
+                    self.pictures.insert(id.clone(), Pictures { loading: false, ..Pictures::default() });
+                } else {
+                    self.fetch(id.clone(), blocked);
+                }
             }
             self.tick += 1;
             if let Some(p) = self.pictures.get_mut(&id).filter(|_| wants_images) {
                 p.used = self.tick;
             }
             // Laid out again with the pictures that have arrived so far, as they come: one slow
-            // server holds back only its own.
-            let images = self.pictures.get(&id).filter(|p| wants_images && !p.got.is_empty()).map(|p| p.got.clone());
+            // server holds back only its own. While downloads are still in flight, `images_pending`
+            // keeps still-loading images at their reserved placeholder size (zero layout jump);
+            // once finished, any failed URLs degrade cleanly to their alt text.
+            let (images, images_pending) = match self.pictures.get(&id).filter(|_| wants_images) {
+                Some(p) if !p.got.is_empty() || (!p.loading && !p.failed.is_empty()) => {
+                    // Only trigger a final degrade pass after downloads finish when at least one
+                    // asked image failed or did not arrive; if every asked image loaded, skip the
+                    // redundant re-prepare.
+                    let need_degrade = !p.loading && (!p.failed.is_empty() || p.got.len() < p.asked);
+                    (Some(p.got.clone()), !need_degrade)
+                }
+                Some(p) => (None, p.loading),
+                None => (None, false),
+            };
             // Designed mail is laid out at its own width (up to the reader's cap), prose-like
             // mail at the text column.
             let design = match self.entries.get(&id).and_then(|e| e.ready.as_ref()) {
@@ -1052,9 +1127,9 @@ impl Html {
             // "Show quoted text" on a cut message: the whole HTML as sent.
             // Cut history that isn't in the earlier messages shows whole (it may be the person's).
             mine.whole = body.trimmed() && (mail.is_quoted_open(&id) || !mail.quote_holds(&id));
-            mine.fold = body.folded.is_some() && mail.is_machine(&id) && !mail.is_code_open(&id);
+            mine.fold = mail.is_machine(&id) && !mail.is_code_open(&id);
             let look = &mine;
-            let target = (look.clone(), images.as_ref().map(|m| m.len()));
+            let target = (look.clone(), images.as_ref().map(|m| (m.len(), images_pending)));
             let entry = self.entries.entry(id.clone()).or_insert_with(|| Entry { ready: None, made: None, asked: None, serial: 0, blocked: Vec::new(), pictures: 0, bytes: 0 });
             // Its view panicked once (the engine, or painting and laying it out): it stays as its
             // text this run, not laid out again to panic again (an evicted entry comes back as text).
@@ -1066,6 +1141,24 @@ impl Html {
             }
             // Prepared ahead without images: as good as asked for until the person shows them.
             if entry.asked.as_ref() == Some(&target) || (ahead && entry.asked.as_ref().is_some_and(|(l, _)| *l == target.0)) {
+                continue;
+            }
+            // Live resize (width/scale-only change on an already-prepared view): relayout in
+            // place on the worker without re-parsing HTML or replacing the view, keeping the
+            // last painted tiles visible until freshly painted tiles land atomically.
+            if !ahead
+                && let Some(Ready::Html(v)) = &mut entry.ready
+                && !v.released()
+                && let Some((made_look, made_imgs)) = &entry.made
+                && *made_imgs == target.1
+                && made_look.dark == look.dark
+                && made_look.style == look.style
+                && made_look.whole == look.whole
+                && made_look.fold == look.fold
+            {
+                v.sync_geometry(look.width, look.scale);
+                entry.asked = Some(target.clone());
+                entry.made = Some(target);
                 continue;
             }
             // Only more pictures: wait for the preparation already on its way, then ask with all
@@ -1086,7 +1179,7 @@ impl Html {
                 eprintln!("inbox: html budget: asked {} serial {} ahead {ahead}", &id[id.len().saturating_sub(6)..], entry.serial);
             }
             let screen = if !ahead && self.lone.contains(&id) { Some(inbox_html::INITIAL_TILE_HEIGHT_PT) } else { self.screen };
-            let _sent = self.jobs.send(Job { id: id.clone(), serial: entry.serial, ahead, html: body.clone(), look: look.clone(), images, room, screen });
+            let _sent = self.jobs.send(Job { id: id.clone(), serial: entry.serial, ahead, html: body.clone(), look: look.clone(), images, images_pending, room, screen });
             #[cfg(target_arch = "wasm32")]
             web::asked();
         }
@@ -1282,7 +1375,7 @@ fn focus_tag(id: &str) -> String {
     format!("m{:x}-", h.finish())
 }
 
-fn install(entry: &mut Entry, id: &str, result: Result<PreparedHtml, PrepareError>, made: (Look, Option<usize>), wake: &Arc<dyn Fn() + Send + Sync>) {
+fn install(entry: &mut Entry, id: &str, result: Result<PreparedHtml, PrepareError>, made: (Look, Option<(usize, bool)>), more: bool, wake: &Arc<dyn Fn() + Send + Sync>) {
     if std::env::var_os("INBOX_METRICS").is_some() {
         match &result {
             Ok(doc) if doc.fallback_verdict().should_fallback => eprintln!("inbox: html shows the text instead: {:?}", doc.fallback_verdict()),
@@ -1300,6 +1393,9 @@ fn install(entry: &mut Entry, id: &str, result: Result<PreparedHtml, PrepareErro
             entry.blocked = doc.picture_urls();
             entry.pictures = doc.blocked_pictures();
             let mut view = HtmlViewState::new(doc);
+            if more && let Some(Ready::Html(prev)) = &entry.ready {
+                view.inherit_fade(prev);
+            }
             // Its link pieces keyed by message, for the keyboard focus (`link_for_focus`): every
             // view is made with its tag.
             view.set_key_tag(focus_tag(id));
@@ -1352,7 +1448,7 @@ pub fn base_style(look: crate::theme::Look, body: rune::TextStyle) -> BaseStyle 
     }
 }
 
-fn options(look: &Look, images: Option<Arc<HashMap<String, Vec<u8>>>>) -> PrepareOptions {
+fn options(look: &Look, images: Option<Arc<HashMap<String, Arc<Vec<u8>>>>>) -> PrepareOptions {
     PrepareOptions {
         width_pt: look.width,
         scale: look.scale,
@@ -1376,14 +1472,14 @@ fn options(look: &Look, images: Option<Arc<HashMap<String, Vec<u8>>>>) -> Prepar
 }
 
 /// Serves what `fetch` downloaded for one message, and nothing else: it makes no requests.
-struct Fetched(Arc<HashMap<String, Vec<u8>>>);
+struct Fetched(Arc<HashMap<String, Arc<Vec<u8>>>>);
 
 impl RemoteFetcher for Fetched {
     fn fetch(&self, url: &str) -> Option<FetchedAsset> {
         if !url.starts_with("https://") {
             return None;
         }
-        self.0.get(url).map(|b| FetchedAsset { bytes: b.clone() })
+        self.0.get(url).map(|b| FetchedAsset { bytes: (**b).clone() })
     }
     fn has(&self, url: &str) -> bool {
         url.starts_with("https://") && self.0.contains_key(url)

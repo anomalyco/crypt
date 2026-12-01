@@ -22,8 +22,8 @@ pub(crate) struct PreprocessedHtml {
     pub blocked_img_urls: Vec<String>,
     /// The blocked pictures nobody would see: tracking pixels (2 px or less) and hidden ones.
     pub tracker_urls: Vec<String>,
-    pub expected_text_chars: usize,
-    pub expected_alt_count: usize,
+    pub expects_text_or_alts: bool,
+    pub missing_picture_only: bool,
 }
 
 /// The `>` that ends the tag starting at `start`, as the HTML tokenizer finds it: a quote opens a
@@ -244,57 +244,100 @@ fn escape_html_text(s: &str) -> String {
     out
 }
 
-/// A blocked picture's place, at the size the sender gave it (its own CSS width when it has one,
-/// never wider than its container, the given proportions), quiet, with its description when
-/// there's room.
-fn reserved_box(attrs: &[(String, String)], w: u32, h: u32, alt: &str) -> String {
+/// Parse a single CSS pixel length declaration from an inline `style` attribute.
+fn parse_css_px_decl(style_lower: &str, name: &str) -> Option<u32> {
+    let val = style_lower
+        .split(';')
+        .filter_map(|d| d.split_once(':'))
+        .rfind(|(k, _)| k.trim() == name)
+        .map(|(_, v)| v.trim().trim_end_matches("!important").trim())?;
+    if val.ends_with('%') || val == "auto" || val == "inherit" || val == "initial" {
+        return None;
+    }
+    let raw = val.strip_suffix("px").unwrap_or(val).trim();
+    raw.parse::<f32>().ok().filter(|v| *v > 0.0 && v.is_finite()).map(|v| v.round() as u32)
+}
+
+/// A blocked picture's place, reserving its exact size and aspect ratio from HTML attributes and
+/// CSS so loading images never jumps the layout. Styled quietly in the email's own background
+/// (never an opaque white bar), with subtle alt text when room allows.
+fn reserved_box(attrs: &[(String, String)], w: u32, h: u32, fixed_css_h: Option<u32>, alt: &str) -> String {
     let style = attr_val(attrs, "style").unwrap_or("").to_ascii_lowercase();
     let decl = |name: &str| {
-        style.split(';').filter_map(|d| d.split_once(':')).find(|(k, _)| k.trim() == name).map(|(_, v)| v.trim().trim_end_matches("!important").trim().to_owned())
+        style.split(';').filter_map(|d| d.split_once(':')).rfind(|(k, _)| k.trim() == name).map(|(_, v)| v.trim().trim_end_matches("!important").trim().to_owned())
     };
-    let block = decl("display").is_some_and(|d| d == "block") || attr_val(attrs, "align").is_some();
-    let width = decl("width").filter(|v| !v.is_empty() && v != "auto").unwrap_or_else(|| format!("{w}px"));
-    let radius = decl("border-radius").unwrap_or_else(|| "4px".to_owned());
-    // A logo-sized picture with nothing to say is marked: when it's all its row or cell holds,
-    // `ground::collapse_hidden_pictures` takes it and the row (the reader's ask); beside other
-    // content it keeps its slot. (An icon smaller than that is never marked.)
-    let logo = alt.is_empty() && h <= LOGO_HEIGHT && w > 36 && h > 16;
-    let quiet = w >= 48 && h >= 48;
-    // Its description shows whenever one line of it fits: on one line, small, when the box is
-    // short or narrow (a logo in a coloured band, in the band's own ink), wrapped when there's room.
+    let align_center = attr_val(attrs, "align").is_some_and(|a| a.trim().eq_ignore_ascii_case("center"));
+    // Match the real <img>'s formatting context: only block-level when CSS sets `display: block`.
+    // Turning an inline `<img align="center">` into block-level breaks `<img><br>text` inline
+    // runs and adds an extra blank line that shifts layout when the real inline <img> loads.
+    let block = decl("display").is_some_and(|d| d == "block");
+    let css_width = decl("width").filter(|v| !v.is_empty() && v != "auto");
+    let is_pct_width = css_width.as_deref().is_some_and(|v| v.ends_with('%'));
+    let width = css_width.unwrap_or_else(|| format!("{w}px"));
+    let max_width = decl("max-width").filter(|v| !v.is_empty() && v != "none").unwrap_or_else(|| "100%".to_owned());
+    let radius = decl("border-radius").unwrap_or_else(|| "3px".to_owned());
+    let margin = decl("margin")
+        .or_else(|| align_center.then(|| "0 auto".to_owned()))
+        .unwrap_or_default();
+    let quiet = w >= 32 && h >= 24;
     let line = !alt.is_empty() && h >= 16 && w >= 40;
-    // A tall picture (a hero, a poster) waits as a band with its description on one line, not an
-    // outline as tall as the picture: the mail's words start on the first screen.
-    let band = h > TALL_PICTURE && w >= TALL_MIN_WIDTH && std::env::var_os("INBOX_HTML_NO_BANDS").is_none();
-    let compact = line && (band || !(quiet && h >= 40 && w >= 120));
-    let shape = if band { format!("height:{BAND}px") } else { format!("aspect-ratio:{w} / {h}") };
+    let compact = line && !(quiet && h >= 44 && w >= 120);
+    // Reserve the exact declared box: if CSS set an explicit pixel height alongside a percentage
+    // width (e.g. `width: 100%; height: 180px`), keep that height; otherwise use `aspect-ratio`
+    // so fluid narrowing scales height proportionally with zero layout jump.
+    let shape = if let Some(fh) = fixed_css_h.filter(|_| is_pct_width) {
+        format!("height:{fh}px")
+    } else {
+        format!("aspect-ratio:{w} / {h}")
+    };
+    let valign = decl("vertical-align").unwrap_or_else(|| "baseline".to_owned());
     let mut s = format!(
-        "<span data-inbox-blocked-img=\"1\"{}{} style=\"display:{};box-sizing:border-box !important;width:{width} !important;max-width:100% !important;{shape} !important;vertical-align:middle;overflow:hidden;border-radius:{radius};",
-        if logo { " data-inbox-logo=\"1\"" } else { "" },
-        "",
+        "<span data-inbox-blocked-img=\"1\" style=\"display:{};box-sizing:border-box !important;width:{width} !important;max-width:{max_width} !important;{shape} !important;vertical-align:{valign};overflow:hidden;border-radius:{radius};",
         if block { "flex" } else { "inline-flex" }
     );
+    if !margin.is_empty() {
+        s.push_str(&format!("margin:{margin};"));
+    }
     if quiet {
-        // An outline, no fill (appearance 89: a promotion opened as a wall of grey boxes).
-        s.push_str("align-items:center;justify-content:center;padding:6px 10px;background:none;border:1px solid rgba(127,127,127,0.30);color:#64748b;font-size:13px;line-height:18px;text-align:center;");
+        // Quiet translucent wash over the email's own background: blends into both dark and light
+        // emails and never draws an opaque white bar.
+        s.push_str("align-items:center;justify-content:center;padding:6px 10px;background:rgba(127,127,127,0.06);border:1px solid rgba(127,127,127,0.18);color:inherit;font-size:12px;line-height:16px;text-align:center;");
     } else if compact {
-        s.push_str("align-items:center;justify-content:center;padding:0 6px;background:none;border:1px solid rgba(127,127,127,0.30);");
+        s.push_str("align-items:center;justify-content:center;padding:0 4px;background:rgba(127,127,127,0.05);border:1px solid rgba(127,127,127,0.16);color:inherit;");
+    } else {
+        s.push_str("background:rgba(127,127,127,0.05);border:1px solid rgba(127,127,127,0.14);");
     }
     if compact {
-        // The caption adds nothing to the box's narrowest width (`width:0`, then the box's
-        // width): kept on one line, it made a picture's table cell, and its table, as wide as
-        // its words (a 600 pt design ran 850 pt past its pane).
-        s.push_str("\"><span style=\"display:block;width:0;min-width:100%;font-size:11px;line-height:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;opacity:0.75;text-align:center;\">");
+        // `width:0;min-width:100%` prevents long alt text from stretching a table cell wider than
+        // the image's own width.
+        s.push_str("\"><span style=\"display:block;width:0;min-width:100%;font-size:11px;line-height:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;opacity:0.65;text-align:center;\">");
         s.push_str(&escape_html_text(alt));
         s.push_str("</span></span>");
         return s;
     }
     s.push_str("\">");
     if line {
+        s.push_str("<span style=\"opacity:0.65;overflow:hidden;max-height:100%;\">");
         s.push_str(&escape_html_text(alt));
+        s.push_str("</span>");
     }
     s.push_str("</span>");
     s
+}
+
+/// Degrade a broken/unavailable image (when images are shown, or a broken inline part) to its
+/// styled alt text, or nothing when it carries no alt text.
+fn broken_alt_box(attrs: &[(String, String)], alt: &str) -> String {
+    if alt.is_empty() {
+        return HIDDEN_PICTURE.to_owned();
+    }
+    let style = attr_val(attrs, "style").unwrap_or("").to_ascii_lowercase();
+    let block = style.contains("display:block") || style.contains("display: block");
+    let disp = if block { "block" } else { "inline-block" };
+    format!(
+        "<span data-inbox-broken-img=\"1\" style=\"display:{disp};max-width:100%;color:inherit;font-size:13px;line-height:1.4;opacity:0.8;overflow-wrap:anywhere;\">{}</span>",
+        escape_html_text(alt)
+    )
 }
 
 /// What stands in for a picture (`inner`, a span) with the picture's class and id, and the
@@ -328,14 +371,8 @@ fn hidden_by_sender(attrs: &[(String, String)]) -> bool {
     attr_val(attrs, "style").is_some_and(|s| s.to_ascii_lowercase().replace(' ', "").contains("display:none"))
 }
 
-/// A blocked picture taller than this (CSS px), and at least `TALL_MIN_WIDTH` wide, waits as a
-/// band `BAND` tall.
-const TALL_PICTURE: u32 = 120;
-const TALL_MIN_WIDTH: u32 = 100;
-const BAND: u32 = 40;
-
-/// A blocked picture with no description this short or shorter (CSS px) is a logo or an icon.
-const LOGO_HEIGHT: u32 = 60;
+/// Fallback placeholder height (CSS px) for a wide blocked image whose height is undeclared.
+const UNSPEC_HEIGHT: u32 = 64;
 
 /// What a blocked picture that shows nothing becomes.
 const HIDDEN_PICTURE: &str = "<span data-inbox-blocked-img=\"1\" style=\"display:none;\"></span>";
@@ -1077,14 +1114,16 @@ pub(crate) fn sans_fallback(css: &str) -> String {
             None => (value, ""),
         };
         out.push_str(&css[at..value_start]);
-        if names_generic(list) {
-            out.push_str(value);
+        let mapped = map_postscript_fonts(list);
+        if names_generic(&mapped) {
+            out.push_str(&mapped);
+            out.push_str(important);
         } else {
-            let trimmed = list.trim_end();
+            let trimmed = mapped.trim_end();
             out.push_str(trimmed);
-            out.push_str(", sans-serif");
-            out.push_str(&list[trimmed.len()..]);
-            if !important.is_empty() && list[trimmed.len()..].is_empty() {
+            out.push_str(fallback_for_font_list(trimmed));
+            out.push_str(&mapped[trimmed.len()..]);
+            if !important.is_empty() && mapped[trimmed.len()..].is_empty() {
                 out.push(' ');
             }
             out.push_str(important);
@@ -1093,6 +1132,58 @@ pub(crate) fn sans_fallback(css: &str) -> String {
     }
     out.push_str(&css[at..]);
     out
+}
+
+/// Insert standard web-safe family names after PostScript font names that Blitz/Fontique does not
+/// resolve directly (e.g. `HelveticaNeue-Medium` -> `HelveticaNeue-Medium, 'Helvetica Neue'`).
+fn map_postscript_fonts(list: &str) -> String {
+    const MAP: &[(&str, &str)] = &[
+        ("helveticaneue", "'Helvetica Neue', Helvetica, Arial"),
+        ("arialmt", "Arial"),
+        ("timesnewromanps", "'Times New Roman', Times"),
+        ("couriernewps", "'Courier New', Courier"),
+        ("georgia-", "Georgia"),
+    ];
+    let lower = list.to_ascii_lowercase();
+    if !MAP.iter().any(|(k, _)| lower.contains(k)) {
+        return list.to_owned();
+    }
+    let parts: Vec<String> = list
+        .split(',')
+        .map(|part| {
+            let clean = part.trim().trim_matches(['\'', '"']).trim().to_ascii_lowercase();
+            for &(needle, replacement) in MAP {
+                if clean.starts_with(needle) {
+                    return format!("{part}, {replacement}");
+                }
+            }
+            part.to_owned()
+        })
+        .collect();
+    parts.join(",")
+}
+
+/// Pick a web-safe + generic fallback stack matching the typographic intent of `list` (serif,
+/// monospace, or sans-serif) when the sender omitted a generic family.
+fn fallback_for_font_list(list: &str) -> &'static str {
+    let lower = list.to_ascii_lowercase();
+    const MONO: &[&str] = &[
+        "mono", "courier", "consolas", "menlo", "monaco", "fira code", "source code",
+        "inconsolata", "jetbrains", "lucida console", "andale",
+    ];
+    if MONO.iter().any(|k| lower.contains(k)) {
+        return ", ui-monospace, SFMono-Regular, Menlo, Consolas, 'Courier New', monospace";
+    }
+    const SERIF: &[&str] = &[
+        "merriweather", "playfair", "lora", "pt serif", "source serif", "libre baskerville",
+        "eb garamond", "crimson", "georgia", "times", "garamond", "palatino", "cambria",
+        "baskerville", "charter", "bookman", "didot", "bodoni", "slab", "bitter", "arvo",
+        "noticia", "rokkitt", "volkhov", "domine", "spectral", "newsreader", "fraunces",
+    ];
+    if SERIF.iter().any(|k| lower.contains(k)) {
+        return ", Georgia, 'Times New Roman', serif";
+    }
+    ", -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif"
 }
 
 /// Whether a `font-family` value names a generic family (or isn't a list: a keyword, a
@@ -1131,6 +1222,7 @@ fn own_markers_renamed(raw: &str) -> std::borrow::Cow<'_, str> {
 pub(crate) fn preprocess_for_blitz(
     raw: &str,
     block_remote: &dyn Fn(&str) -> bool,
+    images_allowed: bool,
     dark_chip: bool,
 ) -> PreprocessedHtml {
     // The reader's own markers (`data-inbox-…`: a blocked picture's stand-in, a rule) are only
@@ -1147,6 +1239,7 @@ pub(crate) fn preprocess_for_blitz(
     let mut tracker_urls = Vec::new();
     let mut expected_text_chars = 0usize;
     let mut expected_alt_count = 0usize;
+    let mut missing_visible_picture = false;
 
     let chip_style = if dark_chip {
         "display:inline-block;box-sizing:border-box;max-width:100%;padding:4px 8px;margin:2px 0;border:1px solid rgba(127,127,127,0.30);border-radius:4px;background:none;font-family:-apple-system,BlinkMacSystemFont,sans-serif;font-size:12px;line-height:1.4;text-align:left;vertical-align:middle;overflow-wrap:anywhere;color:#94a3b8;"
@@ -1159,16 +1252,29 @@ pub(crate) fn preprocess_for_blitz(
     // Inside an `<svg>`: html5ever keeps an `<image>` there as SVG's own (dropped later), and an
     // `img` written in its place would end the SVG early.
     let mut svg_depth = 0usize;
+    // Track inline-hidden preheader blocks (`display:none` / `visibility:hidden`) so invisible
+    // preview filler does not trigger false BlankRender fallbacks on intentionally minimal mail.
+    let mut hidden_stack: Vec<String> = Vec::new();
+    let count_visible = |chunk: &str| {
+        chunk
+            .chars()
+            .filter(|c| !c.is_whitespace() && !matches!(c, '\u{a0}' | '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}' | '\u{34f}' | '\u{ad}'))
+            .count()
+    };
     while i < bytes.len() {
         let Some(rel_lt) = s[i..].find('<') else {
             let chunk = &s[i..];
-            expected_text_chars += chunk.chars().filter(|c| !c.is_whitespace()).count();
+            if hidden_stack.is_empty() {
+                expected_text_chars += count_visible(chunk);
+            }
             out.push_str(chunk);
             break;
         };
         if rel_lt > 0 {
             let chunk = &s[i..i + rel_lt];
-            expected_text_chars += chunk.chars().filter(|c| !c.is_whitespace()).count();
+            if hidden_stack.is_empty() {
+                expected_text_chars += count_visible(chunk);
+            }
             out.push_str(chunk);
             i += rel_lt;
         }
@@ -1208,6 +1314,20 @@ pub(crate) fn preprocess_for_blitz(
         // html5ever builds `<image>` as an `img` outside SVG: so does this pass.
         let tag_name = if tag_name == "image" && svg_depth == 0 { "img".to_owned() } else { tag_name };
         let attr_str = &name_slice[name_len..];
+        if !self_closing && !matches!(tag_name.as_str(), "br" | "hr" | "img" | "meta" | "link" | "input" | "area" | "col" | "wbr") {
+            if is_close {
+                if hidden_stack.last().is_some_and(|t| t == &tag_name) {
+                    hidden_stack.pop();
+                }
+            } else if !hidden_stack.is_empty() {
+                hidden_stack.push(tag_name.clone());
+            } else if attr_str.to_ascii_lowercase().contains("style") {
+                let st = attr_str.to_ascii_lowercase().replace(' ', "");
+                if st.contains("display:none") || st.contains("visibility:hidden") {
+                    hidden_stack.push(tag_name.clone());
+                }
+            }
+        }
 
         // Drop hostile active/embedded tags completely, and what's never shown with them
         // (a noscript's or template's pictures, an SVG's embedded page), so their pictures are
@@ -1291,17 +1411,44 @@ pub(crate) fn preprocess_for_blitz(
             }
             if is_remote_url(src) && block_remote(src.trim()) {
                 blocked_img_urls.push(src.trim().to_string());
-                let w = parse_px_dim(attr_val(&attrs, "width"));
-                let h = parse_px_dim(attr_val(&attrs, "height"));
+                let style_lower = attr_val(&attrs, "style").unwrap_or("").to_ascii_lowercase();
+                let attr_w = parse_px_dim(attr_val(&attrs, "width"));
+                let attr_h = parse_px_dim(attr_val(&attrs, "height"));
+                let css_w = parse_css_px_decl(&style_lower, "width");
+                let css_h = parse_css_px_decl(&style_lower, "height");
+                let css_max_w = parse_css_px_decl(&style_lower, "max-width");
+                let w = css_w.or(attr_w).or(css_max_w);
+                let h = css_h.or(attr_h);
                 // A picture 100 px or more long and at most 2 thin is a rule (a divider's line), not
                 // a pixel: it holds its place and Show brings it.
-                let rule = matches!((w, h), (Some(a), Some(b)) if a.max(b) >= 100 && a.min(b) <= 2);
-                let is_tiny_tracker = !rule && (w.is_some_and(|v| v <= 2) || h.is_some_and(|v| v <= 2));
-                // A pixel by its style too (`width:1px`), or a picture hidden outright.
-                let style = attr_val(&attrs, "style").unwrap_or("").to_ascii_lowercase().replace(' ', "");
-                let css_px = |name: &str| style.split(';').find_map(|d| d.strip_prefix(name)).and_then(|v| v.trim_end_matches("!important").trim_end_matches("px").parse::<f32>().ok());
-                if is_tiny_tracker || (!rule && (css_px("width:").is_some_and(|v| v <= 2.0) || css_px("height:").is_some_and(|v| v <= 2.0))) || style.contains("display:none") {
+                let attr_tracker = attr_w.is_some_and(|v| v <= 2) && attr_h.is_some_and(|v| v <= 2);
+                let attr_rule = matches!((attr_w, attr_h), (Some(a), Some(b)) if a.max(b) >= 100 && a.min(b) <= 2);
+                let css_rule = matches!((css_w, css_h), (Some(a), Some(b)) if a.max(b) >= 100 && a.min(b) <= 2);
+                let rule = !attr_tracker && (attr_rule || css_rule);
+                // A tracking pixel declared 2 px or less in HTML attributes OR CSS stays a tracker
+                // even if styled to stretch over the message (hostile h15-pictures.html).
+                let style_compact = style_lower.replace(' ', "");
+                let css_px = |name: &str| style_compact.split(';').find_map(|d| d.strip_prefix(name)).and_then(|v| v.trim_end_matches("!important").trim_end_matches("px").parse::<f32>().ok());
+                let is_tiny_tracker = !rule
+                    && (attr_w.is_some_and(|v| v <= 2)
+                        || attr_h.is_some_and(|v| v <= 2)
+                        || css_px("width:").is_some_and(|v| v <= 2.0)
+                        || css_px("height:").is_some_and(|v| v <= 2.0));
+                if is_tiny_tracker || style_compact.contains("display:none") {
                     tracker_urls.push(src.trim().to_string());
+                } else if hidden_stack.is_empty() && !rule && !style_compact.contains("visibility:hidden") {
+                    missing_visible_picture = true;
+                }
+                // When images are allowed (Show was pressed) and this image still could not be
+                // fetched (404, broken URL, offline, refused), degrade cleanly to its alt text.
+                if images_allowed {
+                    if is_tiny_tracker || rule {
+                        out.push_str(HIDDEN_PICTURE);
+                    } else {
+                        out.push_str(&with_sender_hooks(&attrs, broken_alt_box(&attrs, &alt_clean)));
+                    }
+                    i = tag_end + 1;
+                    continue;
                 }
                 let is_small_icon = w.is_some_and(|v| v <= 36) || h.is_some_and(|v| v <= 36);
                 // A rule holds its line's height, as wide as it may be up to its own width, and
@@ -1313,23 +1460,19 @@ pub(crate) fn preprocess_for_blitz(
                     i = tag_end + 1;
                     continue;
                 }
-                // The sender gave the picture's size: hold that space, so showing the images
-                // later moves nothing.
+                // The sender gave the picture's size (via HTML attributes or CSS): hold that exact
+                // space so showing the images later moves nothing.
                 if let (Some(w), Some(h), false) = (w, h, is_tiny_tracker) {
-                    out.push_str(&with_sender_hooks(&attrs, reserved_box(&attrs, w, h, &alt_clean)));
+                    out.push_str(&with_sender_hooks(&attrs, reserved_box(&attrs, w, h, css_h, &alt_clean)));
                     i = tag_end + 1;
                     continue;
                 }
-                // A picture as wide as the content (a hero, a product shot, a whole message made
-                // of pictures) with only its width given: its place is held as a short band, so
-                // mail that is mostly pictures keeps its shape instead of collapsing to its footer
-                // without turning into tall empty outlines. Smaller ones (logos, icons) without a
-                // height still fold away.
+                // A wide picture with only its width declared: reserve a quiet placeholder matching
+                // its width and the email's background.
                 if let (Some(w), None, false) = (w, h, is_tiny_tracker)
                     && w >= WIDE_PICTURE
                 {
-                    // Its height unknown, it waits small: a band's height.
-                    out.push_str(&with_sender_hooks(&attrs, reserved_box(&attrs, w, BAND, &alt_clean)));
+                    out.push_str(&with_sender_hooks(&attrs, reserved_box(&attrs, w, UNSPEC_HEIGHT, None, &alt_clean)));
                     i = tag_end + 1;
                     continue;
                 }
@@ -1404,8 +1547,8 @@ pub(crate) fn preprocess_for_blitz(
         html: out,
         blocked_img_urls,
         tracker_urls,
-        expected_text_chars,
-        expected_alt_count,
+        expects_text_or_alts: expected_text_chars >= 40 || expected_alt_count >= 3,
+        missing_picture_only: missing_visible_picture && expected_text_chars == 0 && expected_alt_count == 0,
     }
 }
 

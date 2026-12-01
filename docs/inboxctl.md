@@ -203,7 +203,7 @@ Keep the arguments **in the same order**. The first command sends the fixed subj
 
 ## Round 2 commands
 
-All of these run on marked fixture profiles against test servers. `--unmetered` tells a fixture engine its path is unmetered, so repair and prefetch run.
+All of these run on marked fixture profiles against test servers. `--unmetered` tells a fixture engine its path is unmetered, so repair and prefetch run. Without it no inboxctl command fetches ahead (list previews, offline copies): one reads what's stored and exits; the service fetches ahead for the app.
 
 | Command | What it prints |
 |---|---|
@@ -434,9 +434,46 @@ For Ryan, after round 9's adoption left items in the keychain (quit Crypt first)
 
 | Command | What |
 |---|---|
-| `mcp` | MCP over stdio for an agent that starts it as its server, carried to the running service (docs/api.md "Agents (MCP)") |
-| `tool NAME [JSON]` | one MCP tool, as the client "inboxctl"; prints its structured answer, or why it was refused (exit 1) |
+| `mcp [--client ID]` | MCP over stdio for an agent that starts it as its server, carried to the running service (docs/api.md "Agents (MCP)") |
+| `tool NAME [JSON\|-]` | one MCP tool, as the client "inboxctl"; prints its structured answer, or why it was refused (exit 1) |
 | `agents` | the clients that have connected: `client= name= send= manage= seen_ms=` |
 | `agents allow CLIENT send\|manage` | lets one send mail, or change the setup; only at a terminal, where it asks you to type the client's name |
-| `agents stop CLIENT send\|manage` · `agents forget CLIENT` | takes it back; forgets the client |
+| `agents stop CLIENT send\|manage` · `agents forget CLIENT --confirm` | takes it back; forgets the client |
 
+
+## Desktop controls
+
+`inboxctl help` lists the groups offline; `inboxctl help Views` lists their arguments, descriptions and grants. `inboxctl --profile P control NAME [JSON|-]` talks to the running service using the **inboxctl** agent grant. Use `-` to read JSON from stdin; it is required for any command that can take credentials and for the generic engine/service commands. No password goes on a command line. `inboxctl help GROUP --json` prints the same full definitions and nested schemas as MCP’s `tools/list`.
+
+```sh
+inboxctl help Accounts
+inboxctl --profile "$P" control get_appearance
+inboxctl --profile "$P" control set_density '{"value":"compact"}'
+inboxctl --profile "$P" control set_account_role '{"account":"ACCOUNT_ID","role":"archive","mailbox":"FOLDER_ID"}'
+inboxctl --profile "$P" control remove_account '{"account":"ACCOUNT_ID","confirm":true}'
+```
+
+The Dock badge accepts `important` (the default), `all_unread`, or `off`. For example: `inboxctl control set_badge '{"value":"all_unread"}'`. `get_badge` returns the selected value.
+
+Reading and organizing need no additional grant. A desktop, view or account change needs **Manage**; sending and unsubscribing need **Send**. A destructive tool also needs `"confirm":true`. The terminal's older destructive commands (including `account remove`, `label delete`, and `mail draft-discard`) take a final `--confirm`. Agent grants, OS approvals, executable automation setup, pairing codes and credential display remain owner operations.
+
+<!-- Generated from the service command catalog (tools/list). -->
+| Group | Commands (see `inboxctl help GROUP` for arguments) |
+|---|---|
+| Mail | `list_mailboxes`, `list_conversations`, `search_mail`, `read_conversation`, `new_mail`, `update_conversations`, `undo`, `write_draft`, `send_draft`, `undo_send`, `snooze_conversation`, `list_snoozes`, `unsnooze_conversation`, `list_drafts`, `read_draft`, `discard_draft`, `send_later`, `reschedule_send`, `list_attachments`, `attach_bytes`, `remove_attachment`, `unsubscribe`, `create_label`, `rename_label`, `delete_label`, `label_impact`, `undo_label`, `list_quiet`, `mute_conversation`, `set_follow_up`, `cancel_follow_up`, `list_follow_ups`, `set_screener`, `list_screened`, `choose_sender`, `list_outgoing`, `cancel_scheduled_send`, `browse_files`, `read_attachment` |
+| General | `status`, `get_notify`, `set_notify`, `get_badge`, `set_badge`, `get_keep_running`, `set_keep_running`, `get_spellcheck`, `set_spellcheck`, `get_system_settings`, `set_open_at_login`, `request_default_mail_app` |
+| Advanced | `run_command`, `service` |
+| Accounts | `add_account`, `sign_in_status`, `list_accounts`, `account_state`, `set_account_role`, `rename_account`, `remove_account`, `sync_account`, `allow_account_writes`, `set_imap_password`, `add_imap_account`, `sign_in_again`, `list_sign_in_clients`, `move_google_account`, `set_imap_identity` |
+| Agents | `list_hooks`, `set_hooks`, `list_actions`, `set_actions`, `list_agents` |
+| Appearance | `get_appearance`, `set_appearance`, `get_accent`, `set_accent`, `get_text_size`, `set_text_size`, `reset_appearance` |
+| Inbox | `get_done_after_copy`, `set_done_after_copy` |
+| Views | `get_density`, `set_density`, `get_bundles`, `set_bundles`, `get_splits`, `set_splits`, `get_tab`, `set_tab`, `get_nav_hidden`, `set_nav_hidden`, `current_mailbox`, `open_mailbox`, `list_views`, `get_pinned_labels`, `set_pinned_labels`, `open_split` |
+| Addresses you send from | `get_signatures`, `set_signatures` |
+| Snippets | `get_snippets`, `set_snippets` |
+| Rules | `list_rules`, `dry_run_rule`, `put_rule`, `delete_rule`, `run_rule`, `undo_rule_run`, `parse_rule` |
+| Senders | `block_sender`, `unblock_sender`, `list_image_senders`, `allow_images`, `forbid_images` |
+| OpenCode | `opencode_status`, `connect_opencode`, `disconnect_opencode`, `set_opencode_model` |
+| Addresses | `set_default_from`, `refresh_identities` |
+| Servers | `list_macs`, `get_mac_reach`, `rename_mac`, `set_mac_reach`, `remove_mac`, `list_nearby_servers`, `set_preferred_server` |
+| Remote access | `get_remote_access`, `set_remote_access`, `list_devices`, `remove_device` |
+| Google clients | `list_google_clients`, `add_google_client`, `rename_google_client`, `remove_google_client`, `adopt_google_clients` |

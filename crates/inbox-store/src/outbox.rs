@@ -164,6 +164,9 @@ impl Store {
                     r.folders = r.flag_folders.iter().map(|v| v.id.clone()).collect();
                     r.archive = ar.or(roles("archive")?).filter(|b| r.folders.contains(b));
                     r.trash = tr.or(roles("trash")?).filter(|b| r.folders.contains(b));
+                    if caps.split_whitespace().any(|x| x.eq_ignore_ascii_case("X-GM-EXT-1")) {
+                        r.archive_from = roles("inbox")?.filter(|b| r.folders.contains(b));
+                    }
                 }
             }
         }
@@ -553,6 +556,14 @@ impl Store {
         let state = if state == "conflict" && rejected.is_some() { "rejected" } else { state };
         if !tx.query_row("SELECT EXISTS(SELECT 1 FROM write_job WHERE j=?1 AND state IN ('sending','uncertain','queued'))",[j.id],|r|r.get::<_,bool>(0))?{return Ok(false)}
         let e = if let Some(new) = replacement {
+            // Already here under the key it has there (Gmail's All Mail, put back in the inbox
+            // somewhere else and done again): the one that moved is the message.
+            let here: Option<String> = tx.query_row("SELECT conversation FROM entries WHERE a=?1 AND id=?2 AND id!=?3", [&j.a, new, &j.entry], |r| r.get(0)).optional()?;
+            if let Some(thread) = here {
+                tx.execute("DELETE FROM entries WHERE a=?1 AND id=?2", [&j.a, new])?;
+                super::imap::refresh_group(tx, &j.a, &thread)?;
+                dirty(tx, &j.a, &thread)?;
+            }
             rebind(tx, &j.a, &j.entry, new)?;
             tx.execute("UPDATE write_origin SET replacement=?2 WHERE local_j=?1", params![j.id,new])?;
             new
@@ -844,6 +855,33 @@ fn queue_into(
         (folder_role("junk")?, folder_role("inbox")?)
     } else {
         (None, None)
+    };
+    // Gmail over IMAP: the conversation's inbox copies, wherever Done was asked. A label's copy (and
+    // Sent's) stays where it is; in Trash or Spam it is refused, as on Gmail's own accounts.
+    let inbox_copies: Vec<String>;
+    let ids = match (act, rights.archive_from.as_deref()) {
+        (MailAction::Archive, Some(from)) => {
+            let all_in = |b: Option<&str>| b.is_some() && !ids.is_empty() && ids.iter().all(|e| e.rsplitn(3, ':').nth(2) == b);
+            if all_in(rights.trash.as_deref()) {
+                return Ok(Queued { jobs: 0, refused: Some(ARCHIVE_IN_TRASH) });
+            }
+            if all_in(folder_role("junk")?.as_deref()) {
+                return Ok(Queued { jobs: 0, refused: Some(ARCHIVE_IN_SPAM) });
+            }
+            let mut copies = vec![];
+            for e in tx
+                .prepare_cached("SELECT id FROM entries WHERE a=?1 AND conversation=?2 AND substr(id,1,length(?3)+1)=?3||':' ORDER BY id")?
+                .query_map([a, thread, from], |r| r.get::<_, String>(0))?
+            {
+                let e = e?;
+                if value(tx, a, &e, &format!("box:{from}"), true)? {
+                    copies.push(e);
+                }
+            }
+            inbox_copies = copies;
+            inbox_copies.as_slice()
+        }
+        _ => ids,
     };
     let mut jobs = 0;
     let mut refused = None;

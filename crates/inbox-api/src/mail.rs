@@ -321,6 +321,10 @@ pub struct WriteRights {
     pub labels: Vec<String>,
     pub folders: Vec<String>,
     pub upgrade: bool,
+    /// Gmail over IMAP, whose folders are labels: the inbox, the one folder Archive takes mail out
+    /// of, wherever it was asked.
+    #[serde(default)]
+    pub archive_from: Option<String>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ActionFailure {

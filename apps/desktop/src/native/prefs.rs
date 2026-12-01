@@ -27,11 +27,16 @@ impl Notify {
     }
 }
 
+pub use inbox_core::settings::Badge;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Prefs {
-    /// The inbox's unread count on the Dock icon.
+    /// An unread count on the Dock icon.
     #[serde(default = "yes")]
     pub badge: bool,
+    /// It counts every inbox's unread, not Important's.
+    #[serde(default)]
+    pub badge_all: bool,
     #[serde(default)]
     pub notify: Notify,
     /// The service (the engine, syncing) goes on when the app quits.
@@ -48,7 +53,21 @@ fn yes() -> bool {
 
 impl Default for Prefs {
     fn default() -> Prefs {
-        Prefs { badge: true, notify: Notify::default(), keep_running: true, asked: false }
+        Prefs { badge: true, badge_all: false, notify: Notify::default(), keep_running: true, asked: false }
+    }
+}
+
+impl Prefs {
+    /// What the badge counts.
+    pub fn badge_choice(&self) -> Badge {
+        Badge::from_flags(self.badge, self.badge_all)
+    }
+
+    pub fn set_badge(&mut self, b: Badge) {
+        self.badge = b != Badge::Off;
+        if b != Badge::Off {
+            self.badge_all = b == Badge::All;
+        }
     }
 }
 
@@ -63,16 +82,16 @@ pub struct MacState {
     pub login_error: Option<String>,
     /// Which app opens email links (`native::read_mail_links`).
     pub mail_links: inbox_mac::MailLinks,
-    #[cfg(all(crypt_release, not(debug_assertions)))]
-    pub update_label: Option<&'static str>,
+    /// Where updating stands (`native::Update`).
+    pub update: super::Update,
 }
 
 /// A change Settings asks for.
 #[derive(Clone, Debug, PartialEq)]
 pub enum MacChange {
-    #[cfg(all(crypt_release, not(debug_assertions)))]
+    /// Restart to Update, or Check for Updates.
     Update,
-    Badge(bool),
+    Badge(Badge),
     Notify(Notify),
     Login(bool),
     /// The service goes on when the app quits.

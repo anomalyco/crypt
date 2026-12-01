@@ -31,7 +31,16 @@ const AT_ONCE: usize = 16;
 /// Reads JSON-RPC messages from stdin, one a line, until it ends; writes each answer to stdout, one
 /// a line. The exit code: 0 when stdin ended.
 pub fn run(profile: &Path) -> i32 {
-    let carried = Arc::new(Carried { profile: profile.to_path_buf(), out: Mutex::new(()), session: Mutex::new(Session::default()), restart: Mutex::new(()) });
+    run_as(profile, None)
+}
+
+/// Bind the transport to the identity in the owner's launch configuration.
+pub fn run_as(profile: &Path, client: Option<&str>) -> i32 {
+    if client.is_some_and(|id| id == "unbound" || super::clients::id_of(id) != id) {
+        eprintln!("inboxctl: invalid client id");
+        return 2;
+    }
+    let carried = Arc::new(Carried { client: client.map(str::to_owned), profile: profile.to_path_buf(), out: Mutex::new(()), session: Mutex::new(Session::default()), restart: Mutex::new(()) });
     // The request threads still on their way.
     let running = Arc::new(AtomicUsize::new(0));
     let mut stdin = io::stdin().lock();
@@ -89,6 +98,7 @@ pub fn run(profile: &Path) -> i32 {
 
 /// What the reading thread and each request's thread share.
 struct Carried {
+    client: Option<String>,
     profile: PathBuf,
     /// Whose turn it is to write an answer: no two lines interleave.
     out: Mutex<()>,
@@ -144,7 +154,7 @@ fn carry(carried: &Carried, text: &str, message: &Value) -> Result<Option<Value>
         let session = carried.session.lock().unwrap_or_else(|e| e.into_inner());
         message_headers(message, &session)
     };
-    let mut answer = post(&carried.profile, text, &headers.lines)?;
+    let mut answer = post(carried, text, &headers.lines)?;
     if answer.status == 404
         && let Some(sent) = headers.session.as_deref()
     {
@@ -153,7 +163,7 @@ fn carry(carried: &Carried, text: &str, message: &Value) -> Result<Option<Value>
             let session = carried.session.lock().unwrap_or_else(|e| e.into_inner());
             message_headers(message, &session)
         };
-        answer = post(&carried.profile, text, &headers.lines)?;
+        answer = post(carried, text, &headers.lines)?;
     }
     if answer.status == 202 {
         return Ok(None);
@@ -187,7 +197,7 @@ fn repeated(carried: &Carried, sent: &str) -> Result<(), Absent> {
     let Ok(message) = serde_json::from_str::<Value>(&line) else { return Ok(()) };
     // The initialize that began it all: no session's headers yet.
     let headers = message_headers(&message, &Session::default());
-    let answer = post(&carried.profile, &line, &headers.lines)?;
+    let answer = post(carried, &line, &headers.lines)?;
     let mut session = carried.session.lock().unwrap_or_else(|e| e.into_inner());
     session.id = answer.session;
     session.version = negotiated(&answer.body);
@@ -258,8 +268,8 @@ struct Answer {
 /// One hand-written HTTP/1.1 POST to /mcp: the service is on this computer, so a client dependency
 /// buys nothing. The registration is read again here: its port and secret change when the service
 /// restarts.
-fn post(profile: &Path, message: &str, headers: &[(&'static str, String)]) -> Result<Answer, Absent> {
-    let registration = registration::read(profile).ok_or(Absent::NotRunning)?;
+fn post(carried: &Carried, message: &str, headers: &[(&'static str, String)]) -> Result<Answer, Absent> {
+    let registration = registration::read(&carried.profile).ok_or(Absent::NotRunning)?;
     let address = registration::address(&registration.url).ok_or(Absent::NotRunning)?;
     let mut stream = TcpStream::connect_timeout(&address, CONNECT).map_err(|_| Absent::NotRunning)?;
     stream.set_read_timeout(Some(WAIT)).map_err(|_| Absent::NotRunning)?;
@@ -270,6 +280,9 @@ fn post(profile: &Path, message: &str, headers: &[(&'static str, String)]) -> Re
         registration.secret,
         message.len()
     );
+    if let Some(client) = &carried.client {
+        head.push_str(&format!("X-Crypt-Bridge-Client: {client}\r\n"));
+    }
     for (name, value) in headers {
         head.push_str(name);
         head.push_str(": ");

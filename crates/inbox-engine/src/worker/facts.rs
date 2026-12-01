@@ -84,22 +84,14 @@ impl Worker {
         let domain = address.rsplit_once('@').map(|(_, d)| d.to_ascii_lowercase()).unwrap_or_default();
         // Sent filing: what this profile already knows (no mail is sent).
         let settings = self.store.smtp(&a)?;
-        let verified = self.store.send_verified(&a)?;
-        let mut sent: Vec<(String, String)> = vec![];
-        match &settings {
-            None => sent.push(("sent.server_files".into(), "unknown (no SMTP settings)".into())),
-            Some(s) => {
-                sent.push(("sent.inbox_appends_copy".into(), if s.append { "yes" } else { "no" }.into()));
-                sent.push(("sent.send_check".into(), if verified { "passed" } else { "none passed yet" }.into()));
-                let v = match (verified, s.append) {
-                    (true, false) => "yes (the send check passed with Crypt filing no copy)",
-                    (false, false) => "unknown (no send check yet)",
-                    (false, true) => "unknown (no send check yet; Crypt files the copy itself)",
-                    (true, true) => "no or unknown (Crypt files the copy: set by hand, or by a send check that found no server copy)",
-                };
-                sent.push(("sent.server_files".into(), v.into()));
-            }
-        }
+        use inbox_store::submission::SentFiling;
+        let files = match settings.as_ref().map(submission::sent_filing) {
+            None => "unknown (no SMTP settings)",
+            Some(SentFiling::Observe) => "unknown (not observed on a sent message yet)",
+            Some(SentFiling::Provider) => "yes",
+            Some(SentFiling::Append) => "no (Crypt files a copy)",
+        };
+        let sent = vec![("sent.server_files".into(), files.into())];
         let (dir, fixture) = (self.dir.clone(), self.fixture);
         self.jobs.spawn(async move { Done::ProviderFacts { id, lines: gather(c, settings, dir, fixture, domain, sent).await } });
         Ok(())

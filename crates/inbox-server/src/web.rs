@@ -14,12 +14,12 @@ pub struct Site {
 
 impl Site {
     /// Finds the web UI without asking the environment: beside the executable at
-    /// `../Resources/web` (the macOS app bundle), then, in a build with the test mode, `./web` (a
+    /// `../share/crypt/web` on Linux or `../Resources/web` in a bundle, then in test mode `./web` (a
     /// shared folder's could be anybody's). None when neither has index.html.
     pub fn find() -> Site {
         let beside = std::env::current_exe()
             .ok()
-            .and_then(|exe| exe.parent().map(|dir| dir.join("../Resources/web")));
+            .and_then(|exe| exe.parent().map(|dir| dir.join(if cfg!(target_os = "linux") { "../share/crypt/web" } else { "../Resources/web" })));
         let dir = beside
             .into_iter()
             .chain(cfg!(feature = "lab").then(|| PathBuf::from("web")))
@@ -173,6 +173,19 @@ pub fn connect_page(code: &str, spent: bool) -> Response {
         )
     };
     page(&format!("<h1>Connect this device</h1>\n{body}"))
+}
+
+/// Optional password setup. The existing password is never sent to this page.
+pub fn setup_page(invalid: bool) -> Response {
+    let message = if invalid { "<p>Use 16–256 bytes with no control characters.</p>" } else { "" };
+    page(&format!(r#"<h1>You’re signed in</h1>
+<p><a href="/">Continue to Crypt</a> to keep your current password. You can return to this page later.</p>
+{message}<form method="post">
+<label for="password">New password for inbox (at least 16 characters)</label>
+<input type="password" name="password" id="password" autocomplete="new-password" minlength="16" required>
+<button type="submit">Set password and sign in again</button>
+<p>Changing it signs out every device.</p>
+</form>"#))
 }
 
 /// What every page becomes when this build has no web app.

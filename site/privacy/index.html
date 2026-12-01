@@ -123,19 +123,17 @@
         terminates on your computer so the relay cannot read your mail, though it sees connection metadata (route, IP addresses, times
         and traffic volume).
       </p>
-      <p>
-        If you connect an AI assistant in Settings, which is off until you do, its features send the mail they work on to the service you
-        connected until you disconnect; that is the only time Crypt sends mail to an AI service, apart from agents, hooks or actions you
-        set up yourself, which receive what you point them at.
-      </p>
+      <p>If you turn on the optional AI assistant in Settings, the mail it works on goes to the service you connect.</p>
       <ul>
+        <li><strong>Custom agents, hooks and actions.</strong> Those you set up receive the data you direct to them.</li>
         <li>
           <strong>List unsubscribes.</strong> Unsubscribing sends a request from your computer, an email, or a page visit to the list
           sender’s address.
         </li>
         <li>
-          <strong>Remote images.</strong> Blocked by default; when you choose to load them for a message or sender, your device (or
-          Crypt’s server for browser and phone views) fetches them from the sender’s server.
+          <strong>Remote images.</strong> Images load automatically when you open a message, except in spam or mail flagged as suspicious.
+          Tracking pixels and images from known trackers stay blocked. Turn off automatic loading in Settings to choose by message or sender.
+          Your device (or Crypt’s server for browser and phone views) fetches images from the sender’s server over HTTPS, without cookies or a referrer.
         </li>
         <li>
           <strong>Mail server lookup.</strong> When adding an unknown IMAP domain, Crypt may check that domain’s autoconfig server (which

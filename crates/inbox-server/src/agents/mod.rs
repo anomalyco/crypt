@@ -17,6 +17,13 @@
 //! servers of the two-server tests never start it, and have no /mcp.
 
 mod actions;
+mod account_controls;
+mod catalog;
+mod desktop_preferences;
+mod mail_controls;
+mod native_controls;
+mod preference_controls;
+mod setup_controls;
 pub mod clients;
 mod hooks;
 pub mod mcp;
@@ -64,6 +71,8 @@ pub struct Agents {
     pub profile: PathBuf,
     pub clients: clients::Clients,
     pub sessions: mcp::Sessions,
+    pub(crate) desktop: native_controls::Desktop,
+    pub(crate) preferences: desktop_preferences::Preferences,
 }
 
 static AGENTS: OnceLock<Arc<Agents>> = OnceLock::new();
@@ -71,7 +80,7 @@ static AGENTS: OnceLock<Arc<Agents>> = OnceLock::new();
 /// Opens the agents' state for the profile and starts watching for mail the hooks want; once per
 /// process (a second call keeps the first).
 pub fn start(served: &Arc<Served>, profile: &Path) {
-    let agents = Arc::new(Agents { profile: profile.to_path_buf(), clients: clients::Clients::open(profile), sessions: mcp::Sessions::default() });
+    let agents = Arc::new(Agents { profile: profile.to_path_buf(), clients: clients::Clients::open(profile), sessions: mcp::Sessions::default(), desktop: native_controls::Desktop::default(), preferences: desktop_preferences::Preferences::open(profile) });
     if AGENTS.set(agents.clone()).is_ok() {
         hooks::start(served.clone(), agents);
     }
@@ -85,6 +94,9 @@ pub(crate) fn agents() -> Option<Arc<Agents>> {
 /// /mcp, and the person's own routes for what each client may do (local only; never a tool).
 pub fn routes() -> Router<Arc<Served>> {
     Router::new()
+        .route("/api/desktop/next", get(native_controls::next))
+        .route("/api/desktop/reply", post(native_controls::reply))
+        .route("/api/desktop/preferences", get(desktop_preferences::get).put(desktop_preferences::put))
         .route("/mcp", post(mcp::post).get(mcp::other).delete(mcp::delete))
         .route("/api/agents", get(agents_get))
         .route("/api/agents/clients/{id}", put(client_put).delete(client_delete))
@@ -154,4 +166,9 @@ async fn client_delete(State(served): State<Arc<Served>>, method: Method, header
     }
     let Some(agents) = agents() else { return empty(StatusCode::NOT_FOUND) };
     if agents.clients.forget(&id) { empty(StatusCode::NO_CONTENT) } else { empty(StatusCode::NOT_FOUND) }
+}
+
+/// The same command definitions returned by MCP tools/list, also used for CLI help.
+pub fn command_catalog() -> Vec<serde_json::Value> {
+    tools::list()
 }

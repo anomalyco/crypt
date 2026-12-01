@@ -25,7 +25,7 @@ impl Sha256 {
 }
 mod parts;
 use futures_util::{StreamExt, TryStreamExt, stream};
-pub use http::{Api, Lane, Priority, ProbeLimit, ProbeReport, QUOTA_WINDOW, Vault, one_click_gate, one_click_post};
+pub use http::{HISTORY, INVENTORY_READ, Api, Lane, Priority, ProbeLimit, ProbeReport, QUOTA_WINDOW, Vault, one_click_gate, one_click_post};
 use inbox_source as s;
 pub use s::SourceError as Error;
 pub type Result<T> = std::result::Result<T, Error>;
@@ -37,6 +37,7 @@ use std::{
 use tokio::sync::Mutex;
 pub type LiveLookup<'a> = dyn Fn(Vec<String>) -> s::Call<'static, Vec<s::ReplicaEntry>> + Sync + 'a;
 pub const LIVE_STREAM: &str = "gmail-visible-history-v1";
+const MAX_LIST_RESULTS: usize = 500;
 pub const STREAM: &str = "gmail-history-v1";
 /// The front of a first pass: the newest mail, walked back to what the pass (or the last walk)
 /// had. The pass lists mail as it stood when it began and goes on from where it was however long
@@ -1034,6 +1035,9 @@ impl Gmail {
         size: usize,
         known: &mut BTreeMap<String, s::ReplicaEntry>,
     ) -> Result<s::ChangePage> {
+        // The historical window budgets metadata work. List IDs a full Gmail page at
+        // a time; chunk commits its unread suffix and yields between metadata batches.
+        let size = INVENTORY_READ.try_with(|_| MAX_LIST_RESULTS).unwrap_or(size);
         let mut q = query(&[
             ("includeSpamTrash", "true"),
             ("fields", "messages(id,threadId),nextPageToken"),
@@ -1048,7 +1052,7 @@ impl Gmail {
         if let Some(p) = page {
             q.push(("pageToken".into(), p));
         }
-        let ids: Listing = match self.api.get("messages", &q, 5, 512 * 1024).await {
+        let ids: Listing = match self.api.get("messages", &q, 5, 2 * 1024 * 1024).await {
             Err(Error::InvalidCheckpoint) => {
                 return Ok(s::ChangePage {
                     changes: vec![],
@@ -1087,7 +1091,7 @@ impl Gmail {
         first: bool,
         known: &mut BTreeMap<String, s::ReplicaEntry>,
     ) -> Result<s::ChangePage> {
-        if ids.len() > 256 {
+        if ids.len() > MAX_LIST_RESULTS {
             return Err(Error::Limit);
         }
         // Publish a newest-first prefix: at most one quota wave for first paint, two for backfill.

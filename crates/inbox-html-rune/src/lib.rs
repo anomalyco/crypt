@@ -8,8 +8,8 @@
 
 use inbox_html::{A11yNode, A11yRole, PreparedHtml, SurfaceMode};
 use rune::{
-    Color, Cursor, Drag, El, GrowthSpec, Key, KeyEvent, Phase, Pixels, PointerEvent, SurfaceFit,
-    Tx, col, el,
+    Color, Cursor, Drag, El, GrowthSpec, Key, KeyEvent, Phase, Pixels, PointerEvent, Spring,
+    SpringPair, SurfaceFit, Transition, Tx, col, el,
 };
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -63,14 +63,13 @@ pub const MAX_CACHED_TILES: usize = 12;
 const OFF_SCREEN_BELOW: f32 = 1800.0;
 const OFF_SCREEN_ABOVE: f32 = 900.0;
 
-/// Events emitted by \`html_body_view\` to the host app. The component never opens URLs or
-
 /// The event for opening `url` from a message, or None: only https, http and mailto are ever
 /// opened (`inbox_html::link_opens`); javascript:, data:, file: and custom schemes do nothing.
 fn open_link(url: &str) -> Option<HtmlViewEvent> {
     (inbox_html::link_opens(url) != inbox_html::LinkOpen::Never).then(|| HtmlViewEvent::OpenLink(url.to_owned()))
 }
 
+/// Events emitted by `html_body_view` to the host app. The component never opens URLs or
 /// mutates global state on its own.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HtmlViewEvent {
@@ -84,6 +83,8 @@ pub enum HtmlViewEvent {
 
 struct CachedTile {
     pixels: Pixels,
+    w_pt: f32,
+    h_pt: f32,
     bytes: usize,
     last_used: u64,
     dirty: bool,
@@ -107,6 +108,12 @@ struct TileState {
     /// What assistive technology reads, on its way from the worker after a relayout (until then
     /// `a11y` is the old layout's).
     a11y_rx: Option<std::sync::mpsc::Receiver<Vec<A11yNode>>>,
+    /// Previous tile pixels kept briefly while newly arrived images fade in over their reserved
+    /// placeholders (only when document height stayed steady so text pixels align 1:1).
+    prev_tiles: Option<(HashMap<usize, Pixels>, rune::time::Instant)>,
+    /// Incremented each time a new batch of images lands on an already-shown message, keying the
+    /// fading tile layer so Rune's opacity transition plays smoothly without animating first paint.
+    reveal_gen: u64,
 }
 
 impl TileState {
@@ -116,11 +123,13 @@ impl TileState {
         // on the interface thread.
         let first = doc.take_initial_tile();
         let more = if first.is_some() { doc.take_more_tiles() } else { Vec::new() };
+        let w_pt = doc.width_pt();
         for (i, t) in first.into_iter().chain(more).enumerate() {
             let bytes = t.rgba.len();
+            let h_pt = t.height_pt;
             let pixels = Pixels::new();
             pixels.set(t.width_px, t.height_px, t.rgba);
-            tiles.insert(i, CachedTile { pixels, bytes, last_used: 1, dirty: false });
+            tiles.insert(i, CachedTile { pixels, w_pt, h_pt, bytes, last_used: 1, dirty: false });
         }
         let a11y = doc.take_accessible().map(Rc::new);
         Self {
@@ -134,6 +143,8 @@ impl TileState {
             window_y: None,
             next: None,
             a11y_rx: None,
+            prev_tiles: None,
+            reveal_gen: 0,
         }
     }
 
@@ -183,13 +194,16 @@ impl TileState {
         // (Pixels::set wakes the window), and until then the old picture (a selection being
         // redrawn) or nothing (a tile coming into the mount window, usually off screen) shows.
         let (y_pt, h_pt) = self.tile_geometry(idx);
+        let w_pt = self.doc.width_pt();
         let scale = self.doc.scale();
-        let bytes = ((self.doc.width_pt() * scale).round() * (h_pt * scale).round() * 4.0) as usize;
+        let bytes = ((w_pt * scale).round() * (h_pt * scale).round() * 4.0) as usize;
         self.tile_paints += 1;
 
         if let Some(entry) = self.tiles.get_mut(&idx) {
             let p = entry.pixels.clone();
             self.doc.paint_tile_then(y_pt, h_pt, move |t| p.set(t.width_px, t.height_px, t.rgba));
+            entry.w_pt = w_pt;
+            entry.h_pt = h_pt;
             entry.bytes = bytes;
             entry.last_used = now;
             entry.dirty = false;
@@ -202,6 +216,8 @@ impl TileState {
                 idx,
                 CachedTile {
                     pixels: p.clone(),
+                    w_pt,
+                    h_pt,
                     bytes,
                     last_used: now,
                     dirty: false,
@@ -230,6 +246,15 @@ impl TileState {
 
     /// Drops the tiles now far outside the window (all but the first, what arriving at the
     /// message's top shows): a message on screen keeps only the tiles near it.
+    /// Visible tile range (start, count, TILE_HEIGHT_PT) to pre-paint on the worker during
+    /// an async relayout so the visible viewport swaps atomically with zero blank frames.
+    fn visible_prepaint(&self) -> (usize, usize, f32) {
+        let start = self
+            .window_y
+            .map_or(0, |top| ((-top).max(0.0) / TILE_HEIGHT_PT).floor() as usize);
+        (start, 3, TILE_HEIGHT_PT)
+    }
+
     fn drop_far(&mut self) {
         let Some(top) = self.window_y else { return };
         self.tiles.retain(|&i, _| {
@@ -246,6 +271,7 @@ impl TileState {
 
     fn clear_tiles(&mut self) {
         self.tiles.clear();
+        self.prev_tiles = None;
     }
 
     fn cached_bytes(&self) -> usize {
@@ -356,6 +382,48 @@ impl HtmlViewState {
         self.wake = Some(wake);
     }
 
+    /// Carry over the previous view's painted tiles so newly arrived images crossfade smoothly
+    /// from their reserved placeholders instead of popping. Only keeps the old tiles when document
+    /// height did not shift (so unchanged text stays 100% crisp with zero ghosting).
+    pub fn inherit_fade(&mut self, prev: &HtmlViewState) {
+        let prev_inner = prev.inner.borrow();
+        let mut inner = self.inner.borrow_mut();
+        let same_height = (inner.doc.height_pt() - prev_inner.doc.height_pt()).abs() <= 2.0;
+        let same_width = (inner.doc.width_pt() - prev_inner.doc.width_pt()).abs() <= 1.0;
+        if !same_height || !same_width || prev_inner.tiles.is_empty() {
+            return;
+        }
+        let text_aligned = match (&prev_inner.a11y, &inner.a11y) {
+            (Some(old), Some(new)) => {
+                // O(N) lookup table instead of O(N^2) scan over all a11y nodes on the UI thread.
+                let mut by_text: HashMap<&str, Vec<(A11yRole, [f32; 2])>> = HashMap::with_capacity(new.len());
+                for n in new.iter() {
+                    if !matches!(n.role, A11yRole::Image) && !n.text.trim().is_empty() {
+                        by_text.entry(n.text.as_str()).or_default().push((n.role, [n.rect[0], n.rect[1]]));
+                    }
+                }
+                old.iter()
+                    .filter(|n| !matches!(n.role, A11yRole::Image) && !n.text.trim().is_empty())
+                    .all(|o| {
+                        by_text
+                            .get(o.text.as_str())
+                            .and_then(|v| v.iter().find(|&&(r, xy)| r == o.role && (xy[0] - o.rect[0]).abs() <= 2.0))
+                            .is_none_or(|&(_, xy)| (xy[1] - o.rect[1]).abs() <= 3.0)
+                    })
+            }
+            _ => true,
+        };
+        if text_aligned {
+            let snap: HashMap<usize, Pixels> = prev_inner
+                .tiles
+                .iter()
+                .map(|(&k, v)| (k, v.pixels.clone()))
+                .collect();
+            inner.prev_tiles = Some((snap, rune::time::Instant::now()));
+            inner.reveal_gen = prev_inner.reveal_gen.wrapping_add(1).max(1);
+        }
+    }
+
     /// Takes what the worker finished since the last frame: a relayout (its tiles then paint
     /// again, each keeping its old picture until the new one lands; another width asked for in
     /// the meantime goes next) and what assistive technology reads. True when something changed.
@@ -365,15 +433,38 @@ impl HtmlViewState {
         }
         let mut st = self.inner.borrow_mut();
         let mut changed = false;
-        if st.doc.relayout_landed().is_some() {
+        if st.prev_tiles.as_ref().is_some_and(|(_, at)| at.elapsed().as_secs_f32() > 0.6) {
+            st.prev_tiles = None;
+        }
+        if let Some((_, painted)) = st.doc.relayout_landed() {
             st.mark_all_dirty();
             let n = st.tile_count();
             st.tiles.retain(|&i, _| i < n);
+            let w_pt = st.doc.width_pt();
+            st.tick = st.tick.wrapping_add(1);
+            let now = st.tick;
+            for (idx, t) in painted {
+                let bytes = t.rgba.len();
+                let h_pt = t.height_pt;
+                if let Some(entry) = st.tiles.get_mut(&idx) {
+                    entry.pixels.set(t.width_px, t.height_px, t.rgba);
+                    entry.w_pt = w_pt;
+                    entry.h_pt = h_pt;
+                    entry.bytes = bytes;
+                    entry.last_used = now;
+                    entry.dirty = false;
+                } else {
+                    let pixels = Pixels::new();
+                    pixels.set(t.width_px, t.height_px, t.rgba);
+                    st.tiles.insert(idx, CachedTile { pixels, w_pt, h_pt, bytes, last_used: now, dirty: false });
+                }
+            }
             if let Some((w, s)) = st.next.take()
                 && ((st.doc.width_pt() - w).abs() > 1.0 || (st.doc.scale() - s).abs() > 0.01)
                 && let Some(wake) = self.wake.clone()
             {
-                st.doc.relayout_then(w, s, move || wake());
+                let prepaint = st.visible_prepaint();
+                st.doc.relayout_with_tiles_then(w, s, Some(prepaint), move || wake());
             }
             if !st.doc.relayout_pending() {
                 if let Some(wake) = self.wake.clone() {
@@ -645,7 +736,8 @@ impl HtmlViewState {
             if st.doc.relayout_pending() {
                 st.next = Some((width_pt, scale));
             } else {
-                st.doc.relayout_then(width_pt, scale, move || wake());
+                let prepaint = st.visible_prepaint();
+                st.doc.relayout_with_tiles_then(width_pt, scale, Some(prepaint), move || wake());
             }
             return true;
         }
@@ -891,13 +983,63 @@ pub fn html_body_view<S: 'static>(
                 // only this view (`guard`).
                 let painted = st_view.guard("paint", || {
                     let mut inner = st_view.inner.borrow_mut();
-                    let (_y, h_pt) = inner.tile_geometry(idx);
-                    let w_pt = inner.doc.width_pt();
-                    (h_pt, w_pt, inner.pixels_for_tile(idx))
+                    let (_y, doc_h_pt) = inner.tile_geometry(idx);
+                    let doc_w_pt = inner.doc.width_pt();
+                    let pixels = inner.pixels_for_tile(idx);
+                    // Draw at the tile's own painted size so mid-resize tiles stay crisp and
+                    // unstretched (clipped cleanly by the column) until the new tiles land.
+                    let (w_pt, h_pt) = inner
+                        .tiles
+                        .get(&idx)
+                        .map_or((doc_w_pt, doc_h_pt), |t| (t.w_pt, t.h_pt));
+                    let prev = inner.prev_tiles.as_ref().and_then(|(m, _)| m.get(&idx).cloned());
+                    let rev = inner.reveal_gen;
+                    (h_pt, w_pt, pixels, prev, rev)
                 });
-                let Some((h_pt, w_pt, pixels)) = painted else {
+                let Some((h_pt, w_pt, pixels, prev, rev)) = painted else {
                     return el().w(width_pt).h(TILE_HEIGHT_PT);
                 };
+                if let Some(prev_px) = prev.filter(|_| rev > 0) {
+                    // Crossfade newly loaded images smoothly over the previous placeholder tile
+                    // using a no-bounce 240 ms opacity spring (Reduce Motion keeps opacity fade).
+                    let fade = Transition::opacity()
+                        .springs(SpringPair::new(Spring::new(0.24, 0.0), Spring::new(0.18, 0.0)));
+                    return el()
+                        .w(w_pt)
+                        .h(h_pt)
+                        .animated_changes()
+                        .transition(Transition::none())
+                        .child(
+                            el().key(format!("t{idx}-prev"))
+                                .w(w_pt)
+                                .h(h_pt)
+                                .pixels_fit(&prev_px, SurfaceFit::Fill)
+                                .a11y_hidden(),
+                        )
+                        .child(
+                            el().key(format!("t{idx}-img-{rev}"))
+                                .absolute(0.0, 0.0)
+                                .w(w_pt)
+                                .h(h_pt)
+                                .pixels_fit(&pixels, SurfaceFit::Fill)
+                                .transition(fade)
+                                .a11y_hidden(),
+                        )
+                        .a11y_hidden();
+                }
+                if rev > 0 {
+                    return el()
+                        .w(w_pt)
+                        .h(h_pt)
+                        .child(
+                            el().key(format!("t{idx}-img-{rev}"))
+                                .w(w_pt)
+                                .h(h_pt)
+                                .pixels_fit(&pixels, SurfaceFit::Fill)
+                                .a11y_hidden(),
+                        )
+                        .a11y_hidden();
+                }
                 // The picture of the text; what it says is published by the layer over it.
                 el().w(w_pt)
                     .h(h_pt)
@@ -913,16 +1055,28 @@ pub fn html_body_view<S: 'static>(
     };
     // Rune can't take the document's own accessibility tree as a subtree, so its text, links,
     // headings and pictures are published by invisible labelled elements laid over the tiles
-    // at the rectangles they occupy, in reading order.
+    // at the rectangles they occupy, in reading order. Memoized by the Rc<Vec<A11yNode>> identity
+    // and layout box so scrolling or sibling updates never rebuild hundreds of invisible nodes.
     let nodes = state.accessible();
-    // Keyed for the layout's sake only: no role, so it adds no nameless group to the tree.
-    let layer = col()
-        .key("a11y")
-        .role("none")
-        .absolute(pad_x, pad_y)
-        .w(width_pt)
-        .h(state.height_pt())
-        .children(nodes.iter().enumerate().filter(|(_, n)| n.parent.is_none()).map(|(i, _)| a11y_tree::<S>(&state.key_tag, &nodes, i, on_event, access_mut.clone())));
+    let height_pt = state.height_pt();
+    let a11y_key = (Rc::as_ptr(&nodes) as usize, nodes.len(), &state.key_tag, pad_x.to_bits(), pad_y.to_bits(), width_pt.to_bits(), height_pt.to_bits());
+    let layer = rune::memo("a11y", a11y_key, || {
+        let mut children_of: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+        let mut roots = Vec::new();
+        for (i, n) in nodes.iter().enumerate() {
+            if let Some(p) = n.parent && p < nodes.len() {
+                children_of[p].push(i);
+            } else {
+                roots.push(i);
+            }
+        }
+        col()
+            .role("none")
+            .absolute(pad_x, pad_y)
+            .w(width_pt)
+            .h(height_pt)
+            .children(roots.into_iter().map(|i| a11y_tree::<S>(&state.key_tag, &nodes, &children_of, i, on_event, access_mut.clone())))
+    });
     let (m_ref, m_mut, m_drag, m_key) = (access_mut.clone(), access_mut.clone(), access_mut.clone(), access_mut.clone());
     // As wide as the message was laid out, or narrower when the column is (a window being
     // resized): then it lays out again at its new width, and until that lands what doesn't fit
@@ -933,7 +1087,6 @@ pub fn html_body_view<S: 'static>(
         // Never wider than the column for its tiles' sake (the old layout's, while a new one is
         // on its way): what doesn't fit is cut at the right.
         .min_w(0.0)
-        .max_w(width_pt + pad_x * 2.0)
         .clip_rounded(paper.map_or(0.0, |p| p.radius))
         .focusable(true)
         .no_focus_ring()
@@ -1002,15 +1155,15 @@ pub fn html_body_view<S: 'static>(
 
 /// A piece with what's inside it (a data table's rows, a row's cells, a cell's words), each
 /// placed relative to the one it's in.
-fn a11y_tree<S: 'static>(tag: &str, nodes: &[A11yNode], i: usize, on_event: fn(&mut S, HtmlViewEvent, &mut Tx), access: ViewMut<S>) -> El {
+fn a11y_tree<S: 'static>(tag: &str, nodes: &[A11yNode], children_of: &[Vec<usize>], i: usize, on_event: fn(&mut S, HtmlViewEvent, &mut Tx), access: ViewMut<S>) -> El {
     let n = &nodes[i];
     let origin = n.parent.and_then(|p| nodes.get(p)).map_or([0.0, 0.0], |p| [p.rect[0], p.rect[1]]);
     let e = a11y_node::<S>(tag, i, n, origin, on_event, access.clone());
-    let inside: Vec<usize> = (i + 1..nodes.len()).filter(|&k| nodes[k].parent == Some(i)).collect();
+    let inside = &children_of[i];
     if inside.is_empty() {
         return e;
     }
-    e.children(inside.into_iter().map(|k| a11y_tree::<S>(tag, nodes, k, on_event, access.clone())))
+    e.children(inside.iter().map(|&k| a11y_tree::<S>(tag, nodes, children_of, k, on_event, access.clone())))
 }
 
 /// Whether `url` is on the reader's own stand-in host (inbox.invalid, where "Show all N lines"

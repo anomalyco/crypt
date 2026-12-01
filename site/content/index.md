@@ -25,16 +25,17 @@ Your Google sign-in token stays in your computer's credential store and is used 
 
 Crypt's use and transfer to any other app of information received from Google APIs will adhere to the Google API Services User Data Policy (https://developers.google.com/terms/api-services-user-data-policy), including the Limited Use requirements.
 
-## Download
+## Download the Mac beta
 
-- macOS, Apple silicon: https://anoma.ly/release/crypt/desktop/stable/macos-arm64-dmg
-- macOS, Intel: https://anoma.ly/release/crypt/desktop/stable/macos-x64-dmg
-- Windows x64: https://anoma.ly/release/crypt/desktop/stable/windows-x64-setup
-- Linux x64 (AppImage): https://anoma.ly/release/crypt/desktop/stable/linux-x64-appimage
-- Linux arm64 (AppImage): https://anoma.ly/release/crypt/desktop/stable/linux-arm64-appimage
-- Linux install script (run with Bash): https://anoma.ly/release/crypt/desktop/stable/linux-install
+- macOS, Apple silicon: https://anoma.ly/release/crypt/desktop/%VITE_MAC_CHANNEL%/macos-arm64-dmg
+- macOS, Intel: https://anoma.ly/release/crypt/desktop/%VITE_MAC_CHANNEL%/macos-x64-dmg
 
-The first release isn't out yet; these links start working when it ships.
+### Dev builds
+
+- Windows x64: https://anoma.ly/release/crypt/desktop/dev/windows-x64-setup
+- Linux x64 (AppImage): https://anoma.ly/release/crypt/desktop/dev/linux-x64-appimage
+- Linux arm64 (AppImage): https://anoma.ly/release/crypt/desktop/dev/linux-arm64-appimage
+- Linux install script (run with `CRYPT_CHANNEL=dev bash install-crypt.sh`): https://anoma.ly/release/crypt/desktop/dev/linux-install
 
 ## Policies
 

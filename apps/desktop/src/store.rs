@@ -51,9 +51,6 @@ pub struct Frame {
     /// open by itself again.
     #[serde(default)]
     pub welcomed: bool,
-    /// Accounts whose long download of older mail has been announced (once each).
-    #[serde(default)]
-    pub announced: Vec<String>,
     /// The sidebar's labels: opened, all shown, lately gone to.
     #[serde(default)]
     pub labels: crate::mail::LabelFold,
@@ -71,6 +68,9 @@ pub struct Frame {
     /// The person said yes once to OpenCode's agent unsubscribing (`mail::unsub`).
     #[serde(default)]
     pub agent_unsubscribe: bool,
+    /// The first minutes' coach was finished or skipped: it doesn't show again.
+    #[serde(default)]
+    pub coached: bool,
 }
 
 enum Write {

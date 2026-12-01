@@ -8,20 +8,20 @@ use super::Tier;
 
 /// Commands that only read.
 const READ: &[&str] = &[
-    "People", "Mesh", "OpenCodeStatus", "LabelImpact", "Discover", "DiscoverAccount", "ListGoogleClients", "SignInClients", "CheckGoogleClient", "Invitation", "CheckStep", "Unreadable", "Snoozes", "ImageSenders", "GetDraft",
+    "Files", "FollowUps", "Quiet", "Rules", "DryRunRule", "ScreenedSenders", "SenderGroups", "ProviderFacts", "People", "Mesh", "OpenCodeStatus", "LabelImpact", "Discover", "DiscoverAccount", "ListGoogleClients", "SignInClients", "CheckGoogleClient", "Invitation", "CheckStep", "Unreadable", "Snoozes", "ImageSenders", "GetDraft",
     "ListDrafts", "Attachment", "DraftRows", "Outgoing", "ListOutgoing", "MailReceipt", "MailSummary", "BulkParts", "SentCounts", "Directory", "View", "StackPreview", "Search", "SearchMail", "SearchServer", "Locate", "Reader", "ListChanges",
     "FindInConversation", "Summaries", "MonthCounts", "ReaderTail", "ReaderEarlier", "ReaderWithBodies", "Hydrate", "RichBody", "Body", "NewMail", "Probe", "Open",
 ];
 
 /// Changes undo takes back, drafts, and what only steers this Mac's own work.
 const ORGANIZE: &[&str] = &[
-    "RenameAccount", "BeginDraft", "PutDraft", "SetOpenCodeModel", "ContinueDraft", "AttachBytes", "AttachPart", "RemoveAttachment", "ReorderAttachments", "CreateLabel", "RenameLabel", "UndoLabel", "DismissRepair", "RefreshIdentities",
-    "SetDefaultFrom", "RetryUnreadable", "Snooze", "Unsnooze", "CancelSend", "AllowImages", "ForbidImages", "SaveDraftParts", "UndoDiscardDraft", "SaveDraft", "CancelAttachment", "DiscardDraft", "UndoSend", "DiscardHeldSend", "SubmitMail",
-    "UndoMail", "SubmitMailAll", "SubmitMailKeys", "Sync", "CheckNow", "CheckNew", "FlushDraft", "ResolveDraft", "Act", "Undo", "CloseReader", "CloseReaderFor", "VisibleScope", "SetForeground", "SyncPages",
+    "FollowUp", "Unfollow", "Mute", "BeginDraft", "PutDraft", "ContinueDraft", "AttachBytes", "AttachPart", "RemoveAttachment", "ReorderAttachments", "CreateLabel", "RenameLabel", "UndoLabel", "DismissRepair", "RefreshIdentities",
+    "RetryUnreadable", "Snooze", "Unsnooze", "CancelSend", "SaveDraftParts", "UndoDiscardDraft", "SaveDraft", "CancelAttachment", "DiscardDraft", "UndoSend", "DiscardHeldSend", "SubmitMail",
+    "UndoMail", "SubmitMailAll", "SubmitMailKeys", "Sync", "CheckNow", "CheckNew", "FlushDraft", "ResolveDraft", "Act", "Undo", "CloseReader", "CloseReaderFor", "VisibleScope", "RowsInView", "SetForeground", "SyncPages",
 ];
 
 /// What leaves this Mac as mail: a send, a test send, an unsubscribe, an answer to an invitation.
-const SEND: &[&str] = &["RunSendCheck", "BeginSendCheck", "ConfirmSendCheck", "DriveOutgoing", "RetrySend", "Unsubscribe", "RespondInvitation", "SendAnyway", "SendLater", "Reschedule", "SendDraft", "LaterNow"];
+const SEND: &[&str] = &["DriveOutgoing", "RetrySend", "Unsubscribe", "RespondInvitation", "SendAnyway", "SendLater", "Reschedule", "SendDraft", "LaterNow"];
 
 /// The tier an engine command needs, by its variant's name. Everything not listed above (the
 /// setup, files on this Mac, what can't be undone, and anything new) is Manage.
@@ -51,17 +51,18 @@ pub(crate) fn variant(command: &Value) -> Option<&str> {
 /// agent may do, confirming another Mac's pairing code (the person compares it on both Macs),
 /// stopping the service, and everything not listed.
 pub(crate) fn route_tier(method: &str, path: &str) -> Option<Tier> {
-    let path = path.split('?').next().unwrap_or(path);
+    if !path.starts_with("/api/") || path.contains(['?', '#', '%', '\\']) || path.split('/').any(|component| matches!(component, "." | "..")) {
+        return None;
+    }
     let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     let one = |s: &str| !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'@' | b':'));
     match (method, parts.as_slice()) {
         ("GET", ["api", "info" | "remote" | "devices" | "hosts" | "mesh"]) | ("GET", ["api", "mesh", "reach"]) => Some(Tier::Read),
-        ("PUT", ["api", "remote" | "hosts"]) | ("POST", ["api", "pair"]) => Some(Tier::Manage),
+        ("PUT", ["api", "remote" | "hosts"]) => Some(Tier::Manage),
         // A pairing's code and invitation are the person's, compared on both Macs, never an agent's.
-        ("GET", ["api", "mesh", "offers"]) => Some(Tier::Manage),
+        ("GET", ["api", "mesh", "offers"]) => Some(Tier::Read),
         ("GET", ["api", "mesh", "pairings", id]) if one(id) => Some(Tier::Manage),
         ("DELETE", ["api", "devices", id]) if one(id) => Some(Tier::Manage),
-        ("POST", ["api", "mesh", "invite"]) | ("POST", ["api", "mesh", "join"]) | ("POST", ["api", "mesh", "join", "preview"]) => Some(Tier::Manage),
         ("PUT", ["api", "mesh", "name" | "reach" | "offering" | "offer"]) => Some(Tier::Manage),
         ("DELETE", ["api", "mesh", "servers", id]) if one(id) => Some(Tier::Manage),
         ("PUT", ["api", "mesh", "accounts", id, "prefer"]) if one(id) => Some(Tier::Manage),
@@ -92,4 +93,9 @@ pub(crate) fn scrub(value: &mut Value) {
         Value::Array(items) => items.iter_mut().for_each(scrub),
         _ => {}
     }
+}
+
+/// Destructive setup changes and discards require explicit caller intent on both APIs.
+pub(super) fn requires_confirmation(name: &str) -> bool {
+    matches!(name, "Remove" | "RemoveGoogleClient" | "DeleteLabel" | "DeleteRule" | "RunRule" | "DisconnectOpenCode" | "KeepOldGrant" | "RemoveAttachment" | "CleanDrafts" | "DiscardDraft" | "DiscardHeldSend" | "RevokeOldGrant" | "TrashMessages")
 }

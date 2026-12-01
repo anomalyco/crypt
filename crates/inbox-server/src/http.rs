@@ -103,6 +103,7 @@ pub fn router(served: Arc<Served>) -> Router {
         .route("/api/files", post(files_post))
         .route("/api/files/{id}", get(files_get))
         .route("/login", get(login_form).post(login_post))
+        .route("/auth/setup/{code}", get(setup).post(setup))
         .route("/auth/login", get(login_form).post(login_post))
         .route("/auth/logout", post(logout))
         .route("/auth/connect/{code}", get(connect_form).post(connect_post))
@@ -124,6 +125,11 @@ async fn outer(State(served): State<Arc<Served>>, mut request: Request, next: Ne
     let Some(host) = served.guard.host(place.via, request.headers(), request.uri()) else {
         return answered(empty(StatusCode::MISDIRECTED_REQUEST));
     };
+    // A proxy must identify its public name and attest TLS before authentication or any
+    // command body (including WebSocket upgrade). Never use a client-supplied IP as proof.
+    if !served.guard.credential_transport(&host, request.headers()) {
+        return answered(error(StatusCode::FORBIDDEN, "Remote access requires HTTPS on an allowed host."));
+    }
     if over_limit(request.method(), request.uri().path(), request.headers()) {
         return answered(empty(StatusCode::PAYLOAD_TOO_LARGE));
     }
@@ -408,10 +414,13 @@ struct PairAnswer {
 /// A one-use code another device signs in with, linked at this service's addresses. Not for a
 /// browser's session on loopback, whose cookie another program here can be sent: it lasts a day, and
 /// must not become one that lasts longer, elsewhere.
-async fn pair(State(served): State<Arc<Served>>, method: Method, headers: HeaderMap, Extension(at): Extension<Arrival>) -> Response {
+async fn pair(State(served): State<Arc<Served>>, method: Method, headers: HeaderMap, Extension(at): Extension<Arrival>, uri: Uri) -> Response {
     // Before the asker is checked: a code asked for as its device is signed out rests on it.
+    let setup = uri.query() == Some("setup=1");
     let now = served.auth.basis();
     let basis = match allow(&served, &method, &headers, &at).await {
+        Ok(Principal::Local) if setup => now,
+        Ok(_) if setup => return empty(StatusCode::FORBIDDEN),
         Ok(Principal::Device(id)) => match served.auth.kind(&id) {
             Some(SessionKind::RemoteCookie | SessionKind::Token) => now.asked_by(id),
             Some(SessionKind::LoopbackCookie) => return error(StatusCode::FORBIDDEN, "A page opened on this computer can't add a device: use Crypt's window."),
@@ -422,7 +431,7 @@ async fn pair(State(served): State<Arc<Served>>, method: Method, headers: Header
         Ok(Principal::Peer(_)) => return error(StatusCode::UNAUTHORIZED, "unauthorized"),
         Err(response) => return response,
     };
-    let code = served.pairing.issue(Instant::now(), basis);
+    let code = served.pairing.issue(Instant::now(), basis, setup);
     let watching = served.remote.status();
     let status: tunnel::Status = watching.borrow().clone();
     let tunnel = match status {
@@ -1094,6 +1103,32 @@ fn signed_in(served: &Served, headers: &HeaderMap, at: &Arrival, session: &auth:
     response
 }
 
+/// Only the browser specifically invited by the installer can choose the service password.
+async fn setup(State(served): State<Arc<Served>>, Path(code): Path<String>, method: Method, headers: HeaderMap, Extension(at): Extension<Arrival>, body: Body) -> Response {
+    if !crate::pairing::well_formed(&code) { return empty(StatusCode::NOT_FOUND); }
+    let digest = crate::pairing::setup_digest(&code);
+    let id = match allow(&served, &method, &headers, &at).await {
+        Ok(Principal::Device(id)) => id,
+        Ok(_) => return empty(StatusCode::FORBIDDEN),
+        Err(response) => return response,
+    };
+    if method == Method::GET {
+        return if served.auth.devices().iter().any(|d| d.id == id && d.setup.as_deref() == Some(&digest)) { web::setup_page(false) } else { empty(StatusCode::FORBIDDEN) };
+    }
+    if !same_site(&served, &headers, &at.host) { return empty(StatusCode::FORBIDDEN); }
+    let bytes = match read(body, SIGN_IN_LIMIT, SIGN_IN_WAIT).await {
+        Ok(bytes) => bytes,
+        Err(response) => return response,
+    };
+    let password = form_login(&bytes).password;
+    if !(16..=256).contains(&password.len()) || password.chars().any(char::is_control) { return web::setup_page(true); }
+    match served.auth.setup_password(&id, &digest, password) {
+        Ok(true) => { served.pairing.clear(); served.mesh.own_devices_gone(); redirect("/login") }
+        Ok(false) => empty(StatusCode::FORBIDDEN),
+        Err(_) => not_saved(),
+    }
+}
+
 /// Ends this device's session, and those of the devices it paired, and clears its cookie. A browser goes back to the sign-in page;
 /// anything else is a 204.
 async fn logout(State(served): State<Arc<Served>>, method: Method, headers: HeaderMap, Extension(at): Extension<Arrival>) -> Response {
@@ -1197,7 +1232,11 @@ async fn connect_post(
             if let Some(key) = key {
                 let _here_alone = served.mesh.add_device(&session.device.name, key);
             }
-            signed_in(&served, &headers, &at, &session)
+            let mut response = signed_in(&served, &headers, &at, &session);
+            if session.device.setup.is_some() && let Ok(url) = HeaderValue::from_str(&format!("/auth/setup/{code}")) {
+                response.headers_mut().insert(header::LOCATION, url);
+            }
+            response
         }
         // The password changed, or the device that asked for the code was signed out.
         Ok(None) => gone(),

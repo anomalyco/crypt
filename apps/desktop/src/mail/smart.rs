@@ -89,7 +89,18 @@ pub fn of_message(mail: &Mail, m: &ReaderMessage) -> Option<Glance> {
     let body = mail.html_body(&m.header.id);
     let html: Option<&[u8]> = body.map(|b| b.full.as_deref().unwrap_or(&b.html));
     let from = m.header.from.address.as_deref();
-    let at = stamp(&[subject.as_bytes(), text.as_bytes(), html.unwrap_or(b"-"), from.unwrap_or("").as_bytes(), m.authenticated_domain.as_deref().unwrap_or("").as_bytes()]);
+    // `Arc<Body>` is immutable once constructed: its pointer and byte length uniquely identify its
+    // HTML without hashing hundreds of kilobytes byte-by-byte on every call.
+    let body_sig: [u8; 16] = match body {
+        Some(b) => {
+            let mut buf = [0u8; 16];
+            buf[..8].copy_from_slice(&(std::sync::Arc::as_ptr(b) as u64).to_le_bytes());
+            buf[8..].copy_from_slice(&(html.map_or(0, <[u8]>::len) as u64).to_le_bytes());
+            buf
+        }
+        None => [0u8; 16],
+    };
+    let at = stamp(&[subject.as_bytes(), text.as_bytes(), &body_sig, from.unwrap_or("").as_bytes(), m.authenticated_domain.as_deref().unwrap_or("").as_bytes()]);
     MESSAGES.with(|map| {
         kept(map, &m.header.id, at, || {
             let html = html.map(String::from_utf8_lossy);

@@ -1,14 +1,15 @@
-//! Settings › OpenCode: the server new mail is read by, in the Accounts pattern (a name, a line
-//! of state, one action), with the one sentence that says what goes to it. Off until Connect;
-//! another server's address and password are typed here when this Mac's OpenCode isn't running.
+//! Settings › Advanced › OpenCode: the server new mail is read by, in the Accounts pattern (a name,
+//! one action), with the one sentence that says what goes to it and, connected, the model new mail
+//! is sorted with as one menu. Off until Connect; another server's address and password are typed
+//! here when this Mac's OpenCode isn't running.
 
 use rune::{Anim, El, Tx, col, row, text};
 use rune_kit::Kit;
 
-use super::settings::{choice, setting};
+use super::settings::setting;
 use crate::host::Host;
 use crate::mail::{Event, Mail};
-use crate::theme::{self, ty, weight};
+use crate::theme::{self, ty};
 use crate::words as w;
 
 /// A quiet text button (strong fills it), as the sheet's own.
@@ -51,6 +52,49 @@ fn button<S: Host>(
     }
     k.interactive(b)
         .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(event.clone(), tx))
+}
+
+/// The model new mail is sorted with, on a menu of the ones the server offers (named, the one in
+/// use checked); its name alone where there's no other to choose.
+fn models<S: Host>(k: &Kit, status: &inbox_api::OpenCode, model: &str) -> El {
+    let i = theme::ink(k.dark);
+    if status.models.len() < 2 {
+        return text(model.to_owned()).key("opencode-model").font(ty::UI).color(i.text).truncate();
+    }
+    let current = status.model.as_ref().map(|m| (m.provider.clone(), m.id.clone()));
+    let items: Vec<(String, String, String, bool)> = status.models.iter().map(|m| (m.provider.clone(), m.id.clone(), m.name.clone(), current.as_ref() == Some(&(m.provider.clone(), m.id.clone())))).collect();
+    let b = row()
+        .key("opencode-model")
+        .role("button")
+        .label(w::opencode_sorting(model))
+        .w(220.0)
+        .h(32.0)
+        .px(10.0)
+        .gap(8.0)
+        .center_y()
+        .justify_between()
+        .radius(8.0)
+        .border(1.0, i.rule)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, i.accent)
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+        .cursor(rune::Cursor::Pointer)
+        .child(text(model.to_owned()).font(ty::CONTROL).color(i.text).truncate().shrink().min_w(0.0).a11y_hidden())
+        .child(rune::icon(&crate::icons::CHEVRON_DOWN, 12.0).color(i.muted).a11y_hidden())
+        .on_press_tx(move |_s: &mut S, tx: &mut Tx| {
+            use rune::{PopupItem, PopupMenu};
+            let mut menu = PopupMenu::new();
+            for (n, (_, _, name, on)) in items.iter().enumerate() {
+                menu = menu.item(PopupItem::new(n.to_string(), name.as_str()).checked(*on));
+            }
+            let items = items.clone();
+            tx.popup_menu(menu, "opencode-model", move |s: &mut S, picked, tx| {
+                if let Some((provider, id, _, _)) = picked.and_then(|p| p.parse::<usize>().ok()).and_then(|n| items.get(n)) {
+                    s.send(Event::OpenCodeModel { provider: provider.clone(), id: id.clone() }, tx);
+                }
+            });
+        });
+    k.interactive(b)
 }
 
 /// A field in the box Settings' own fields have (a signature's, the add account form's), so it
@@ -133,91 +177,34 @@ pub fn section<S: Host>(k: &Kit, mail: &Mail) -> El {
         row()
             .key("opencode-row")
             .w_full()
-            .h(48.0)
+            .min_h(52.0)
             .px(24.0)
             .gap(16.0)
             .center_y()
             .justify_between()
-            .child(text(w::OPENCODE).font(ty::CONTROL).color(i.text))
+            .child(col().grow(1.0).min_w(0.0).gap(1.0).child(text(w::OPENCODE).font(ty::CONTROL).color(i.text)).child(text(match (status.on, status.address.as_deref()) {
+                (true, Some(a)) => w::fill("Connected to {server}", &[("server", a)]),
+                (true, None) => "Connected".to_owned(),
+                (false, _) => "Not connected".to_owned(),
+            }).key("opencode-state-line").font(ty::META).color(i.muted).truncate()))
             .children(action),
     );
-    // What leaves this Mac, said the same way whether it is on or off.
-    c = c.child(note(
-        k,
-        "opencode-sends",
-        w::OPENCODE_SENDS.to_owned(),
-        false,
-    ));
-    c = c.child(note(k, "opencode-asks", w::OPENCODE_ASKS.to_owned(), false));
-    c = c.child(note(k, "opencode-drafts", w::OPENCODE_DRAFTS.to_owned(), false));
+    // What leaves this Mac while it's connected, in one sentence, on or off.
+    c = c.child(note(k, "opencode-sends", w::OPENCODE_GOES.to_owned(), false));
     if status.on {
-        // What it is doing now: the model, or the free tier's end in its place.
+        // The free tier's end, while it waits for it.
         let now = mail.clock().now_ms;
-        let line = match status.resumes_at_ms.filter(|t| *t > now) {
-            Some(until) => Some(note(
-                k,
-                "opencode-state",
-                w::opencode_limit(&mail.clock().time(until)),
-                false,
-            )),
-            None => (!model.is_empty())
-                .then(|| note(k, "opencode-state", w::opencode_sorting(&model), false)),
-        };
-        c = c.children(line);
+        if let Some(until) = status.resumes_at_ms.filter(|t| *t > now) {
+            c = c.child(note(k, "opencode-state", w::opencode_limit(&mail.clock().time(until)), false));
+        }
         // Its registration or its answers are gone: said while it is on too, since nothing is
         // being sorted then.
         if status.absent {
-            c = c.child(note(
-                k,
-                "opencode-absent",
-                w::OPENCODE_NOT_RUNNING.to_owned(),
-                false,
-            ));
+            c = c.child(note(k, "opencode-absent", w::OPENCODE_NOT_RUNNING.to_owned(), false));
         }
-        if let Some(address) = status.address.clone() {
-            c = c.child(note(k, "opencode-server", address, false));
-        }
-        // The models the server offers, by name, the one in use in stronger text (as a tab is);
-        // the line above names it.
-        if status.models.len() > 1 && !model.is_empty() {
-            let current = status
-                .model
-                .as_ref()
-                .map(|m| (m.provider.as_str(), m.id.as_str()));
-            let n = status.models.len();
-            let mut group = col()
-                .key("opencode-models")
-                .w_full()
-                .px(12.0)
-                .role("radiogroup")
-                .label(w::opencode_sorting(&model))
-                .focus_group();
-            for (at, m) in status.models.iter().enumerate() {
-                let on = current == Some((m.provider.as_str(), m.id.as_str()));
-                group = group.child(
-                    choice::<S>(
-                        k,
-                        format!("opencode-model-{}", m.id),
-                        m.name.clone(),
-                        on,
-                        (at, n),
-                        Event::OpenCodeModel {
-                            provider: m.provider.clone(),
-                            id: m.id.clone(),
-                        },
-                    )
-                    .w_full()
-                    .justify_start()
-                    .px(12.0)
-                    .child(
-                        text(m.name.clone())
-                            .font(if on { weight(ty::UI, 510.0) } else { ty::UI })
-                            .color(i.text)
-                            .a11y_hidden(),
-                    ),
-                );
-            }
-            c = c.child(group);
+        // The model new mail is sorted with, as one menu of the server's models.
+        if !model.is_empty() {
+            c = c.child(setting(k, "opencode-model-row", w::OPENCODE_SORTS_WITH, models::<S>(k, &status, &model)));
         }
         return c;
     }

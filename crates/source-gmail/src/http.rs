@@ -14,6 +14,8 @@ use std::{
 };
 use tokio::sync::{Mutex, Semaphore, watch};
 use zeroize::Zeroizing;
+tokio::task_local! {pub static INVENTORY_READ: Arc<dyn inbox_source::download::Download>;}
+tokio::task_local! {pub static HISTORY: Arc<inbox_source::download::Progress>;}
 pub const QUOTA_WINDOW: Duration = Duration::from_millis(1020);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
@@ -72,13 +74,12 @@ struct Budget {
     used: std::collections::VecDeque<(Instant, u32)>,
     ceiling: u32,
     recovery: Instant,
-    // Time at which minute allowance is full again. A 300-unit bucket at 95/s
-    // can admit at most 300 + 60*95 = 6,000 units in any rolling minute.
+    // Even including a demand-read loan: 420 burst units + 60*93 = 6,000 per minute.
     full_at: Instant,
     blocked: Instant,
 }
 fn refill(units: u32) -> Duration {
-    Duration::from_nanos((u64::from(units) * 1_000_000_000).div_ceil(95))
+    Duration::from_nanos((u64::from(units) * 1_000_000_000).div_ceil(inbox_source::download::GMAIL_UNIT_REFILL))
 }
 pub const CREDIT_CAPACITY: u32 = 300;
 /// Units of the minute's credit background work never takes, so an open (60), Check now (2)
@@ -107,6 +108,7 @@ impl Budget {
         let now = Instant::now();
         let window = QUOTA_WINDOW; // guard dispatch jitter at the rolling-second boundary
         if self.blocked > now {
+            let _observed = HISTORY.try_with(|p| p.slowdown(self.blocked));
             let left = self.blocked - now;
             if left > Duration::from_secs(30) {
                 return Err(Error::RetryAfter(left.as_secs() + 1));
@@ -123,7 +125,7 @@ impl Budget {
         // Background keeps to the per-second ceiling; first-class work may burst past it.
         let max = (if low || self.ceiling < 100 { self.ceiling } else { self.ceiling + BURST }).max(cost);
         let sum: u32 = self.used.iter().map(|(_, n)| n).sum();
-        // The minute's credit (300 units, refilled at 95 a second): background may not take
+        // The minute's credit (300 units, refilled at 93 a second): background may not take
         // the last RESERVE units of it.
         let demand = DEMAND_READ.try_with(|v| *v).unwrap_or(false);
         let capacity = refill(if low {
@@ -397,6 +399,8 @@ async fn slot(next: &Mutex<Instant>, cost: u32, rate: u32) {
         *n = at + Duration::from_micros(u64::from(cost) * 1_000_000 / u64::from(rate));
         at
     };
+    let progress = HISTORY.try_with(Clone::clone).ok();
+    let _wait = progress.as_ref().map(|p| p.waiting(inbox_source::download::Wait::Budget));
     tokio::time::sleep_until(at.into()).await;
 }
 static PROJECT: OnceLock<Mutex<Instant>> = OnceLock::new();
@@ -618,7 +622,8 @@ impl Api {
         self.wake();
         loop {
             self.live()?;
-            let deadline = {
+            let (deadline, reason) = {
+                use inbox_source::download::Wait;
                 let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
                 // Oldest within a lane. Give a waiting freshness check the next turn after four
                 // interactive grants; an endless sequence of opens must not conceal new mail.
@@ -681,8 +686,10 @@ impl Api {
                 // Prefetch and backfill are "low": they leave the reserve alone and keep to the
                 // per-second ceiling. Opens, Check now and new mail (Fresh) are first-class.
                 let low = rank >= Priority::Prefetch as u8;
-                if first != Some(id) || q.active >= if low { 4 } else { 6 } {
-                    None
+                let parallel = if rank == Priority::Backfill as u8 { 1 } else if low { 4 } else { 6 };
+                if first != Some(id) || q.active >= parallel {
+                    let foreground = first.and_then(|i| q.tickets.get(&i)).is_some_and(|(l, _, _)| l.rank() < rank);
+                    (None, if foreground { Wait::Foreground } else { Wait::Budget })
                 } else {
                     let wait = self
                         .budget
@@ -702,9 +709,11 @@ impl Api {
                         self.wake();
                         return Ok(ticket);
                     }
-                    wait
+                    (wait, Wait::Budget)
                 }
             };
+            let progress = HISTORY.try_with(Clone::clone).ok();
+            let _wait = progress.as_ref().map(|p| p.waiting(reason));
             if let Some(at) = deadline {
                 // Expiry can elect a different waiter. Notify every ticket, not just the old leader.
                 tokio::select! {_=wake.changed()=>(),_=tokio::time::sleep_until(at.into())=>self.wake()}
@@ -1079,9 +1088,11 @@ impl Api {
             slot(
                 PROJECT.get_or_init(|| Mutex::new(Instant::now())),
                 cost,
-                15000,
+                inbox_source::download::GMAIL_PROJECT_UNITS_PER_SECOND,
             )
             .await;
+            let download = INVENTORY_READ.try_with(Clone::clone).ok();
+            if let Some(d) = &download { d.wait(0).await; }
             let _permit = self.admit(cost).await?;
             self.live()?;
             if body.is_some() || delete {
@@ -1106,6 +1117,7 @@ impl Api {
                     .body(b.to_string()),
                 None => self.client.get(url.clone()),
             };
+            let started = Instant::now();
             let r = request
                 .query(query)
                 .bearer_auth(token.as_str())
@@ -1127,6 +1139,7 @@ impl Api {
                 }
                 other => other?,
             };
+            if let Some(d) = &download { d.response(started.elapsed()); }
             let status = r.status();
             if status.is_success() {
                 trace(
@@ -1144,6 +1157,7 @@ impl Api {
                     }
                     other => other?,
                 };
+                if let Some(d) = &download { d.wait(raw.len()).await; }
                 // An empty answer: DELETE and messages.batchModify (204) answer nothing (null).
                 // Round 12 (real Gmail, the send check's messages.list): a read asked for some
                 // fields (a partial response) answers nothing when none of them is there, so it
@@ -1241,7 +1255,10 @@ impl Api {
                 return Err(Error::InvalidCheckpoint);
             }
             if rate {
-                let delay = hint.unwrap_or(1 << tries).max(1);
+                if let Some(d) = &download { d.throttled(); }
+                let delay = hint.unwrap_or_else(|| if idempotent {
+                    inbox_source::download::retry_delay(tries).as_secs_f64().ceil() as u64
+                } else { 1 << tries }).max(1);
                 let until = Instant::now()
                     .checked_add(Duration::from_secs(delay))
                     .ok_or(Error::Limit)?;

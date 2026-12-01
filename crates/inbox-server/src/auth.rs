@@ -74,6 +74,7 @@ pub struct Basis {
     by: Option<DeviceId>,
     /// The password was given for it.
     password: bool,
+    pub(crate) setup: Option<String>,
 }
 
 impl Basis {
@@ -114,6 +115,9 @@ pub struct Device {
     /// It signed in by its key, paired by another Mac: only the others' list vouches for it here.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub by_key: bool,
+    /// Digest of the installer link redeemed by this browser. A loopback cookie alone is insufficient.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) setup: Option<String>,
 }
 
 /// A device's id: 16 lowercase hex characters. One with a key has the id its key derives (the list's
@@ -244,6 +248,24 @@ impl Auth {
         Ok(password)
     }
 
+    /// A locally paired first browser may set a password without learning the existing one.
+    /// Check its grant and commit under the same lock: revocation wins over a stale session.
+    pub(crate) fn setup_password(&self, id: &str, digest: &str, password: String) -> io::Result<bool> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.file.devices.iter().any(|d| d.id == id && d.setup.as_deref() == Some(digest) && d.expires_s > now_ms() / 1000) {
+            return Ok(false);
+        }
+        let mut next = state.file.clone();
+        next.password = password;
+        next.salt = new_salt(&self.rng)?;
+        next.devices.clear();
+        self.save(&next)?;
+        state.file = next;
+        state.generation += 1;
+        state.unsaved = false;
+        Ok(true)
+    }
+
     /// Whether remote access (OpenTunnel) is on.
     pub fn remote(&self) -> bool {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -304,7 +326,7 @@ impl Auth {
     pub fn check_password(&self, user: &str, pass: &str) -> Option<Basis> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let expected_pass = hmac::sign(&self.secret, state.file.password.as_bytes());
-        let basis = Basis { generation: state.generation, by: None, password: true };
+        let basis = Basis { generation: state.generation, by: None, password: true, setup: None };
         drop(state);
         let expected_user = hmac::sign(&self.secret, crate::USERNAME.as_bytes());
         let pass_ok = hmac::verify(&self.secret, pass.as_bytes(), expected_pass.as_ref()).is_ok();
@@ -315,7 +337,7 @@ impl Auth {
     /// What a session asked for now would rest on: the password in use.
     pub fn basis(&self) -> Basis {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        Basis { generation: state.generation, by: None, password: false }
+        Basis { generation: state.generation, by: None, password: false, setup: None }
     }
 
     /// Whether the password is still the one of this basis, and a device still signed in. Nothing
@@ -403,7 +425,7 @@ impl Auth {
             Some((id, key)) => (id.clone(), Some(key.to_owned())),
             None => (random_hex(&self.rng)?, None),
         };
-        let device = Device { id, name: clean_name(device_name), created_ms: now, seen_ms: now, expires_s, kind, by: basis.by.clone(), key, password: basis.password, by_key: false };
+        let device = Device { id, name: clean_name(device_name), created_ms: now, seen_ms: now, expires_s, kind, by: basis.by.clone(), key, password: basis.password, by_key: false, setup: basis.setup.clone().filter(|_| kind != SessionKind::Token) };
         let signed = format!("{}.{expires_s}", device.id);
         let token = format!("{signed}.{}", sign(&session_key(&file), &signed));
         file.devices.push(device.clone());
@@ -478,7 +500,7 @@ impl Auth {
                 if file.devices.len() >= DEVICES {
                     return Ok(None);
                 }
-                let made = Device { id: device.clone(), name: clean_name(name), created_ms: now, seen_ms: now, expires_s, kind: SessionKind::Token, by: None, key: Some(key.to_owned()), password: false, by_key: true };
+                let made = Device { id: device.clone(), name: clean_name(name), created_ms: now, seen_ms: now, expires_s, kind: SessionKind::Token, by: None, key: Some(key.to_owned()), password: false, by_key: true, setup: None };
                 file.devices.push(made.clone());
                 made
             }
@@ -714,7 +736,7 @@ const HOSTS: usize = 32;
 
 /// A host name as it is kept, lowercase; None for anything else: a port, an address, a name of this
 /// computer's own (a page on loopback must not become an allowed host).
-fn host_name(text: &str) -> Option<String> {
+pub fn host_name(text: &str) -> Option<String> {
     let name = text.trim().to_ascii_lowercase();
     let labels: Vec<&str> = name.split('.').collect();
     let label = |l: &&str| !l.is_empty() && l.len() <= 63 && !l.starts_with('-') && !l.ends_with('-') && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
@@ -768,7 +790,7 @@ fn random_hex(rng: &SystemRandom) -> io::Result<String> {
 }
 
 /// Lowercase hex, two characters a byte.
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes {

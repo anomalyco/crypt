@@ -7,7 +7,7 @@ use inbox_core::{MailScope, PresetId};
 use inbox_api::{Fault, Key, Row};
 use rune::TextEdit;
 
-use crate::accounts::{Field, Kind, Status};
+use crate::accounts::{Field, Kind, Status, Step};
 use crate::app::App;
 use crate::mail::{Event, Item};
 
@@ -47,7 +47,8 @@ fn google(s: &mut App, status: Status) {
     s.step(Event::AddAccount);
     let f = &mut s.accounts.form;
     f.kind = Kind::Google;
-    f.name = TextEdit::new("Personal");
+    f.step = Step::Google;
+    f.address = TextEdit::new("jordan@example.com");
     f.status = status;
     // As on a computer with a sign-in configuration.
     s.accounts.google_ready = true;
@@ -58,12 +59,12 @@ fn form(s: &mut App, status: Status) {
     s.step(Event::OpenSettings);
     s.step(Event::AddAccount);
     let f = &mut s.accounts.form;
-    f.name = TextEdit::new("Test");
+    f.kind = Kind::Imap;
+    f.step = Step::Password;
     f.address = TextEdit::new("test@example.com");
     f.server = TextEdit::new("imap.example.com");
     f.username = TextEdit::new("test@example.com");
     f.password = TextEdit::new("not-a-password").secure();
-    f.name.focused = false;
     f.status = status;
 }
 
@@ -487,7 +488,6 @@ pub const SCENES: &[Scene] = &[
         s.step(Event::AddAccount);
     }),
     ("add-account-testing", |s| form(s, Status::Testing)),
-    ("add-account-tested", |s| form(s, Status::Tested)),
     ("add-account-missing", |s| {
         form(s, Status::Incomplete(Field::Server, "Fill in the server."));
         s.accounts.form.server = TextEdit::new("");

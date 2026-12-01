@@ -1,13 +1,11 @@
-//! Settings › Accounts and the add account form. Each account on one row: its mark, name,
-//! address and kind, and where its mail stands in plain words, with Sync now (Sign in again
-//! when it needs it) and Remove (which grows into its confirm in place, the row tinted a dim
-//! red). The address and the state share the line under the name when both fit; when they
-//! don't, the state takes a line of its own under the address, which never gives way to it.
-//! With only the demo mail there's one line and Add account. The form asks which kind:
-//! an IMAP server's details, with the port and username filled in as it can and a test before
-//! adding; or Google, one button that signs in in the browser, a quiet wait, and a field to
-//! paste into only when the browser can't hand the sign-in back. What went wrong is one
-//! sentence beside the buttons.
+//! Settings › Accounts and the add account form. Each account on one row: its provider's mark,
+//! its address and one line of how it stands (or what's wrong, in red, with the one action that
+//! fixes it); the row opens the account's own page, with its name, what it signs in with, its
+//! folders, the addresses it sends from, Check for new mail and Remove (which grows into its
+//! confirm in place). With only the demo mail there's one line and Add account. The form takes the address, then the
+//! easiest way that works for it: the provider's sign-in in the browser, or a password, tested as
+//! the account is added; any other way is a link under the one button, and a way that fails lists
+//! the rest. Each step has one sentence at most, and what went wrong is one sentence.
 
 use inbox_api::{Account, BackfillState, Fault, SyncState};
 use rune::{Color, El, TextEdit, Tx, col, el, row, text};
@@ -15,9 +13,9 @@ use rune_kit::{Kit, TextInput};
 
 use crate::accounts::{Accounts, Action, Field, Form, Kind, NO_GOOGLE, Security, Status};
 use crate::host::Host;
-use crate::mail::dir::{Rights, kind_name, sentence};
+use crate::mail::dir::{Rights, sentence, sync_sentence};
 use crate::mail::Mail;
-use crate::parts::mark::account_mark;
+use crate::parts::mark::{Provider, on_first_line, provider_mark};
 use crate::theme::{self, ty, weight};
 
 /// Every form control is this wide, as Settings' are.
@@ -113,6 +111,22 @@ pub fn state_words(mail: &Mail, a: &Account, accounts: &Accounts) -> (String, bo
     }
 }
 
+fn sync_trouble(mail: &Mail, a: &Account, t: &inbox_api::Trouble) -> String {
+    let timing = crate::words::trouble(t, mail.clock(), crate::words::server_of(a));
+    if t.kind == inbox_api::TroubleKind::Other && let SyncState::Retry { cause, .. } = a.sync {
+        return format!("{} {timing}", sync_sentence(cause));
+    }
+    timing
+}
+
+fn failed_sync(f: Fault) -> String {
+    if f == Fault::Invalid {
+        "Couldn't sync. Check this account's server settings.".to_owned()
+    } else {
+        format!("Couldn't sync. {}", sync_sentence(f))
+    }
+}
+
 fn state_here(mail: &Mail, a: &Account, accounts: &Accounts) -> (String, bool) {
     // Google refused the account's client (the engine names why): that, not only "sign in".
     if let Some(t) = &a.trouble
@@ -130,13 +144,13 @@ fn state_here(mail: &Mail, a: &Account, accounts: &Accounts) -> (String, bool) {
     // The engine's word on a failing sync (Account.trouble), in the shared words
     // (`words::trouble`): before a failed Sync now's fault, which says less.
     if let Some(t) = &a.trouble {
-        return (crate::words::trouble(t, mail.clock(), crate::words::server_of(a)), crate::words::trouble_acts(t));
+        return (sync_trouble(mail, a, t), crate::words::trouble_acts(t));
     }
     if let Some((_, f)) = accounts.failed.iter().find(|(x, _)| x == id) {
         // Red only for what the person must act on; a failed Sync now that can simply be tried
         // again is a state, in the quiet tone.
         let act = matches!(f, Fault::AuthRequired | Fault::Credentials | Fault::Certificate);
-        return (if *f == Fault::Invalid { "Couldn't sync. Check this account's server settings.".to_owned() } else { format!("Couldn't sync. {}", sentence(*f)) }, act);
+        return (failed_sync(*f), act);
     }
     let progress = mail.directory().progress(id);
     // Changes still reaching the server, in the engine's own count (Account.pending_changes,
@@ -157,7 +171,7 @@ fn state_here(mail: &Mail, a: &Account, accounts: &Accounts) -> (String, bool) {
         // The newest mail is in; the rest of the mailbox is still on its way.
         // A check this run, or (from launch) a check since older mail started downloading.
         // How much is here, in the engine's numbers, while the rest downloads.
-        SyncState::Syncing { .. } if progress.checked_ms.is_some() || (a.backfill == BackfillState::Partial && a.last_checked_ms.is_some()) => (crate::words::older_mail(crate::mail::dir::eta_secs(a, &progress, now_ms()), crate::mail::dir::downloaded(a).as_deref()), false),
+        SyncState::Syncing { .. } if progress.checked_ms.is_some() || (a.backfill == BackfillState::Partial && a.last_checked_ms.is_some()) => (crate::words::older_mail(a, crate::mail::dir::eta_secs(a, &progress, now_ms()), crate::mail::dir::downloaded(a).as_deref()), false),
         SyncState::Syncing { .. } if crate::mail::dir::downloaded(a).is_some() => (format!("Syncing · {}", crate::mail::dir::downloaded(a).unwrap_or_default()), false),
         SyncState::Syncing { .. } if progress.added == 1 => ("Syncing, 1 message so far".to_owned(), false),
         SyncState::Syncing { .. } if progress.added > 0 => (format!("Syncing, {} messages so far", progress.added), false),
@@ -171,10 +185,10 @@ fn state_here(mail: &Mail, a: &Account, accounts: &Accounts) -> (String, bool) {
         SyncState::Retry { cause: Fault::AuthRequired | Fault::Credentials, .. } => ("Needs to be signed in again".to_owned(), true),
         SyncState::Retry { cause: Fault::Certificate, .. } => ("The server's certificate isn't trusted".to_owned(), true),
         // The sidebar's word, the same here (111); the time comes with the engine's trouble.
-        SyncState::Retry { .. } => ("Not syncing".to_owned(), false),
+        SyncState::Retry { cause, .. } => (sync_sentence(*cause).to_owned(), false),
         SyncState::Removed => ("Removing".to_owned(), false),
         SyncState::SignInNeeded => ("Needs to be signed in again".to_owned(), true),
-        SyncState::Idle if crate::mail::dir::downloaded(a).is_some() => (crate::words::older_mail(crate::mail::dir::eta_secs(a, &progress, now_ms()), crate::mail::dir::downloaded(a).as_deref()), false),
+        SyncState::Idle if crate::mail::dir::downloaded(a).is_some() => (crate::words::older_mail(a, crate::mail::dir::eta_secs(a, &progress, now_ms()), crate::mail::dir::downloaded(a).as_deref()), false),
         SyncState::Idle => match a.last_synced_ms.or(progress.synced_ms) {
             // A sync kept from an earlier day says which day.
             Some(ms) if mail.clock().start_of_day(ms) == mail.clock().start_of_day(now_ms()) => (format!("Up to date at {}", mail.clock().time(ms)), false),
@@ -184,264 +198,166 @@ fn state_here(mail: &Mail, a: &Account, accounts: &Accounts) -> (String, bool) {
     }
 }
 
-/// How wide an account row's words can be in a Settings sheet `sheet_w` wide: the sheet less
-/// its border, the list's and the row's insets, the mark, the gaps and the widest its two
-/// buttons get, so the row's lines don't change with the button's label.
-fn words_width(sheet_w: f32) -> f32 {
-    // A phone's buttons are on a line of their own, under the words.
-    if theme::frame::phone() {
-        return sheet_w - 2.0 - 24.0 - 24.0 - 28.0 - 12.0;
-    }
-    let button = |label: &str, style| rune::text::measure(label, &[], style, None).0 + 24.0;
-    let first = button("Check for new mail", ty::UI).max(button("Checking…", ty::UI)).max(button("Sign in again", ty::UI_MEDIUM));
-    sheet_w - 2.0 - 24.0 - 24.0 - 28.0 - 24.0 - first - 2.0 - button("Remove", ty::UI)
-}
-
 /// A client Google stopped accepting, and another to choose.
 fn choose_client(a: &Account, accounts: &Accounts) -> bool {
     a.sync == SyncState::SignInNeeded && a.info.kind == "google" && accounts.clients.list.len() > 1
 }
 
-/// One account: mark, name and kind, address and state, then Sync now and Remove.
-/// "under": its buttons are on a line of their own below.
-fn account_row<S: Host>(k: &Kit, mail: &Mail, a: &Account, accounts: &Accounts, words_w: f32, under: bool) -> El {
+/// An account this app added through Microsoft's sign-in (the engine may call it IMAP).
+fn is_microsoft(a: &Account, accounts: &Accounts) -> bool {
+    a.info.kind == "microsoft" || accounts.ms_accounts.iter().any(|(x, _)| *x == a.info.id)
+}
+
+/// The address an account is shown by: its address, else its name.
+fn shown_as(a: &Account) -> String {
+    a.info.address.clone().filter(|x| !x.trim().is_empty()).unwrap_or_else(|| a.info.name.clone())
+}
+
+/// The list takes the first issue; the account page shows them all in the same order.
+enum AccountIssue {
+    SignIn(String),
+    Sync(String),
+    ReadOnly,
+}
+
+impl AccountIssue {
+    fn words(&self) -> String {
+        match self {
+            Self::SignIn(words) | Self::Sync(words) => words.clone(),
+            Self::ReadOnly => crate::words::READ_ONLY.to_owned(),
+        }
+    }
+
+    fn button<S: Host>(&self, k: &Kit, key: &str, a: &Account, accounts: &Accounts) -> El {
+        let id = &a.info.id;
+        match self {
+            Self::SignIn(_) => button::<S>(k, key, "Sign in again", true, false, !accounts.form.busy(), Action::SignInAgain(a.info.name.clone())),
+            Self::Sync(_) => {
+                let busy = accounts.busy.contains(id);
+                button::<S>(k, key, if busy { "Trying…" } else { "Try again" }, false, false, !busy, Action::Sync(id.clone()))
+            }
+            Self::ReadOnly => button::<S>(k, key, crate::words::ALLOW_CHANGES, false, false, !accounts.form.busy(), Action::AllowNow(id.clone())),
+        }
+    }
+}
+
+fn account_issues(mail: &Mail, a: &Account, accounts: &Accounts) -> Vec<AccountIssue> {
+    let mut issues = Vec::new();
+    let failed = accounts.failed.iter().find(|(id, _)| id == &a.info.id).map(|(_, f)| *f);
+    let auth_fault = |f| matches!(f, Fault::AuthRequired | Fault::Credentials);
+    let sign_in = a.trouble.filter(|t| t.kind == inbox_api::TroubleKind::SignIn);
+    if sign_in_refused(a) || sign_in.is_some() || failed.is_some_and(auth_fault) {
+        let words = match sign_in {
+            Some(t) => match t.reason.and_then(crate::words::client_problem) {
+                Some((words, _)) => words.to_owned(),
+                None => sync_trouble(mail, a, &t),
+            },
+            None => "Needs to be signed in again".to_owned(),
+        };
+        issues.push(AccountIssue::SignIn(words));
+    }
+    if let Some(t) = a.trouble.filter(|t| t.kind != inbox_api::TroubleKind::SignIn) {
+        issues.push(AccountIssue::Sync(sync_trouble(mail, a, &t)));
+    } else if let SyncState::Retry { cause, .. } = a.sync && !auth_fault(cause) {
+        let words = match cause {
+            Fault::Certificate => "The server's certificate isn't trusted",
+            Fault::Offline => "Offline",
+            Fault::RateLimited(_) => "The server asked Crypt to slow down",
+            other => sync_sentence(other),
+        };
+        issues.push(AccountIssue::Sync(words.to_owned()));
+    } else if let Some(f) = failed.filter(|f| !auth_fault(*f)) {
+        issues.push(AccountIssue::Sync(failed_sync(f)));
+    }
+    let rights = Rights::of(a);
+    if rights.upgrade || (rights.read_only() && a.info.kind != "google" && a.info.kind != "synthetic") {
+        issues.push(AccountIssue::ReadOnly);
+    }
+    issues
+}
+
+/// One account in Settings' list: its provider's mark, its address and one line of how it stands,
+/// with the one action a problem needs. The row opens the account's own page (everything else that
+/// is the account's: its name, folders, addresses, Check for new mail and Remove).
+fn account_row<S: Host>(k: &Kit, mail: &Mail, a: &Account, accounts: &Accounts) -> El {
     let i = theme::ink(k.dark);
     let id = a.info.id.clone();
-    let confirming = accounts.confirm.as_deref() == Some(id.as_str());
-    let busy = accounts.busy.contains(&id);
-    let removing = accounts.removing.contains(&id);
-    let read_only = Rights::of(a).read_only();
-    // Change unticked on Google's page (ConnectedReadOnly): said once below, quietly, with the
-    // way to allow it; not a badge as well.
-    let unticked = Rights::of(a).upgrade;
-    // A Microsoft account this app added says so (the engine calls it IMAP).
-    let microsoft = accounts.ms_accounts.iter().any(|(x, _)| *x == a.info.id);
-    let mut kind = if microsoft { "Microsoft".to_owned() } else { kind_name(&a.info.kind).to_owned() };
-    // An IMAP or Microsoft account says it below, with the way to allow changes.
-    if read_only && !unticked && (a.info.kind == "google" || a.info.kind == "synthetic") {
-        kind.push_str("  ·  Read-only");
-    }
-    // Named by its address: the address isn't said twice.
-    let address = a.info.address.clone().unwrap_or_else(|| a.info.owner.clone());
-    let address = if address.eq_ignore_ascii_case(&a.info.name) { String::new() } else { address };
-    let (state, problem) = state_words(mail, a, accounts);
-    // Which client it signs in with, only when there's more than one to tell apart.
-    // Its client, when there's more than one: "Google · via Beta", else "via Beta" alone, else
-    // not at all; never cut to "via …" (it would say nothing).
-    let mut via = false;
-    if a.info.kind == "google"
-        && accounts.clients.list.len() > 1
-        && let Some(c) = accounts.clients.client_of(a)
-    {
-        // "Google" always, as every account says it (114); its client after it only when the
-        // name fits whole.
-        let room = words_w - 80.0;
-        let full = crate::words::fill("{kind}  ·  via {name}", &[("kind", &kind), ("name", &c.name)]);
-        if rune::text::measure(&full, &[], ty::META, None).0 <= room {
-            kind = full;
-            via = true;
-        }
-    }
-    let name_font = weight(ty::CONTROL, 520.0);
-    // Naming its client, the kind keeps its room and the name (an address) gives way: a client
-    // cut to "via …" says nothing.
-    let kind_w = rune::text::measure(&kind, &[], ty::META, None).0.ceil();
-    let name_room = if via { (words_w - kind_w - 8.0).max(80.0) } else { words_w - 72.0 };
-    let name_w = rune::text::measure(&a.info.name, &[], name_font, None).0;
-    let state_text = |s: String| text(s).key("state").font(ty::META).color(if problem { k.c.danger.fg } else { i.muted });
-    let mut third = None;
-    let second = if confirming {
-        // What goes and what stays, before it happens.
-        text(if accounts.confirm_writing { concat!("Removes its mail, drafts, the message you're writing and sign-in from ", mac!(), ". Nothing changes on the server.") } else { concat!("Removes its mail, drafts and sign-in from ", mac!(), ". Nothing changes on the server.") }).font(ty::META).color(i.muted).wrap().max_lines(4).w(words_w)
-    } else if address.is_empty() {
-        state_text(state).wrap().w(words_w)
+    let title = shown_as(a);
+    let key = format!("account-fix-{id}");
+    let (line, problem, action) = if accounts.held_remove.as_ref().is_some_and(|(x, _)| *x == id) {
+        ("Removing in a moment".to_owned(), false, Some(button::<S>(k, &key, "Undo", true, false, true, Action::UndoRemove)))
+    } else if let Some(issue) = account_issues(mail, a, accounts).first() {
+        let action = Some(issue.button::<S>(k, &key, a, accounts));
+        (issue.words(), !matches!(issue, AccountIssue::ReadOnly), action)
     } else {
-        let lead = format!("{address}  ·  ");
-        if rune::text::measure(&format!("{lead}{state}"), &[], ty::META, None).0 <= words_w {
-            row().gap(0.0).center_y().child(text(lead).key("address").font(ty::META).color(i.muted)).child(state_text(state))
-        } else {
-            third = Some(state_text(state).wrap());
-            text(address).key("address").font(ty::META).color(i.muted).truncate()
-        }
+        let (words, problem) = state_words(mail, a, accounts);
+        (words, problem, None)
     };
+    let provider = Provider::of(a, is_microsoft(a, accounts));
     let words = col()
         .key("words")
         .grow(1.0)
         .min_w(0.0)
         .gap(2.0)
-        .child(
-            row()
-                .gap(8.0)
-                .center_y()
-                // The name gives way only after the kind has. Pressing it renames the account in
-                // place: Enter keeps the new name, Escape the old one.
-                .child(match &accounts.renaming {
-                    Some((who, edit)) if *who == id => rune::text_input(edit, name_font)
-                        .key("rename-field")
-                        .single_line()
-                        // 28 pt tall, like the name it replaces, so the field's bounds take a press.
-                        .py(((28.0 - name_font.line_height) / 2.0).max(0.0).floor())
-                        .w(name_w.max(160.0).min(words_w - 72.0))
-                        .color(i.text)
-                        .caret(i.text, k.selection())
-                        .label(format!("Name for {}", a.info.name))
-                        .on_edit(|s: &mut S| s.rename_edit())
-                        .on_input_key(|s: &mut S, key: &rune::KeyEvent, tx: &mut Tx| match key.key {
-                            rune::Key::Enter => {
-                                s.account(Action::Rename, tx);
-                                true
-                            }
-                            rune::Key::Escape => {
-                                s.account(Action::CancelRename, tx);
-                                true
-                            }
-                            _ => false,
-                        }),
-                    _ => {
-                        let who = id.clone();
-                        k.interactive(
-                            row()
-                                .key("account-name")
-                                .role("button")
-                                .label(format!("Rename {}", a.info.name))
-                                .help("Rename".to_owned())
-                                .radius(6.0)
-                                .h(28.0)
-                                .px(4.0)
-                                .ml(-4.0)
-                                .center_y()
-                                .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
-                                // By keys too (4R2): Return or Space starts the rename.
-                                .focusable(true)
-                                .focus_ring(2.0, 1.0, i.accent)
-                                .shrink()
-                                .min_w(name_w.min(name_room).max(0.0))
-                                .child(text(a.info.name.clone()).font(name_font).color(i.text).truncate().shrink().a11y_hidden())
-                                // Return renames too, as Space does (4R2).
-                                .on_key({
-                                    let who = who.clone();
-                                    move |s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| {
-                                        let go = ev.key == rune::Key::Enter && !ev.mods.cmd && !tx.key_repeat();
-                                        // Letters just typed on it: this Return ends the word; the next renames.
-                                        if go && !burst::<S>(false)(s, ev, tx) {
-                                            s.account(Action::StartRename(who.clone()), tx);
-                                        }
-                                        go
-                                    }
-                                })
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| s.account(Action::StartRename(who.clone()), tx)),
-                        )
-                    }
-                })
-                .child(if via { text(kind).font(ty::META).color(i.faint).truncate().min_w(kind_w.min(words_w - 80.0)) } else { text(kind).font(ty::META).color(i.faint).truncate().shrink() }),
-        )
-        .child(second)
-        .children(third)
-        // An IMAP or Microsoft account Inbox can't change yet: said once, with Allow changes.
-        .children((read_only && a.info.kind != "google" && a.info.kind != "synthetic" && !confirming).then(|| {
-            row()
-                .key("read-only-line")
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .flex_wrap()
-                .child(text(crate::words::READ_ONLY).font(ty::META).color(i.muted).wrap().shrink())
-                .child(button::<S>(k, "allow-changes", crate::words::ALLOW_CHANGES, false, false, !accounts.form.busy(), Action::AllowNow(id.clone())).ml(-12.0))
-        }))
-        .children((unticked && !confirming).then(|| {
-            row()
-                .key("read-only-line")
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .flex_wrap()
-                .child(text(crate::words::READ_ONLY).font(ty::META).color(i.muted).wrap().shrink())
-                // Its words in line with the sentence's (the button's own 12 pt inset taken back).
-                .child(button::<S>(k, "allow-changes", crate::words::ALLOW_CHANGES, false, false, !accounts.form.busy(), Action::AllowNow(id.clone())).ml(-12.0))
-        }))
-        // Another Mac fetches it and this one has no sign-in: offered once, quietly.
-        .children(accounts.sign_in_too.get(&id).filter(|_| !confirming).map(|mac| {
-            let (a, b) = (id.clone(), id.clone());
-            row()
-                .key("sign-in-too")
-                .w_full()
-                .gap(2.0)
-                .center_y()
-                .flex_wrap()
-                .child(text(crate::words::fill(crate::words::SIGN_IN_TOO, &[("mac", mac)])).font(ty::META).color(i.muted).wrap().w_full())
-                .child(quiet::<S>(k, "sign-in-here", crate::words::SIGN_IN, move |s, tx| s.servers_act(crate::servers::Act::SignIn(a.clone()), tx)).ml(-12.0))
-                .child(quiet::<S>(k, "sign-in-not-now", crate::words::NOT_NOW, move |s, tx| s.servers_act(crate::servers::Act::NotNow(b.clone()), tx)))
-        }))
-        // Its configuration-file client couldn't be taken over without macOS asking (the
-        // engine's client_adoption, keychainWouldAsk): Try again lets it ask.
-        .children(a.client_adoption.as_ref().filter(|c| !c.trying && c.reason.as_deref() == Some("keychainWouldAsk") && !confirming).map(|_| {
-            let waiting = accounts.adopting.contains(&id);
-            let words = if accounts.adopt_failed.as_deref() == Some(id.as_str()) { crate::words::ADOPT_STILL } else { crate::words::ADOPT_WOULD_ASK };
-            row()
-                .key("adopt-line")
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .flex_wrap()
-                .child(text(words).font(ty::META).color(i.muted).wrap().shrink().role("status"))
-                .child(button::<S>(k, "adopt-now", if waiting { "Trying…" } else { "Try again" }, false, false, !waiting, Action::AdoptNow(id.clone())).ml(-12.0))
-        }))
-        // Sending needs the same permission: no advice about a test message meanwhile.
-        .children(if unticked || confirming { None } else { sending_line(k, mail, a) });
-    let held = accounts.held_remove.as_ref().is_some_and(|(x, _)| *x == id);
-    let actions = if held {
-        row()
-            .key("held-remove")
-            .gap(8.0)
-            .center_y()
-            .child(text("Removing in a moment").font(ty::META).color(i.muted).role("status"))
-            .child(button::<S>(k, "undo-remove", "Undo", true, false, true, Action::UndoRemove))
-    } else if confirming {
-        row()
-            .key("confirm")
-            .gap(6.0)
-            .center_y()
-            .motion(theme::motion::STANDARD)
-            .child(button::<S>(k, "cancel-remove", "Cancel", false, false, true, Action::CancelRemove))
-            .child(button::<S>(k, "confirm-remove", "Remove", false, true, true, Action::Remove(id.clone())).label(format!("Remove {}", a.info.name)))
-    } else {
-        // A Google account checks for new mail even while older mail downloads; others wait.
-        let checking = busy;
-        let syncing = busy || removing || (matches!(a.sync, SyncState::Syncing { .. }) && a.info.kind != "google");
-        // An account whose sign-in lapsed signs in again where Sync now was.
-        let first = if (a.sync == SyncState::SignInNeeded && a.info.kind == "google") || (sign_in_refused(a) && a.info.kind != "google" && a.info.kind != "synthetic" && !microsoft) {
-            button::<S>(k, "sign-in-again", "Sign in again", true, false, !accounts.form.busy(), Action::SignInAgain(a.info.name.clone()))
-        } else {
-            button::<S>(k, "sync-now", if checking { "Checking…" } else { "Check for new mail" }, false, false, !syncing && a.info.kind != "synthetic", Action::Sync(id.clone()))
-        };
-        // A client Google stopped accepting: another one, where there is one to choose.
-        let choose = choose_client(a, accounts).then(|| button::<S>(k, "choose-client", "Choose another client", false, false, !accounts.form.busy(), Action::ChooseClientFor(a.info.name.clone())));
-        row().key("account-actions").gap(2.0).center_y().motion(theme::motion::STANDARD).child(first).children(choose).child(button::<S>(k, "remove", "Remove", false, false, !removing, Action::AskRemove(id.clone())).label(format!("Remove {}", a.info.name)))
-    };
-    let mut r = row()
+        .child(text(title.clone()).key("address").font(weight(ty::CONTROL, 520.0)).color(i.text).truncate().a11y_hidden())
+        .child(text(line.clone()).key("state").font(ty::META).color(if problem { k.c.danger.fg } else { i.muted }).wrap().a11y_hidden());
+    let (open_a, open_b) = (id.clone(), id.clone());
+    let open = row()
+        .key(format!("account-row-{id}"))
+        .role("button")
+        .label(format!("{title}, {}, {line}", provider.name()))
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(52.0)
+        .px(12.0)
+        .py(8.0)
+        .gap(12.0)
+        .center_y()
+        .radius(10.0)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, i.accent)
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+        .cursor(rune::Cursor::Pointer)
+        .child({
+            let m = on_first_line(provider_mark(k, provider, 28.0), 28.0, ty::CONTROL.line_height).a11y_hidden();
+            // Just added from the add sheet over Settings: its logo lands here (reveal.rs).
+            match accounts.arrived.as_ref().filter(|x| x.account == a.info.id) {
+                Some(x) => m.matched(crate::parts::mark::look_flight(x.look.as_ref())).motion(crate::parts::reveal::FLIGHT),
+                None => m,
+            }
+        })
+        .child(words)
+        .on_key(move |s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| {
+            let go = ev.key == rune::Key::Enter && !ev.mods.cmd && !ev.mods.alt && !ev.mods.ctrl && !ev.mods.shift && !tx.key_repeat();
+            if go && !burst::<S>(false)(s, ev, tx) {
+                s.account(Action::OpenDetail(open_a.clone()), tx);
+            }
+            go
+        })
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| s.account(Action::OpenDetail(open_b.clone()), tx));
+    let more = id.clone();
+    let chevron = row()
+        .w(24.0)
+        .h(32.0)
+        .center()
+        .cursor(rune::Cursor::Pointer)
+        .a11y_hidden()
+        .child(rune::icon(&crate::icons::CHEVRON_RIGHT, 12.0).color(i.faint))
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| s.account(Action::OpenDetail(more.clone()), tx));
+    row()
         .key(format!("account-{id}"))
         .role("group")
-        .label(format!("{}{}", a.info.name, if read_only { ", read-only" } else { "" }))
+        .label(title)
         .w_full()
-        .min_h(60.0)
-        .px(12.0)
-        .py(10.0)
-        .gap(12.0)
-        // The mark and the buttons by the name, however many lines follow it.
-        .items_start()
-        .radius(10.0)
-        .motion(theme::motion::STANDARD)
-        .child(account_mark(k, a, 28.0));
-    r = if under || theme::frame::phone() { r.child(words.child(row().w_full().ml(-12.0).flex_wrap().child(actions))) } else { r.child(words).child(actions) };
-    if confirming {
-        // A destructive step tints the whole row a dim red; full red is the button's alone.
-        r = r.fill(k.alpha(k.c.danger.icon, if k.dark { 0.14 } else { 0.08 }));
-    }
-    r
+        .gap(4.0)
+        .center_y()
+        .child(k.interactive(open))
+        .children(action)
+        .child(chevron)
 }
 
-/// Settings' Accounts part.
-pub fn section<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, sheet_w: f32) -> El {
+/// Settings' Accounts part: the accounts, each opening its own page, then Add account.
+pub fn section<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts) -> El {
     let i = theme::ink(k.dark);
     let dir = mail.directory();
     let add = button::<S>(k, "add-account", "Add account", true, false, true, Action::Open);
@@ -465,35 +381,177 @@ pub fn section<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, sheet_w: f32)
     if dir.disk_full {
         body = body.child(row().key("disk-full").w_full().px(24.0).pt(10.0).pb(4.0).child(text(crate::parts::sidebar::DISK_FULL).font(ty::UI).color(i.muted).wrap().w_full()).role("status"));
     }
-    let mut list = col().key("account-list").w_full().px(12.0).gap(2.0);
-    let words_w = words_width(sheet_w);
+    let mut list = col().key("account-list").w_full().px(12.0).pr(8.0).gap(2.0);
     for a in &dir.accounts {
-        // Three buttons leave its words no room beside them: they go under, as on a phone.
-        let under = choose_client(a, accounts) && accounts.confirm.as_deref() != Some(a.info.id.as_str());
-        list = list.child(account_row::<S>(k, mail, a, accounts, if under { sheet_w - 2.0 - 24.0 - 24.0 - 28.0 - 12.0 } else { words_w }, under));
+        list = list.child(account_row::<S>(k, mail, a, accounts));
     }
-    body = body.child(list);
-    if let Some(block) = clients_block::<S>(k, mail, accounts, words_w) {
-        body = body.child(block);
-    }
-    body.child(
-        row()
-            .key("accounts-foot")
-            .w_full()
-            .h(48.0)
-            .px(24.0)
-            .gap(8.0)
-            .center_y()
-            .justify_between()
-            .child(el().grow(1.0))
-            .child(button::<S>(k, "add-client", "Add Google client", false, false, true, Action::AddClient))
-            .child(add),
-    )
+    body.child(list).child(row().key("accounts-foot").w_full().h(48.0).px(24.0).center_y().justify_end().child(add))
 }
 
-/// The Google clients, under the accounts: each by name, its ID's start and the accounts that
+/// An account's own page in Settings: its mark, name (pressed, renamed in place) and address, how
+/// it stands, what it signs in with, its folders, the addresses it sends from, then Check for new
+/// mail and Remove (which grows into its confirm in place). None once the account has gone.
+pub fn detail<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, composer: &crate::compose::Composer, id: &str) -> Option<El> {
+    let i = theme::ink(k.dark);
+    let a = mail.directory().account(id)?;
+    let id = a.info.id.clone();
+    let confirming = accounts.confirm.as_deref() == Some(id.as_str());
+    let held = accounts.held_remove.as_ref().is_some_and(|(x, _)| *x == id);
+    let removing = accounts.removing.contains(&id);
+    let microsoft = is_microsoft(a, accounts);
+    let provider = Provider::of(a, microsoft);
+    let name_font = ty::UI;
+    let name_w = rune::text::measure(&a.info.name, &[], name_font, None).0;
+    // Its name, pressed to rename it in place: Enter keeps the new name, Escape the old one.
+    let name: El = match &accounts.renaming {
+        Some((who, edit)) if *who == id => rune::text_input(edit, name_font)
+            .key("rename-field")
+            .single_line()
+            .py(((28.0 - name_font.line_height) / 2.0).max(0.0).floor())
+            .w(name_w.clamp(200.0, 320.0))
+            .color(i.text)
+            .caret(i.text, k.selection())
+            .label(format!("Name for {}", a.info.name))
+            .on_edit(|s: &mut S| s.rename_edit())
+            .on_input_key(|s: &mut S, key: &rune::KeyEvent, tx: &mut Tx| match key.key {
+                rune::Key::Enter => {
+                    s.account(Action::Rename, tx);
+                    true
+                }
+                rune::Key::Escape => {
+                    s.account(Action::CancelRename, tx);
+                    true
+                }
+                _ => false,
+            }),
+        _ => {
+            let (a1, a2) = (id.clone(), id.clone());
+            k.interactive(
+                row()
+                    .key("account-name")
+                    .role("button")
+                    // Its name as its label and "Rename" as its help (the tooltip), which assistive
+                    // technology reads after it: "Work, button, Rename", the verb said once.
+                    .label(a.info.name.clone())
+                    .help("Rename".to_owned())
+                    .radius(6.0)
+                    .h(28.0)
+                    .px(6.0)
+                    .mr(-6.0)
+                    .center_y()
+                    .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+                    .cursor(rune::Cursor::Pointer)
+                    .focusable(true)
+                    .focus_ring(2.0, 1.0, i.accent)
+                    .shrink()
+                    .min_w(0.0)
+                    .child(text(a.info.name.clone()).font(name_font).color(i.muted).truncate().shrink().a11y_hidden())
+                    .on_key(move |s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| {
+                        let go = ev.key == rune::Key::Enter && !ev.mods.cmd && !tx.key_repeat();
+                        if go && !burst::<S>(false)(s, ev, tx) {
+                            s.account(Action::StartRename(a1.clone()), tx);
+                        }
+                        go
+                    })
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| s.account(Action::StartRename(a2.clone()), tx)),
+            )
+        }
+    };
+    let issues = account_issues(mail, a, accounts);
+    let mut status = col().key("account-status").grow(1.0).min_w(0.0).gap(4.0);
+    if held {
+        status = status.child(row().gap(8.0).center_y()
+            .child(text("Removing in a moment").font(ty::UI).color(i.muted))
+            .child(button::<S>(k, "account-fix", "Undo", true, false, true, Action::UndoRemove)));
+    } else if issues.is_empty() {
+        let (words, problem) = state_words(mail, a, accounts);
+        status = status.child(text(words).key("state").role("status").font(ty::UI).color(if problem { k.c.danger.fg } else { i.muted }).wrap());
+    }
+    for issue in &issues {
+        let (key, ink) = match issue {
+            AccountIssue::SignIn(_) => ("sign-in-again", k.c.danger.fg),
+            AccountIssue::Sync(_) => ("retry-sync", k.c.danger.fg),
+            AccountIssue::ReadOnly => ("allow-changes", i.muted),
+        };
+        status = status.child(row().key(format!("{key}-line")).w_full().gap(8.0).center_y().flex_wrap()
+            .child(text(issue.words()).role("status").font(ty::UI).color(ink).wrap().shrink())
+            .child(issue.button::<S>(k, key, a, accounts)));
+    }
+    let head = row().key("account-head").w_full().px(24.0).pt(14.0).pb(8.0).gap(12.0).center_y()
+        .child(provider_mark(k, provider, 28.0)).child(status);
+    let mut body = col().key("account-page").w_full().pb(8.0).on_key(burst::<S>(false)).child(head);
+    body = body.child(super::settings::setting(k, "account-name-row", "Name", name));
+    let mut notes = col().key("account-notes").w_full().px(24.0).gap(4.0);
+    let mut any = false;
+    if let Some(mac) = accounts.sign_in_too.get(&id) {
+        any = true;
+        let (x, y) = (id.clone(), id.clone());
+        notes = notes.child(row().key("sign-in-too").w_full().gap(2.0).center_y().flex_wrap().child(text(crate::words::fill(crate::words::SIGN_IN_TOO, &[("mac", mac)])).font(ty::UI).color(i.muted).wrap().w_full()).child(quiet::<S>(k, "sign-in-here", crate::words::SIGN_IN, move |s, tx| s.servers_act(crate::servers::Act::SignIn(x.clone()), tx)).ml(-12.0)).child(quiet::<S>(k, "sign-in-not-now", crate::words::NOT_NOW, move |s, tx| s.servers_act(crate::servers::Act::NotNow(y.clone()), tx))));
+    }
+    // Its configuration-file client couldn't be taken over without macOS asking: Try again asks.
+    if a.client_adoption.as_ref().is_some_and(|c| !c.trying && c.reason.as_deref() == Some("keychainWouldAsk")) {
+        any = true;
+        let waiting = accounts.adopting.contains(&id);
+        let words = if accounts.adopt_failed.as_deref() == Some(id.as_str()) { crate::words::ADOPT_STILL } else { crate::words::ADOPT_WOULD_ASK };
+        notes = notes.child(row().key("adopt-line").w_full().gap(8.0).center_y().flex_wrap().child(text(words).font(ty::UI).color(i.muted).wrap().shrink().role("status")).child(button::<S>(k, "adopt-now", if waiting { "Trying…" } else { "Try again" }, false, false, !waiting, Action::AdoptNow(id.clone())).ml(-12.0)));
+    }
+    if any {
+        body = body.child(notes.pb(6.0));
+    }
+    // What it signs in with: Google's client, Microsoft's registration.
+    let with = if a.info.kind == "google" { accounts.clients.client_of(a).map(|c| c.name.clone()).or_else(|| a.google_client.clone()).or_else(|| a.google_built_in.then(|| "Crypt".to_owned())) } else { a.microsoft_registration.clone() };
+    if let Some(with) = with {
+        body = body.child(super::settings::setting(k, "signs-in-with", "Signs in with", text(with).font(ty::UI).color(i.muted).truncate()));
+    }
+    if choose_client(a, accounts) {
+        body = body.child(button::<S>(k, "choose-client", "Choose another client", false, false, !accounts.form.busy(), Action::ChooseClientFor(a.info.name.clone())));
+    }
+    // Its folders, where the server leaves them to be named.
+    if let Some(rows) = folder_rows::<S>(k, mail, &id) {
+        body = body.child(super::settings::heading(k, "folders-heading", "Folders")).child(rows);
+    }
+    body = body.children(super::settings::signatures::<S>(k, mail, composer, Some(&id)));
+    // Check for new mail and Remove; Remove grows into what it removes, Cancel and Remove.
+    let actions = if held {
+        None
+    } else if confirming {
+        Some(
+            col()
+                .key("confirm")
+                .w_full()
+                .px(12.0)
+                .child(
+                    col()
+                        .w_full()
+                        .px(12.0)
+                        .py(10.0)
+                        .gap(8.0)
+                        .radius(10.0)
+                        .fill(k.alpha(k.c.danger.icon, if k.dark { 0.14 } else { 0.08 }))
+                        .child(text(if accounts.confirm_writing { "Removes its mail, drafts, the message you're writing and sign-in from this Crypt service. Mail at your provider stays there." } else { "Removes its mail, drafts and sign-in from this Crypt service. Mail at your provider stays there." }).font(ty::UI).color(i.text).wrap().w_full())
+                        .child(row().gap(6.0).center_y().justify_end().w_full().child(button::<S>(k, "cancel-remove", "Cancel", false, false, true, Action::CancelRemove)).child(button::<S>(k, "confirm-remove", "Remove", false, true, true, Action::Remove(id.clone())).label(format!("Remove {}", a.info.name)))),
+                ),
+        )
+    } else {
+        let checking = accounts.busy.contains(&id);
+        let syncing = checking || removing || (matches!(a.sync, SyncState::Syncing { .. }) && a.info.kind != "google");
+        Some(
+            row()
+                .key("account-actions")
+                .w_full()
+                .px(24.0)
+                .gap(8.0)
+                .center_y()
+                .child(button::<S>(k, "sync-now", if checking { "Checking…" } else { "Check for new mail" }, true, false, !syncing && a.info.kind != "synthetic", Action::Sync(id.clone())).ml(-12.0))
+                .child(button::<S>(k, "remove", "Remove", false, false, !removing, Action::AskRemove(id.clone())).label(format!("Remove {}", a.info.name))),
+        )
+    };
+    Some(body.child(el().h(12.0).a11y_hidden()).children(actions))
+}
+
+/// The Google clients (Settings › Advanced): each by name, its ID's start and the accounts that
 /// sign in with it; Rename, and Remove (refused while an account uses it, saying which).
-fn clients_block<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, words_w: f32) -> Option<El> {
+pub fn clients_block<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, words_w: f32) -> Option<El> {
     let i = theme::ink(k.dark);
     let c = &accounts.clients;
     // Microsoft accounts still here, by their registration (one row per registration).
@@ -582,13 +640,6 @@ fn clients_block<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, words_w: f3
             r = r.child(button::<S>(k, &format!("more-client-{}", x.id), "More", false, false, true, Action::ClientMore(x.id.clone())).label(crate::words::fill("More for {name}", &[("name", &x.name)])));
         }
         block = block.child(r);
-        if let Some((who, typed)) = &accounts.client_kept
-            && *who == x.id
-        {
-            let words = crate::words::fill("This client was already here, so “{typed}” wasn't added.", &[("typed", typed)]);
-            // On the row's own text edge (its 12 pt inset).
-            block = block.child(row().key("client-kept").w_full().px(12.0).pb(6.0).child(text(words).font(ty::UI).color(i.muted).wrap().w_full().role("status")));
-        }
         if let (Some((who, _)), Some(why)) = (&accounts.client_renaming, accounts.client_rename_problem)
             && *who == x.id
         {
@@ -606,23 +657,6 @@ fn clients_block<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, words_w: f3
         }
     }
     Some(block)
-}
-
-/// Whether this account sends: nothing while it does (sending switches on by itself, the send
-/// check run by the engine), else one quiet line: why its check didn't pass, or what it lacks.
-fn sending_line(k: &Kit, mail: &Mail, a: &Account) -> Option<El> {
-    let i = theme::ink(k.dark);
-    if a.info.kind == "synthetic" {
-        return None;
-    }
-    let line = |words: String, ink: Color| text(words).key("sending").font(ty::META).color(ink).wrap().grow(1.0).shrink().min_w(0.0);
-    if a.send_check_failed.is_some() {
-        return Some(row().key("sending").w_full().pt(2.0).role("status").child(line(mail.cant_send(a), k.c.danger.fg)));
-    }
-    if crate::compose::can_account(a) == crate::compose::Can::Yes {
-        return None;
-    }
-    Some(row().key("sending").w_full().pt(2.0).child(line(mail.cant_send(a), i.faint)))
 }
 
 fn label_row(k: &Kit, key: &str, label: &str, control: El) -> El {
@@ -645,16 +679,28 @@ fn names(status: Status) -> Option<Field> {
     match status {
         Status::Incomplete(field, _) => Some(field),
         Status::Failed(Fault::AuthRequired) => Some(Field::Password),
+        Status::Failed(f) if crate::accounts::outgoing(f).is_some() => Some(Field::OutServer),
         _ => None,
     }
 }
 
+/// A field the sheet's whole width, its name as its placeholder, and what's wrong with it under
+/// it: the form's own word, or (`typed`) what it is as typed.
 #[allow(clippy::too_many_arguments)]
-fn field<S: Host>(k: &Kit, form: &Form, key: &str, label: &str, edit: &TextEdit, which: Field, placeholder: &str, secure: bool, submit: Action) -> El {
+fn field<S: Host>(k: &Kit, form: &Form, key: &str, label: &str, edit: &TextEdit, which: Field, secure: bool, submit: Action, typed: Option<&'static str>) -> El {
+    let problem = match form.status {
+        Status::Incomplete(f, why) if f == which => Some(why),
+        // Where an app password is the only kind it takes, the usual one is the likely mistake.
+        Status::Failed(Fault::AuthRequired) if which == Field::Password && form.app_password().is_some() && !form.two_step() => Some(crate::words::PASSWORD_REFUSED_APP),
+        Status::Failed(Fault::AuthRequired) if which == Field::Password => Some(crate::words::PASSWORD_REFUSED),
+        _ => typed.filter(|_| !edit.text.trim().is_empty()),
+    };
     let mut input = TextInput::new(edit)
-        .placeholder(placeholder)
+        .placeholder(label)
         .label(label)
         .width(None)
+        .height(36.0)
+        .text_style(ty::CONTROL)
         .invalid(names(form.status) == Some(which))
         .disabled(form.busy())
         .on_edit(move |s: &mut S| s.form_edit(which))
@@ -663,128 +709,210 @@ fn field<S: Host>(k: &Kit, form: &Form, key: &str, label: &str, edit: &TextEdit,
     if secure {
         input = input.secure();
     }
+    col()
+        .key(format!("{key}-stack"))
+        .w_full()
+        .px(24.0)
+        .pb(10.0)
+        .gap(5.0)
+        .child(input.build(k).key(format!("account-field-{key}")).w_full())
+        .children(problem.map(|why| text(why).key(format!("{key}-problem")).font(ty::UI).color(k.c.danger.fg).wrap().w_full().role("status")))
+}
+
+/// The address, with `slot` at the field's end (the provider's logo).
+fn address_field<S: Host>(k: &Kit, form: &Form, slot: El) -> El {
+    let which = Field::Address;
+    let problem = match form.status {
+        Status::Incomplete(f, why) if f == which => Some(why),
+        _ => None,
+    };
+    let input = TextInput::new(&form.address)
+        .placeholder("Email address")
+        .label("Email address")
+        .width(None)
+        .height(36.0)
+        .text_style(ty::CONTROL)
+        .invalid(names(form.status) == Some(which))
+        .disabled(form.busy())
+        .trailing(slot)
+        .on_edit(move |s: &mut S| s.form_edit(which))
+        .on_change(move |s: &mut S, tx: &mut Tx| s.account(Action::Edited(which), tx))
+        .on_submit(move |s: &mut S, tx: &mut Tx| s.account(Action::Continue, tx));
+    col()
+        .key("address-stack")
+        .w_full()
+        .px(24.0)
+        .pb(10.0)
+        .gap(5.0)
+        .child(input.build(k).key("account-field-address").w_full())
+        .children(problem.map(|why| text(why).key("address-problem").font(ty::UI).color(k.c.danger.fg).wrap().w_full().role("status")))
+}
+
+/// One of the server settings: its name beside it, as Settings' are, and said in full (`said`:
+/// "SMTP port") where the name alone is another field's too.
+#[allow(clippy::too_many_arguments)]
+fn server_field<S: Host>(k: &Kit, form: &Form, key: &str, label: &str, said: &str, edit: &TextEdit, which: Field) -> El {
+    let input = TextInput::new(edit)
+        .label(said)
+        .placeholder(if which == Field::OutServer { crate::words::OPTIONAL } else { "" })
+        .width(None)
+        .invalid(names(form.status) == Some(which))
+        .disabled(form.busy())
+        .on_edit(move |s: &mut S| s.form_edit(which))
+        .on_change(move |s: &mut S, tx: &mut Tx| s.account(Action::Edited(which), tx))
+        .on_submit(move |s: &mut S, tx: &mut Tx| s.account(Action::Add, tx));
     // The field gives way on a narrow sheet rather than running past its edge.
     let row_ = label_row(k, key, label, input.build(k).key(format!("account-field-{key}")).shrink().min_w(140.0));
-    // What's wrong with this field, said under it rather than at the form's foot.
-    match form.status {
-        Status::Incomplete(f, why) if f == which => {
-            col().w_full().child(row_).child(row().key(format!("{key}-problem")).w_full().px(24.0).pb(6.0).child(text(why.to_owned()).font(ty::UI).color(k.c.danger.fg).pl(LABEL_W + 16.0).wrap().w_full().role("status")))
-        }
-        _ => row_,
+    let why = match form.status {
+        Status::Incomplete(f, why) if f == which => Some(why.to_owned()),
+        // What the outgoing server did with the account's sign-in.
+        Status::Failed(f) if which == Field::OutServer => crate::accounts::outgoing(f).map(|f| match f {
+            Fault::AuthRequired => crate::words::fill(crate::words::OUTGOING_REFUSED, &[("server", form.out_server.text.trim())]),
+            f => form_sentence(f, form.out_server.text.trim()),
+        }),
+        _ => None,
+    };
+    match why {
+        Some(why) => col().w_full().child(row_).child(row().key(format!("{key}-problem")).w_full().px(24.0).pb(6.0).child(text(why).font(ty::UI).color(k.c.danger.fg).pl(LABEL_W + 16.0).wrap().w_full().role("status"))),
+        None => row_,
     }
 }
 
-/// The server settings, as one quiet line: what the form will connect to, and a way to change
-/// it. Filled in from the address, so most people never open it.
-fn server_line<S: Host>(k: &Kit, f: &Form, open: bool) -> El {
+/// How a server's connection is secured, beside its name.
+fn security_row<S: Host>(k: &Kit, key: &str, said: &str, current: Security, pick: fn(Security) -> Action) -> El {
+    let labels: Vec<&str> = Security::ALL.iter().map(|s| s.name()).collect();
+    let control = crate::theme::Segmented::new(&labels, Security::ALL.iter().position(|s| *s == current))
+        .label(said)
+        .width(None)
+        .on_pick(move |s: &mut S, n: usize, tx: &mut Tx| {
+            if let Some(sec) = Security::ALL.get(n) {
+                s.account(pick(*sec), tx);
+            }
+        })
+        .build(k);
+    label_row(k, key, "Security", control)
+}
+
+/// The step's one button, the sheet's whole width: Return in a field presses it too.
+fn primary<S: Host>(k: &Kit, key: &str, label: &str, enabled: bool, action: Action) -> El {
+    row().w_full().px(24.0).pb(6.0).child(primary_button::<S>(k, key, label, None, enabled, action))
+}
+
+fn primary_button<S: Host>(k: &Kit, key: &str, label: &str, lead: Option<El>, enabled: bool, action: Action) -> El {
     let i = theme::ink(k.dark);
-    let server = f.server.text.trim();
-    // What it will connect to, once there's a server; nothing (not the line's own name again)
-    // before that.
-    // With no server yet (not found, offline) the line names itself rather than being a lone
-    // chevron.
-    let summary = if server.is_empty() { "Server settings".to_owned() } else { format!("{server} · {} · {}", f.port.text.trim(), f.security.name()) };
     let b = row()
-        .key("server-settings")
+        .key(key.to_owned())
         .role("button")
-        .label("Server settings")
-        .expanded(open)
-        .h(44.0)
+        .label(label.to_owned())
         .w_full()
-        .px(8.0)
-        .radius(8.0)
-        .gap(16.0)
-        .center_y()
-        .justify_between()
-        .focusable(true)
-        .focus_ring(2.0, 1.0, i.accent)
-        .cursor(rune::Cursor::Pointer)
-        // The server it will use, quietly, with a chevron: most people never open it.
-        .child(row().gap(6.0).center_y().shrink().min_w(0.0).child(text(summary).font(ty::UI).color(i.muted).truncate().shrink().min_w(0.0)).child(rune::icon(if open { &crate::icons::CHEVRON_DOWN } else { &crate::icons::CHEVRON_RIGHT }, 12.0).color(i.muted).a11y_hidden()))
-        .on_press_tx(|s: &mut S, tx: &mut Tx| s.account(Action::ToggleServer, tx));
-    // Its ring sits inside the sheet's edges: the wrapper's 16 pt margin and the button's 8 pt
-    // inset put the words 24 pt from the edge, where the fields' are.
-    row().w_full().px(16.0).child(k.interactive(b))
+        .h(36.0)
+        .px(12.0)
+        .center()
+        .radius(9.0)
+        .fill(i.primary)
+        .border(1.0, i.primary_edge)
+        .focusable(enabled)
+        .focus_ring(2.0, 2.0, i.accent)
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+        .gap(10.0)
+        .children(lead)
+        .child(if key == "continue" {
+            // The address step's button: its words roll as the provider changes.
+            crate::parts::reveal::words("continue-words", label, weight(ty::CONTROL, 600.0), i.on_primary, crate::parts::reveal::WORDS_AFTER)
+        } else {
+            text(label.to_owned()).font(weight(ty::CONTROL, 600.0)).color(i.on_primary).truncate().a11y_hidden()
+        });
+    if !enabled {
+        return b.disabled(true).layer_opacity(0.5);
+    }
+    let on_return = action.clone();
+    k.interactive(b.cursor(rune::Cursor::Pointer))
+        .on_key(move |s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| {
+            let plain = !(ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.shift);
+            if plain && ev.key == rune::Key::Enter && !tx.key_repeat() {
+                // Letters just typed on it: this Return ends the word; the next presses.
+                if !burst::<S>(false)(s, ev, tx) {
+                    s.account(on_return.clone(), tx);
+                }
+                return true;
+            }
+            false
+        })
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| s.account(action.clone(), tx))
 }
 
-/// What the form says about its test, add or sign-in, in one sentence.
-fn status_words(form: &Form, google_ready: bool, late: bool) -> Option<(String, bool)> {
-    Some(match form.status {
-        Status::Editing if form.kind == Kind::Google && form.step == crate::accounts::Step::Google && !google_ready => (NO_GOOGLE.to_owned(), false),
-        // Inbox closed while this address's sign-in waited on the browser (7N5).
-        Status::Editing if form.step == crate::accounts::Step::Address && let Some(a) = form.interrupted.as_deref().filter(|a| a.eq_ignore_ascii_case(form.address.text.trim())) => (crate::words::fill("Crypt closed before signing in as {address} finished. Continue to sign in again.", &[("address", a)]), false),
-        // What the engine's Discover had to say (couldn't find the server, offline, Bridge).
-        Status::Editing => return form.discovery.as_ref().and_then(|d| d.note.clone()).filter(|_| form.step == crate::accounts::Step::Password).map(|n| (n, false)),
-        Status::Looking => (format!("Looking up {}…", form.address.text.trim().rsplit('@').next().unwrap_or("the address")), false),
-        Status::Testing if form.reauth.is_some() => ("Checking…".to_owned(), false),
-        Status::Testing => (format!("Checking with {}…", form.host()), false),
-        Status::Tested => ("Connected. The account is ready to add.".to_owned(), false),
-        Status::Adding => ("Adding your mail…".to_owned(), false),
-        Status::Opening => ("Opening your browser…".to_owned(), false),
-        // Nothing back for a while: the page may be closed, or Google may have shown an error
-        // (an organisation that blocks the app never sends the person back).
-        // Thirty seconds and nothing back: the two likely causes, in one sentence beside Cancel and
-        // Open again (a provider's own error page never sends the browser back).
-        Status::Browser if late => (crate::words::fill("Not back yet? The page may have been closed, or {provider} showed an error on it. Open it again, or cancel.", &[("provider", if form.kind == Kind::Microsoft { "Microsoft" } else { "Google" })]), false),
-        Status::Browser => ("Finish signing in in your browser.".to_owned(), false),
-        Status::Paste => return None,
-        Status::Finishing => ("Finishing sign-in…".to_owned(), false),
+/// A step's sentence.
+fn sentence_row(k: &Kit, key: &str, words: impl Into<String>, problem: bool) -> El {
+    let i = theme::ink(k.dark);
+    row().key(key.to_owned()).w_full().px(24.0).pb(10.0).child(text(words.into()).font(ty::UI).color(if problem { k.c.danger.fg } else { i.muted }).wrap().w_full().role("status"))
+}
+
+/// Links on the sentences' edge (their own 12 pt inset taken back).
+fn links(key: &str, list: Vec<El>) -> Option<El> {
+    (!list.is_empty()).then(|| row().key(key.to_owned()).w_full().px(12.0).gap(2.0).flex_wrap().children(list))
+}
+
+/// What's wrong, in one sentence, where it isn't a field's (said under that).
+fn problem(form: &Form, ready: bool) -> Option<String> {
+    use crate::accounts::Step;
+    let f = match form.status {
+        Status::Failed(f) => f,
+        // Nothing on this step to mark.
+        Status::Incomplete(Field::Name, why) if form.step == Step::Google => return Some(why.to_owned()),
+        _ => return (form.step == Step::Google && !ready && !form.busy()).then(|| NO_GOOGLE.to_owned()),
+    };
+    let own = form.client.as_deref() != Some(crate::clients::BUILT_IN);
+    match (form.step, f) {
+        (Step::Address, Fault::Offline) => Some(crate::words::YOURE_OFFLINE.to_owned()),
         // Said under the field it names.
-        Status::Incomplete(..) => return None,
-        // A client's problem is said in the step, above what it leads to.
-        Status::Failed(Fault::Provider(p)) if crate::words::client_problem(p.reason).is_some() => return None,
-        // Signing an account in again (or with another client) and Google answered for another
-        // account, or not at all: the account it must be, by its address (7R5; the engine doesn't
-        // say which account Google signed in as here).
-        Status::Failed(Fault::AuthRequired) if form.kind == Kind::Google && form.reauth.is_some() && let Some(address) = form.reauth_address.as_deref() => {
-            (crate::words::fill("The sign-in didn't go through. Sign in again as {address}, choosing it if Google's page asks which account.", &[("address", address)]), true)
-        }
-        Status::Failed(f) if form.kind == Kind::Google => (google_sentence(f, form.reauth.is_some()).to_owned(), true),
-        // Microsoft's sign-in, said as Google's is (the same faults, the same words).
-        // A Microsoft setup problem is said in the step with what it leads to (ms_fixes).
-        Status::Failed(Fault::Provider(p)) if form.kind == Kind::Microsoft && crate::words::ms_problem(p.reason).is_some() => return None,
-        Status::Failed(f) if form.kind == Kind::Microsoft => (google_sentence(f, false).replace("Google", "Microsoft"), true),
-        Status::Failed(f) => (form_sentence(f, &form.host(), form.app_password().is_some()), true),
-    })
+        (Step::Password, f) if f == Fault::AuthRequired || crate::accounts::outgoing(f).is_some() => None,
+        (Step::Password, f) => Some(form_sentence(f, &form.host())),
+        (Step::Google | Step::Client, f) if form.kind == Kind::Microsoft => Some(match f {
+            Fault::Provider(p) if let Some((words, _)) = crate::words::ms_problem(p.reason) => words.to_owned(),
+            f => google_sentence(f, false, true).replace("Google", "Microsoft"),
+        }),
+        // Signing an account in again and Google answered for another account, or not at all: the
+        // account it must be, by its address (7R5).
+        (Step::Google, Fault::AuthRequired) if form.reauth.is_some() && let Some(address) = form.reauth_address.as_deref() => Some(crate::words::fill("Signing in didn't finish: choose {address} on Google's page.", &[("address", address)])),
+        (Step::Google | Step::Client, f) => Some(google_sentence(f, form.reauth.is_some(), own).to_owned()),
+        (Step::Address, f) => Some(sentence(f).to_owned()),
+    }
 }
 
-/// A sign-in fault as the form says it.
-fn google_sentence(f: Fault, again: bool) -> &'static str {
+/// A sign-in fault as the form says it. `own`: with a client of the person's own, whose setup
+/// problems are theirs to fix; the one this build carries has none they can.
+fn google_sentence(f: Fault, again: bool, own: bool) -> &'static str {
     match f {
-        Fault::AuthRequired if again => "The sign-in didn't go through. Try again with the same Google account.",
         // Refused in the browser, or the wait ran out (the page closed, or Google stopped it).
-        Fault::AuthRequired => "The sign-in didn't finish, so nothing was added. Sign in again; if Google said your organization blocks Crypt, ask whoever runs your account.",
-        Fault::Offline => "Google can't be reached right now.",
-        Fault::Full => "A sign-in is already waiting. Try again in a few minutes.",
+        Fault::AuthRequired => crate::words::SIGN_IN_UNFINISHED,
+        Fault::Offline => "Couldn't reach Google.",
+        Fault::Full => "Another sign-in is still waiting.",
         Fault::Invalid if again => "That Google account isn't this one.",
         // With the app's Google settings present (the form checks them first), the engine
         // refusing an add means Google signed in as an account that's already here (5W3).
-        Fault::Invalid => "That Google account is already in Crypt. To add another, choose it in Google's page.",
-        Fault::RateLimited(_) => "Google asked to wait a moment. Try again shortly.",
-        // Refused in Google's page, or blocked by the person's organisation, as soon as the
-        // engine reports it (5W2: it waited five minutes).
-        // Nothing ticked in Google's page: nothing can be read (the engine's readDenied).
-        Fault::Provider(p) if let Some((words, _)) = crate::words::client_problem(&p.reason) => words,
-        Fault::Provider(p) if p.reason == "readDenied" => "Google's page was left with nothing allowed, so Crypt can't read this mail. Sign in again and allow it.",
+        Fault::Invalid => "That Google account is already in Crypt.",
+        Fault::RateLimited(_) => "Google asked to wait a moment.",
         // An organisation's block (the engine's adminPolicy, round 7): theirs, not the
         // person's refusal (6R2).
-        Fault::Provider(p) if p.reason == "adminPolicy" => "Your organization doesn't let Crypt use this Google account. Ask whoever runs your account.",
-        Fault::Provider(p) if p.reason.contains("denied") || p.reason.contains("Denied") => "Crypt wasn't allowed on Google's page, so nothing was added. Sign in again to add it.",
-        Fault::Provider(p) if p.reason.contains("policy") || p.reason.contains("Policy") || p.reason.contains("org") => "Your organization doesn't let Crypt use this Google account. Ask whoever runs your account.",
+        Fault::Provider(p) if !own && p.reason == "adminPolicy" => "Your organization doesn't allow Crypt.",
+        Fault::Provider(p) if !own && crate::words::client_problem(p.reason).is_some() => crate::words::GOOGLE_REFUSED,
+        Fault::Provider(p) if let Some((words, _)) = crate::words::client_problem(p.reason) => words,
+        // Nothing ticked in Google's page: nothing can be read (the engine's readDenied).
+        Fault::Provider(p) if p.reason == "readDenied" => "Nothing was allowed on Google's page.",
+        Fault::Provider(p) if p.reason.contains("denied") || p.reason.contains("Denied") => "Crypt wasn't allowed on Google's page.",
+        Fault::Provider(p) if p.reason.contains("policy") || p.reason.contains("Policy") || p.reason.contains("org") => "Your organization doesn't allow Crypt.",
         other => sentence(other),
     }
 }
 
-/// A connection fault as the form says it, naming the server and the next step.
-fn form_sentence(f: Fault, host: &str, app_password: bool) -> String {
+/// A connection fault as the form says it, naming the server.
+fn form_sentence(f: Fault, host: &str) -> String {
     match f {
-        Fault::Offline => format!("Couldn't reach {host}. Check the server, or try again."),
-        Fault::AuthRequired if app_password => format!("{host} didn't accept that password. It needs an app password."),
-        Fault::AuthRequired => format!("{host} didn't accept that password."),
+        Fault::Offline => format!("Couldn't reach {host}."),
         Fault::Certificate => format!("{host}'s certificate isn't trusted, so nothing was sent to it."),
         // The engine's noAnswer (round 4): it took the connection and then said nothing (2R3).
-        Fault::Provider(p) if p.reason == "noAnswer" => format!("{host} took the connection but didn't answer. Try again, or check the server below."),
-        Fault::ServerRefused => format!("{host} refused the connection. Check the server."),
+        Fault::Provider(p) if p.reason == "noAnswer" => format!("{host} didn't answer."),
+        Fault::ServerRefused => format!("{host} refused the connection."),
         Fault::Invalid => "This account is already here, or a setting isn't valid.".to_owned(),
         other => sentence(other).to_owned(),
     }
@@ -792,22 +920,16 @@ fn form_sentence(f: Fault, host: &str, app_password: bool) -> String {
 
 /// The form's title: what it's adding, or which account it's signing in again.
 pub fn form_title(accounts: &Accounts) -> String {
-    if accounts.roles.is_some() {
-        return "Which folder is which?".to_owned();
+    if accounts.allowing.is_some() && accounts.writes.as_ref().is_some_and(|w| w.need.is_some()) {
+        return "Choose a folder".to_owned();
     }
-    if matches!(accounts.granted, Some((_, Some(_)))) {
-        return "Your mail is here".to_owned();
-    }
-    if accounts.first && accounts.form.reauth.is_none() && accounts.form.modify.is_none() {
-        return "Add your mail".to_owned();
-    }
-    if accounts.form.modify.is_some() {
+    if accounts.allowing.is_some() || accounts.form.modify.is_some() {
         return "Allow changes".to_owned();
     }
     match &accounts.form.reauth {
         Some(name) => format!("Sign in to {name} again"),
-        None if Kind::ALL.len() > 1 => "Add an account".to_owned(),
-        None => format!("Add an {} account", Kind::ALL[0].name()),
+        None if accounts.first => "Add your mail".to_owned(),
+        None => "Add an account".to_owned(),
     }
 }
 
@@ -833,52 +955,14 @@ pub fn trouble_words(mail: &Mail, a: &inbox_api::Account) -> Option<(String, boo
     }
     // The words are the composing agent's one set (words::trouble), not a second wording.
     match a.trouble {
-        Some(t) => Some((crate::words::fill("{trouble}.", &[("trouble", &crate::words::trouble(&t, mail.clock(), crate::words::server_of(a)))]), crate::words::trouble_acts(&t))),
+        Some(t) => Some((format!("{}.", sync_trouble(mail, a, &t)), crate::words::trouble_acts(&t))),
         None if sign_in_refused(a) => Some(("Needs to be signed in again.".to_owned(), true)),
+        None if let SyncState::Retry { cause, .. } = a.sync => Some((sync_sentence(cause).to_owned(), cause == Fault::Certificate)),
         None => None,
     }
 }
 
-/// After adding a Google account Google granted only reading: said once, with what won't work and
-/// the one action that changes it. Nowhere else as a badge.
-fn granted_step<S: Host>(k: &Kit, accounts: &Accounts, account: &str) -> El {
-    let i = theme::ink(k.dark);
-    if accounts.granted_imap {
-        return writes_step::<S>(k, accounts, account);
-    }
-    let body = col()
-        .key("granted-step")
-        .w_full()
-        .pt(10.0)
-        .pb(14.0)
-        .px(24.0)
-        .gap(6.0)
-        .child(text(crate::words::READ_ONLY).font(weight(ty::CONTROL, 560.0)).color(i.text).wrap().w_full())
-        .child(
-            text(if accounts.granted_imap {
-                "Archiving, deleting and starring on this server stay with your other mail app for now. New mail keeps arriving here."
-            } else {
-                "Archiving, deleting, starring, labels and sending need Google's permission."
-            })
-            .font(ty::UI)
-            .color(i.muted)
-            .wrap()
-            .w_full(),
-        )
-        .role("status");
-    let buttons = if accounts.granted_imap {
-        row().gap(6.0).center_y().child(button::<S>(k, "not-now", "Done", true, false, true, Action::NotNow))
-    } else {
-        row()
-            .gap(6.0)
-            .center_y()
-            .child(button::<S>(k, "not-now", "Not now", false, false, true, Action::NotNow))
-            .child(button::<S>(k, "allow-now", "Allow changes…", true, false, true, Action::AllowNow(account.to_owned())))
-    };
-    pinned(k, accounts, col().key("granted").w_full().child(body), buttons)
-}
-
-/// An IMAP or Microsoft account: letting Inbox change its mail on the server, in one step: what
+/// An IMAP or Microsoft account, from Settings: letting Inbox change its mail on the server: what
 /// will change, then Allow changes; where the server names no Archive or Trash folder, which of
 /// its folders it is (the engine refuses rather than guess).
 fn writes_step<S: Host>(k: &Kit, accounts: &Accounts, account: &str) -> El {
@@ -886,24 +970,15 @@ fn writes_step<S: Host>(k: &Kit, accounts: &Accounts, account: &str) -> El {
     let w = accounts.writes.as_ref().filter(|w| w.account == account);
     let busy = w.is_some_and(|w| w.request.is_some() || w.settling > 0);
     let need = w.and_then(|w| w.need);
+    let body = col().key("writes-step").w_full().pt(10.0);
     // Allowed: one line and Done.
     if w.is_some_and(|w| w.done) {
-        let body = col().key("writes-step").w_full().pt(10.0).pb(14.0).px(24.0).gap(6.0).child(text(if w.is_some_and(|w| w.no_move) { crate::words::WRITES_NO_MOVE } else { crate::words::WRITES_ON }).font(weight(ty::CONTROL, 560.0)).color(i.text).wrap().w_full().role("status"));
-        let buttons = row().gap(6.0).center_y().child(button::<S>(k, "writes-done", "Done", true, false, true, Action::NotNow));
-        return pinned(k, accounts, col().key("granted").w_full().child(body), buttons);
+        let words = if w.is_some_and(|w| w.no_move) { crate::words::WRITES_NO_MOVE } else { crate::words::WRITES_ON };
+        return step(accounts, body.child(sentence_row(k, "writes-words", words, false)), vec![primary::<S>(k, "writes-done", "Done", true, Action::NotNow)]);
     }
-    let mut body = col()
-        .key("writes-step")
-        .w_full()
-        .pt(10.0)
-        .pb(14.0)
-        .px(24.0)
-        .gap(6.0)
-        .child(text(crate::words::WRITES_ASK).font(weight(ty::CONTROL, 560.0)).color(i.text).wrap().w_full())
-        .child(text(crate::words::WRITES_WHAT).font(ty::UI).color(i.muted).wrap().w_full());
+    let mut body = body.child(sentence_row(k, "writes-words", need.map_or(crate::words::WRITES_WHAT, crate::words::writes_which), false));
     if let Some(need) = need {
-        body = body.child(text(crate::words::writes_which(need)).key("writes-which").font(weight(ty::UI, 560.0)).color(i.text).wrap().w_full().pt(6.0).role("status"));
-        let mut list = col().key("writes-folders").w_full().gap(2.0).ml(-12.0).items_start();
+        let mut list = col().key("writes-folders").w_full().px(12.0).pb(10.0).gap(2.0).items_start();
         for (owner, id, name) in &accounts.folders_of {
             if owner != account {
                 continue;
@@ -913,46 +988,30 @@ fn writes_step<S: Host>(k: &Kit, accounts: &Accounts, account: &str) -> El {
         if accounts.folders_of.iter().any(|(o, _, _)| o == account) {
             body = body.child(list);
         } else {
-            body = body.child(text(crate::words::NO_FOLDER_TO_CHOOSE).font(ty::UI).color(i.muted).wrap().w_full());
+            body = body.child(row().w_full().px(24.0).pb(10.0).child(text(crate::words::NO_FOLDER_TO_CHOOSE).font(ty::UI).color(i.muted).wrap().w_full()));
         }
     }
+    let mut foot = Vec::new();
     if let Some(why) = w.and_then(|w| w.failed.as_deref()) {
-        body = body.child(text(why.to_owned()).font(ty::UI).color(k.c.danger.fg).wrap().w_full().role("status"));
+        foot.push(sentence_row(k, "writes-problem", why, true));
     }
-    let buttons = row()
-        .gap(6.0)
-        .center_y()
-        .child(button::<S>(k, "not-now", "Not now", false, false, true, Action::NotNow))
-        .children(need.is_none().then(|| button::<S>(k, "allow-writes", if busy { "Allowing…" } else { "Allow changes" }, true, false, !busy, Action::AllowWrites(account.to_owned()))));
-    pinned(k, accounts, col().key("granted").w_full().child(body), buttons)
+    if need.is_none() {
+        foot.push(primary::<S>(k, "allow-writes", if busy { "Allowing…" } else { "Allow changes" }, !busy, Action::AllowWrites(account.to_owned())));
+    }
+    step(accounts, body, foot)
 }
 
-/// Google signed in as another account than the address typed (6W5): which, and what now.
+/// Google signed in as another account than the address typed (6W5): sign in again as the one
+/// typed, or keep this one.
 fn other_step<S: Host>(k: &Kit, accounts: &Accounts, signed: &str, typed: &str) -> El {
-    let i = theme::ink(k.dark);
-    let body = col()
-        .key("other-account")
-        .w_full()
-        .pt(4.0)
-        .pb(14.0)
-        .px(24.0)
-        .gap(6.0)
-        .child(text(crate::words::fill("You signed in as {signed}, not {typed}.", &[("signed", signed), ("typed", typed)])).font(weight(ty::CONTROL, 560.0)).color(i.text).wrap().w_full())
-        .child(text(if accounts.other_reauth {
-            crate::words::fill("Sign in again as {typed}, choosing it if Google's page asks which account.", &[("typed", typed)])
-        } else if accounts.other_here {
-            // Already here: nothing to keep (7R4).
-            crate::words::fill("{signed} is already in Crypt. Sign in again as {typed}, choosing it on Google's page.", &[("signed", signed), ("typed", typed)])
-        } else {
-            crate::words::fill("Nothing is added yet. Keep {signed} instead, or sign in again as {typed}.", &[("signed", signed), ("typed", typed)])
-        }).font(ty::UI).color(i.muted).wrap().w_full())
-        .role("status");
-    let mut buttons = row().gap(6.0).center_y();
+    // Already here: nothing to keep (7R4).
+    let words = if accounts.other_here { "You signed in as {signed}, which is already in Crypt." } else { "You signed in as {signed}, not {typed}." };
+    let body = col().key("other-account").w_full().pt(step_top(true)).child(sentence_row(k, "other-words", crate::words::fill(words, &[("signed", signed), ("typed", typed)]), false));
+    let mut foot = vec![primary::<S>(k, "sign-in-again", &crate::words::fill("Sign in as {typed}", &[("typed", typed)]), true, Action::SignInAgainForTyped)];
     if !accounts.other_here && !accounts.other_reauth {
-        buttons = buttons.child(button::<S>(k, "keep-other", "Keep", false, false, true, Action::KeepOther));
+        foot.extend(links("other-links", vec![button::<S>(k, "keep-other", &crate::words::fill("Keep {signed}", &[("signed", signed)]), false, false, true, Action::KeepOther)]));
     }
-    let buttons = buttons.child(button::<S>(k, "sign-in-again", "Sign in again", true, false, true, Action::SignInAgainForTyped));
-    pinned(k, accounts, body, buttons)
+    step(accounts, body, foot)
 }
 
 /// A role's name in the step and in Settings.
@@ -963,17 +1022,6 @@ fn role_label(role: &str) -> &'static str {
         "archive" => "Archive",
         "trash" => "Trash",
         _ => "Spam",
-    }
-}
-
-/// What doesn't work while a role has no folder, as a phrase.
-fn without(role: &str) -> &'static str {
-    match role {
-        "sent" => "sent mail isn't filed in a Sent folder",
-        "drafts" => "drafts aren't kept on the server",
-        "archive" => "Archive isn't offered",
-        "trash" => "Delete isn't offered",
-        _ => "spam isn't set apart",
     }
 }
 
@@ -1022,38 +1070,6 @@ fn role_row<S: Host>(k: &Kit, key: String, role: &'static str, folders: &[(Strin
     label_row(k, &format!("role-{role}"), role_label(role), k.interactive(b))
 }
 
-/// After adding an IMAP account whose server doesn't name its Sent, Drafts, Archive, Trash or
-/// Junk folder: which is which, pre-filled from the engine's suggestions. Skipping is fine; the
-/// line under the rows says what won't work while a role has no folder.
-fn roles_step<S: Host>(k: &Kit, accounts: &Accounts, step: &crate::accounts::RolesStep) -> El {
-    let i = theme::ink(k.dark);
-    let mut body = col().key("roles-step").w_full().pt(4.0).pb(8.0);
-    if step.account.is_none() {
-        body = body.child(row().key("roles-wait").w_full().h(48.0).px(24.0).center_y().child(text("Looking at the account's folders…").font(ty::CONTROL).color(i.muted)).role("status"));
-        let buttons = row().gap(6.0).center_y().child(button::<S>(k, "roles-skip", "Skip", false, false, true, Action::RolesSkip));
-        return pinned(k, accounts, body, buttons);
-    }
-    body = body.child(row().key("roles-why").w_full().px(24.0).pt(6.0).pb(10.0).child(text(if step.picks.iter().any(|p| p.2) { "This server doesn't name all of these folders. Choose the rest here, or later in Settings." } else { "This server doesn't say which folders hold sent mail, drafts and the rest. Choose them here, or later in Settings." }).font(ty::UI).color(i.muted).wrap().w_full()));
-    for (role, current, _) in &step.picks {
-        let role: &'static str = role;
-        body = body.child(role_row::<S>(k, format!("role-pick-{role}"), role, &step.folders, current.as_deref(), move |m| Action::PickRole(role, m)));
-    }
-    let missing: Vec<String> = step.picks.iter().filter(|p| p.1.is_none()).map(|p| format!("without {} {} folder, {}", if role_label(p.0).starts_with(['A', 'E', 'I', 'O', 'U']) { "an" } else { "a" }, role_label(p.0), without(p.0))).collect();
-    if !missing.is_empty() {
-        let mut words = format!("{}.", missing.join("; "));
-        if let Some(c) = words.get_mut(0..1) {
-            c.make_ascii_uppercase();
-        }
-        body = body.child(row().key("roles-without").w_full().px(24.0).pt(8.0).child(text(words).font(ty::UI).color(i.muted).wrap().w_full()).role("status"));
-    }
-    let buttons = row()
-        .gap(6.0)
-        .center_y()
-        .child(button::<S>(k, "roles-skip", "Skip", false, false, true, Action::RolesSkip))
-        .child(button::<S>(k, "roles-done", "Done", true, false, true, Action::RolesDone));
-    pinned(k, accounts, body, buttons)
-}
-
 /// Settings › Accounts, for the composing agent to place under an IMAP account: which of its
 /// folders is Sent, Drafts, Archive, Trash and Junk, each a menu that names it at once
 /// (SetMailboxRole). None for an account that isn't IMAP or has no folders yet.
@@ -1089,35 +1105,29 @@ pub fn form_on_page<S: Host>(k: &Kit, accounts: &Accounts, room: f32) -> El {
     e
 }
 
-/// The foot: what the form has to say on the left, its buttons on the right.
-/// A step's content over its buttons: the content scrolls in the room the window leaves (a
-/// sheet at 640x440: the folder step's Done sat under the sheet's edge), the rule and the
-/// buttons stay at its foot, in sight.
-fn pinned(k: &Kit, accounts: &Accounts, content: El, buttons: El) -> El {
-    let i = theme::ink(k.dark);
+/// A step's gap over its first line: more under a sheet's title where that's a field or a sentence.
+fn step_top(bare: bool) -> f32 {
+    if bare && PAGE_ROOM.get().is_none() { 14.0 } else { 4.0 }
+}
+
+/// A step: its fields, which scroll in the room the window leaves, then its button and links at
+/// its foot, in sight (a sheet at 640x440).
+fn step(accounts: &Accounts, content: El, foot: Vec<El>) -> El {
     let window = rune::memo::layout_size("window").map_or(900.0, |[_, h]| h);
-    // The sheet's top gap, its own foot gap, its title and this foot (shell's sheet()); on the
-    // first run's page, what the page gives less this foot and its rule.
+    // The sheet's top gap, its own foot gap, its title (shell's sheet()) and this foot; on the
+    // first run's page, what the page gives less this foot.
     let top = if window < 760.0 { 24.0 } else { 64.0 };
+    let foot_h = 18.0 + 42.0 * foot.len() as f32;
     let room = match PAGE_ROOM.get() {
-        Some(page) => (page - 67.0).max(120.0),
-        None => (window - top - 24.0 - 57.0 - 66.0).max(120.0),
+        Some(page) => (page - foot_h).max(72.0),
+        None => (window - top - 24.0 - 57.0 - foot_h).max(72.0),
     };
     col()
         .key("form-pinned")
         .w_full()
         // Named for the step it holds, not a bare "scroll area" (68, 101).
         .child(col().key("form-scroll").label(form_title(accounts)).w_full().max_h(room).scroll(rune::ScrollSpec { stick_bottom: false }).scroll_edge_fade(16.0).child(content))
-        .child(el().h(1.0).w_full().fill(i.rule).a11y_hidden())
-        .child(foot(k, accounts, buttons))
-}
-
-fn foot(k: &Kit, accounts: &Accounts, buttons: El) -> El {
-    let i = theme::ink(k.dark);
-    let form = &accounts.form;
-    let (words, problem) = status_words(form, accounts.google_ready, accounts.browser_late).unwrap_or_default();
-    let status = text(words).key("form-status").font(ty::UI).color(if problem { k.c.danger.fg } else { i.muted }).wrap().grow(1.0).shrink().min_w(0.0).role("status");
-    row().key("form-foot").w_full().px(24.0).pt(10.0).pb(16.0).gap(16.0).items_start().child(row().grow(1.0).min_w(0.0).min_h(30.0).center_y().child(status)).child(buttons)
+        .child(col().key("form-foot").w_full().pt(2.0).pb(14.0).children(foot))
 }
 
 /// Typing on one of this surface's controls, not a field (the composer's rule): a letter goes to
@@ -1155,24 +1165,21 @@ fn burst<S: Host>(form: bool) -> impl Fn(&mut S, &rune::KeyEvent, &mut Tx) -> bo
     }
 }
 
-/// The add account form's body: the kind, its fields, then what happened and the buttons.
+/// The add account form's body: the step it's on.
 pub fn form<S: Host>(k: &Kit, accounts: &Accounts) -> El {
     if let Some((_, signed, typed)) = &accounts.other {
         return other_step::<S>(k, accounts, signed, typed);
     }
-    if let Some((_, Some(account))) = &accounts.granted {
-        return granted_step::<S>(k, accounts, account);
-    }
-    if let Some(step) = &accounts.roles {
-        return roles_step::<S>(k, accounts, step).on_key(burst::<S>(false));
+    if let Some(account) = &accounts.allowing {
+        return writes_step::<S>(k, accounts, account);
     }
     let f = &accounts.form;
-    let body = col().key("account-form").w_full().pt(4.0).pb(8.0);
+    let body = col().key("account-form").w_full().pt(step_top(f.step == crate::accounts::Step::Address || (f.reauth.is_some() && f.kind == Kind::Imap)));
     // Round the whole step, its buttons too (they sit in the pinned foot, outside the fields'
     // column): letters typed on Continue go to the field, not into nothing.
     let step = if f.reauth.is_some() && f.kind == Kind::Imap {
         password_form::<S>(k, accounts, body)
-    } else if f.reauth.is_some() || f.modify.is_some() {
+    } else if f.modify.is_some() || (f.reauth.is_some() && f.step != crate::accounts::Step::Client) {
         google_form::<S>(k, accounts, body)
     } else {
         match f.step {
@@ -1187,85 +1194,169 @@ pub fn form<S: Host>(k: &Kit, accounts: &Accounts) -> El {
 
 /// The first step: the address alone, and Continue. What it is decides the rest.
 fn address_step<S: Host>(k: &Kit, accounts: &Accounts, body: El) -> El {
-    let f = &accounts.form;
-    let body = body.child(el().h(8.0).a11y_hidden()).child(field::<S>(k, f, "address", "Email address", &f.address, Field::Address, "you@example.com", false, Action::Continue)).child(el().h(8.0).a11y_hidden());
-    let buttons = row().gap(6.0).center_y().child(button::<S>(k, "continue", "Continue", true, false, !f.busy(), Action::Continue));
-    pinned(k, accounts, body, buttons)
-}
-
-/// Google sign-in needs a client of the person's own and none fits: its ID and secret, pasted
-/// (the download Google offers fills both), checked as typed, and Google's page for making one.
-/// No more than that: the rest is Google's page.
-fn client_step<S: Host>(k: &Kit, accounts: &Accounts, body: El) -> El {
+    use crate::parts::{mark, reveal};
     let i = theme::ink(k.dark);
     let f = &accounts.form;
-    let mut body = if f.client_only { body.child(el().h(4.0).a11y_hidden()) } else { body.child(address_line::<S>(k, f)) };
-    // A Microsoft address: the same step, its app registration's ID alone (no secret).
-    if f.kind == Kind::Microsoft {
-        let id = crate::microsoft::check_app_id(&f.client_id.text);
-        body = body
-            .child(row().key("client-line").w_full().px(24.0).pb(10.0).child(text(crate::words::MS_APP_NEEDED).font(ty::UI).color(i.muted).wrap().w_full()))
-            .child(stacked::<S>(k, f, "client-id", "Application (client) ID", &f.client_id, Field::ClientId, "1a2b3c4d-…", false, id.as_ref().err().copied()))
-            .child(el().h(4.0).a11y_hidden());
-        let ready = id.is_ok() && !f.busy();
-        let buttons = row()
-            .gap(6.0)
-            .center_y()
-            .child(link::<S>(k, "open-console", "Open Microsoft Entra", Action::OpenConsole(crate::microsoft::PORTAL.to_owned())))
-            .child(button::<S>(k, "save-client", "Continue", true, false, ready, Action::SaveClient));
-        return pinned(k, accounts, body, buttons);
-    }
-    body = body
-        // From Settings the sheet's title says what this is; adding an account, the one sentence.
-        .children((!f.client_only).then(|| row().key("client-line").w_full().px(24.0).pb(10.0).child(text(crate::words::CLIENT_NEEDED).font(ty::UI).color(i.muted).wrap().w_full())));
-    if f.client_only {
-        body = body.child(stacked::<S>(k, f, "client-name", "Name", &f.client_name, Field::ClientName, "Personal", false, None));
-    }
-    let id = crate::clients::check_id(&f.client_id.text);
-    let secret = crate::clients::check_secret(&f.client_secret.text);
-    body = body
-        .child(stacked::<S>(k, f, "client-id", "Client ID", &f.client_id, Field::ClientId, "…apps.googleusercontent.com", false, id.as_ref().err().copied()))
-        .child(stacked::<S>(k, f, "client-secret", "Client secret", &f.client_secret, Field::ClientSecret, "GOCSPX-…", true, secret.as_ref().err().copied()))
-        .child(el().h(4.0).a11y_hidden());
-    let ready = id.is_ok() && secret.is_ok() && !f.busy();
-    // The file Google offers to download, chosen (dropping it on the window does the same).
-    body = body.child(row().key("client-file").w_full().px(12.0).pb(4.0).child(button::<S>(k, "choose-client-file", crate::words::CLIENT_FILE, false, false, !f.busy(), Action::ChooseClientFile)));
-    // Google's page beside Continue, in the foot: the fields keep the step's room (every state
-    // of it fits a 640x440 window, both fields whole).
-    let buttons = row()
-        .gap(6.0)
-        .center_y()
-        .child(link::<S>(k, "open-console", "Open Google Cloud", Action::OpenConsole(crate::clients::CONSOLE.to_owned())))
-        .child(button::<S>(k, "save-client", if f.client_only { "Add client" } else { "Continue" }, true, false, ready, Action::SaveClient));
-    pinned(k, accounts, body, buttons)
-}
-
-/// A field with its label above it, the sheet's whole width (a pasted ID is long), and what's
-/// wrong with it under it: as typed once there's something in it, or the form's own word.
-#[allow(clippy::too_many_arguments)]
-fn stacked<S: Host>(k: &Kit, f: &Form, key: &str, label: &str, edit: &TextEdit, which: Field, placeholder: &str, secure: bool, typed: Option<&'static str>) -> El {
-    let i = theme::ink(k.dark);
-    let mut input = TextInput::new(edit)
-        .placeholder(placeholder)
-        .label(label)
-        .width(None)
-        .invalid(names(f.status) == Some(which))
-        .disabled(f.busy())
-        .on_edit(move |s: &mut S| s.form_edit(which))
-        .on_change(move |s: &mut S, tx: &mut Tx| s.account(Action::Edited(which), tx))
-        .on_submit(move |s: &mut S, tx: &mut Tx| s.account(Action::SaveClient, tx));
-    if secure {
-        input = input.secure();
-    }
-    let problem = match f.status {
-        Status::Incomplete(x, why) if x == which => Some(why),
-        _ => typed.filter(|_| !edit.text.trim().is_empty()),
+    let look = f.look.as_ref();
+    let provider = look.and_then(|l| inbox_api::providers::by_id(&l.id));
+    // The first-run page's line and privacy link: for someone with no account of their own.
+    let first = PAGE_ROOM.get().is_some() && accounts.first && f.reauth.is_none();
+    // Its room kept at the field's end: the provider's logo grows in there once Crypt knows whose
+    // mail the address is (nothing moves for it). It doesn't fly to the next step's address line:
+    // from the field's end to the line's start it crossed the address itself.
+    let slot = row()
+        .key("brand-slot")
+        .size(26.0, 26.0)
+        .center()
+        .animated_changes()
+        .transition(rune::Transition::none())
+        .children(look.map(|l| reveal::logo_in(mark::look_mark(k, Some(l), 22.0).key(format!("brand-{}", l.id)).motion(reveal::STEP))));
+    let body = body.children(first.then(|| sentence_row(k, "first-words", crate::words::FIRST_WORDS, false))).child(address_field::<S>(k, f, slot));
+    // Google's own page warns about Crypt's client first: the line says what to choose.
+    let warns = provider.is_some_and(|p| p.kind == inbox_api::providers::Kind::Google) && accounts.clients.by_id(crate::clients::BUILT_IN).is_some();
+    // A domain one letter from a provider's own is a typo, almost always: its own domain, offered.
+    // Once the typing has paused (the address's lookup has gone out, or come back), never mid-word:
+    // "gmail.co" on the way to "gmail.com" is one letter from it too.
+    let typed = f.address.text.trim();
+    let key = typed.to_ascii_lowercase();
+    let paused = f.peeked.as_ref().is_some_and(|p| p.address == key) || f.lookup.as_ref().is_some_and(|l| l.address == key && l.request.is_some());
+    let suggest = (f.look.is_none() && !f.busy() && paused).then(|| crate::accounts::near_miss(typed)).flatten();
+    // One line in the provider's own words (its room kept), or that a lookup is running.
+    let help = match (provider, look) {
+        (Some(_), Some(_)) if warns => Some(crate::words::GOOGLE_WARNS.to_owned()),
+        // Microsoft's sign-in that this build can't do for the address: said now, not a step later.
+        (Some(p), Some(_)) if p.kind == inbox_api::providers::Kind::Microsoft && crate::microsoft::built_in_for(f.address.text.trim()).is_none() => {
+            Some(if crate::microsoft::personal(f.address.text.trim()) { crate::words::MS_NOT_READY_SHORT } else { crate::words::MS_WORK_SHORT }.to_owned())
+        }
+        (Some(p), Some(l)) => Some(crate::words::provider_help(p, &l.name)),
+        _ if f.lookup.as_ref().is_some_and(|l| l.said && l.request.is_some()) => f.address.text.trim().rsplit_once('@').map(|(_, d)| crate::words::fill(crate::words::LOOKING_UP, &[("domain", d)])),
+        _ => None,
     };
-    let mut c = col().key(format!("{key}-stack")).w_full().px(24.0).pb(8.0).gap(5.0).child(text(label.to_owned()).font(weight(ty::UI, 520.0)).color(i.text).a11y_hidden()).child(input.build(k).key(format!("account-field-{key}")).w_full());
-    if let Some(why) = problem {
-        c = c.child(text(why.to_owned()).key(format!("{key}-problem")).font(ty::UI).color(k.c.danger.fg).wrap().w_full().role("status"));
+    // The typo's sentence goes in the line where nothing else is said, with the one link it needs.
+    let (help, fix) = match (help, suggest) {
+        (Some(words), _) => (Some(words), None),
+        (None, Some(d)) => (Some(crate::words::did_you_mean(d)), Some(d)),
+        (None, None) => (None, None),
+    };
+    let body = body.child(reveal::line("address-help", help.clone(), ty::UI, i.muted, 19.0, 24.0).mt(-2.0).mb(6.0));
+    let mut foot = Vec::new();
+    let offline = f.status == Status::Failed(Fault::Offline);
+    // Continue found a provider with no IMAP: its own words on what it offers instead.
+    let no_imap = f.discovery.as_ref().filter(|d| d.no_imap && d.id.is_some() && d.id.as_deref() == look.map(|l| l.id.as_str())).and_then(|d| d.note.clone());
+    if let Some(words) = problem(f, true) {
+        foot.push(sentence_row(k, "form-status", words, true));
+    } else if let Some(words) = f.unfinished.clone().filter(|_| f.status == Status::Editing) {
+        foot.push(sentence_row(k, "form-status", words, false));
+    } else if let Some(words) = no_imap.clone() {
+        foot.push(sentence_row(k, "form-note", words, false));
+    } else if let Some(words) = provider.filter(|p| p.kind == inbox_api::providers::Kind::Unsupported).and_then(|p| p.note) {
+        // No IMAP by its record: its own words now, as Continue would have said them (its button
+        // is the way back, so there is no Continue to say them after).
+        foot.push(sentence_row(k, "form-note", words.to_owned(), false));
     }
-    c
+    // "Continue with Google": Google's (or Microsoft's) sign-in opens from here, with its logo.
+    // Microsoft's sign-in only where this build carries a registration for the address: the button
+    // doesn't promise what the next step can't do.
+    let sign_in = provider
+        .map(|p| p.kind)
+        .filter(|k| matches!(k, inbox_api::providers::Kind::Google) || (*k == inbox_api::providers::Kind::Microsoft && crate::microsoft::built_in_for(f.address.text.trim()).is_some()));
+    let label = match sign_in {
+        Some(inbox_api::providers::Kind::Google) => crate::words::continue_with("Google"),
+        Some(_) => crate::words::continue_with("Microsoft"),
+        None => crate::words::CONTINUE.to_owned(),
+    };
+    let lead = sign_in.map(|kind| reveal::lead_in(mark::sign_in_mark(kind == inbox_api::providers::Kind::Microsoft, 20.0).key(format!("lead-{kind:?}"))));
+    // An address no step after this one can add (a provider with no IMAP, a personal Microsoft
+    // address this build can't sign in): the button is the way back (another address); for
+    // Microsoft, the developer's own registration is a quiet link after it.
+    let ms_blocked = crate::accounts::ms_blocked(f);
+    let mut go = if crate::accounts::no_way_in(f) {
+        primary_button::<S>(k, "other-address", crate::words::USE_ANOTHER_ADDRESS, None, !f.busy(), Action::OtherAddress)
+    } else {
+        primary_button::<S>(k, "continue", &label, lead, !f.busy(), Action::Continue)
+    };
+    // The line isn't focusable: the button says it too, so a screen reader hears it here.
+    if let Some(words) = &help {
+        go = go.description(words.clone());
+    }
+    foot.push(row().w_full().px(24.0).pb(6.0).child(go));
+    // Other ways in without the browser, its servers filled in by hand where they couldn't be
+    // looked up (or it has no IMAP), and what Crypt keeps on the page a new person starts from.
+    let mut list = Vec::new();
+    // A typo's one action, before the other ways in: the provider's own domain, in place of the
+    // one typed.
+    if let Some(d) = fix {
+        list.push(link::<S>(k, "fix-domain", &crate::words::use_domain(d), Action::FixDomain(d.to_owned())));
+    }
+    if provider.is_some_and(|p| p.kind == inbox_api::providers::Kind::Google) && !f.busy() {
+        list.push(button::<S>(k, "ways", crate::words::OTHER_WAYS, false, false, true, Action::WaysFirst));
+    }
+    if ms_blocked {
+        list.push(button::<S>(k, "own-microsoft", crate::words::USE_OWN_APP, false, false, true, Action::OwnFromAddress));
+    }
+    // Its servers couldn't be looked up, or it has no IMAP: they can still be filled in by hand.
+    if offline || no_imap.is_some() {
+        list.push(button::<S>(k, "server-settings", crate::words::SERVER_SETTINGS, false, false, true, Action::UsePassword));
+    }
+    // A new person's page says where their mail stays, with the page that says more.
+    if first {
+        list.push(link::<S>(k, "privacy", crate::words::PRIVACY, Action::OpenConsole(crate::words::PRIVACY_URL.to_owned())));
+    }
+    foot.extend(links("address-links", list));
+    step(accounts, body, foot)
+}
+
+/// A client of the person's own: Google's ID and secret (the file Google offers fills both,
+/// chosen or dropped on the window), or Microsoft's registration ID alone (no secret).
+fn client_step<S: Host>(k: &Kit, accounts: &Accounts, body: El) -> El {
+    let f = &accounts.form;
+    let microsoft = f.kind == Kind::Microsoft;
+    // A Microsoft address this build has no registration for: the person's own, asked for first.
+    let needs_own = microsoft && !f.ms_own && f.reauth.is_none() && crate::microsoft::built_in_for(f.address.text.trim()).is_none();
+    let mut body = body.children((f.reauth.is_none()).then(|| address_line::<S>(k, f)));
+    let ready = if microsoft {
+        let id = crate::microsoft::check_app_id(&f.client_id.text);
+        if needs_own {
+            // One sentence: a personal address can't sign in yet, a work one needs its
+            // organization's registration.
+            body = body.child(sentence_row(k, "client-line", if crate::microsoft::personal(f.address.text.trim()) { crate::words::MS_NOT_READY } else { crate::words::MS_WORK }, false));
+        } else {
+            body = body
+                .child(sentence_row(k, "client-line", crate::words::MS_APP_NEEDED, false))
+                .children(links("client-links", vec![link::<S>(k, "open-console", "Open Microsoft Entra", Action::OpenConsole(crate::microsoft::PORTAL.to_owned()))]))
+                .child(el().h(6.0).a11y_hidden())
+                .child(field::<S>(k, f, "client-id", "Application (client) ID", &f.client_id, Field::ClientId, false, Action::SaveClient, id.as_ref().err().copied()));
+        }
+        id.is_ok()
+    } else {
+        let id = crate::clients::check_id(&f.client_id.text);
+        let secret = crate::clients::check_secret(&f.client_secret.text);
+        body = body
+            .child(sentence_row(k, "client-line", crate::words::CLIENT_NEEDED, false))
+            .children(links(
+                "client-links",
+                vec![
+                    link::<S>(k, "open-console", "Open Google Cloud", Action::OpenConsole(crate::clients::CONSOLE.to_owned())),
+                    button::<S>(k, "choose-client-file", crate::words::CLIENT_FILE, false, false, !f.busy(), Action::ChooseClientFile),
+                ],
+            ))
+            .child(el().h(6.0).a11y_hidden())
+            .child(field::<S>(k, f, "client-id", "Client ID", &f.client_id, Field::ClientId, false, Action::SaveClient, id.as_ref().err().copied()))
+            .child(field::<S>(k, f, "client-secret", "Client secret", &f.client_secret, Field::ClientSecret, true, Action::SaveClient, secret.as_ref().err().copied()));
+        id.is_ok() && secret.is_ok()
+    };
+    let mut foot = Vec::new();
+    if let Some(words) = problem(f, true) {
+        foot.push(sentence_row(k, "form-status", words, true));
+    }
+    if needs_own {
+        // Its form, and the ways to connect, where this build can't sign the address in itself.
+        foot.extend(links("client-links", vec![button::<S>(k, "own-microsoft", crate::words::USE_OWN_APP, false, false, true, Action::OwnMicrosoft)]));
+    } else {
+        foot.push(primary::<S>(k, "save-client", if f.busy() { crate::words::CHECKING } else { crate::words::CONTINUE }, ready && !f.busy(), Action::SaveClient));
+    }
+    foot.extend(ways::<S>(k, accounts, Vec::new()));
+    step(accounts, body, foot)
 }
 
 /// A client's ID, its start shown and the whole of it copied: an administrator trusts a client
@@ -1297,102 +1388,88 @@ fn link<S: Host>(k: &Kit, key: &str, label: &str, action: Action) -> El {
     .on_press_tx(move |s: &mut S, tx: &mut Tx| s.account(action.clone(), tx))
 }
 
-/// Which client a sign-in uses, named when there's more than one, with a quiet Change that lists
-/// the others (and a new one).
-fn client_choice<S: Host>(k: &Kit, accounts: &Accounts) -> Option<El> {
-    let i = theme::ink(k.dark);
+/// The other ways to connect this address, easiest first: one by its name, more behind "Other ways
+/// to connect", and all of them once a way has failed or been backed out of. `first`: the step's
+/// own links, before them.
+fn ways<S: Host>(k: &Kit, accounts: &Accounts, first: Vec<El>) -> Option<El> {
+    use crate::accounts::{Provider, Step};
     let f = &accounts.form;
-    let c = &accounts.clients;
-    let chosen = f.client.as_deref()?;
-    let x = c.by_id(chosen);
-    // The client a person already has, named by what they know: the account that signs in with
-    // it (a second address offered the first one's client, the configuration file's included).
-    let used_by = x.and_then(|x| x.accounts.first()).cloned();
-    // The client this build carries is named with its Change even alone: the person's own client
-    // is under it.
-    let built_in = x.is_some_and(|x| x.built_in);
-    if used_by.is_none() && c.list.len() < 2 && !f.picking_client && !built_in {
-        return None;
+    if f.busy() || f.modify.is_some() {
+        return links("ways", first);
     }
-    let words = match (x, &used_by) {
-        (Some(_), _) if built_in => "With Crypt's Google client".to_owned(),
-        // Signing an account in again: its own client.
-        (Some(x), _) if f.reauth.is_some() && x.legacy => "With its configuration file's client".to_owned(),
-        (Some(x), _) if f.reauth.is_some() => crate::words::fill("With its client “{name}”", &[("name", &x.name)]),
-        (Some(x), Some(account)) if x.legacy => crate::words::fill("With the client {account} uses", &[("account", account)]),
-        (Some(x), Some(account)) => crate::words::fill("With “{name}”, the client {account} uses", &[("name", &x.name), ("account", account)]),
-        (Some(x), None) => crate::words::fill("With your client “{name}”", &[("name", &x.name)]),
-        (None, _) => "With your client".to_owned(),
-    };
-    let mut block = col().key("client-choice").w_full().px(24.0).pb(6.0).gap(4.0).child(
-        row()
-            .w_full()
-            .gap(8.0)
-            .center_y()
-            .child(text(words).key("client-named").font(ty::UI).color(i.muted).wrap().grow(1.0).shrink().min_w(0.0))
-            .child(row().ml(-6.0).child(button::<S>(k, "change-client", if f.picking_client { "Done" } else { "Change" }, false, false, !f.busy(), Action::ToggleClients))),
-    );
-    if f.picking_client {
-        let mut list = col().key("client-list").w_full().gap(2.0).ml(-12.0).items_start();
-        for x in c.list.iter().filter(|x| x.id != chosen) {
-            list = list.child(button::<S>(k, &format!("use-client-{}", x.id), &crate::words::fill("Use “{name}”", &[("name", &x.name)]), false, false, !f.busy(), Action::PickClient(x.id.clone())));
+    let way = |key: &str, label: &str, action: Action| button::<S>(k, key, label, false, false, true, action);
+    let mut list = Vec::new();
+    let google = matches!(f.discovery.as_ref().map(|d| &d.provider), Some(Provider::Google)) || (f.reauth.is_some() && f.kind == Kind::Google);
+    if google {
+        for x in &accounts.clients.list {
+            if f.step == Step::Google && f.client.as_deref() == Some(x.id.as_str()) {
+                continue;
+            }
+            let label = if x.built_in { crate::words::sign_in_with("Google") } else { crate::words::fill("Use “{name}”", &[("name", &x.name)]) };
+            list.push(way(&format!("use-client-{}", x.id), &label, Action::PickClient(x.id.clone())));
         }
-        list = list.child(button::<S>(k, "new-client", "Add a client…", false, false, !f.busy(), Action::NewClient));
-        block = block.child(list);
+        if f.step != Step::Password && f.reauth.is_none() && f.by_password().is_some() {
+            list.push(way("way-app-password", crate::words::USE_APP_PASSWORD, Action::UsePassword));
+        }
+        if f.step != Step::Client {
+            // On one of their own already: another.
+            let own = f.step == Step::Google && f.client.as_deref().is_some_and(|c| c != crate::clients::BUILT_IN);
+            list.push(way("way-client", if own { crate::words::USE_ANOTHER_CLIENT } else { crate::words::USE_OWN_CLIENT }, Action::NewClient));
+        }
+    } else if f.kind == Kind::Microsoft {
+        match f.step {
+            Step::Client if crate::microsoft::built_in_for(f.address.text.trim()).is_some() => list.push(way("way-microsoft", &crate::words::sign_in_with("Microsoft"), Action::UseMicrosoft)),
+            Step::Google => {
+                let own = accounts.ms_app.as_ref().is_some_and(|a| !a.client_id.is_empty());
+                list.push(way("way-client", if own { crate::words::USE_ANOTHER_APP } else { crate::words::USE_OWN_APP }, Action::NewClient));
+            }
+            _ => {}
+        }
     }
-    Some(block)
+    let failed = matches!(f.status, Status::Failed(_)) || (f.step == Step::Google && f.kind == Kind::Google && !accounts.google_ready);
+    if list.len() > 1 && !f.ways_open && !failed {
+        list = vec![button::<S>(k, "ways", crate::words::OTHER_WAYS, false, false, true, Action::Ways)];
+    }
+    links("way-links", first.into_iter().chain(list).collect())
 }
 
-/// A setup problem's next actions, under the sign-in.
-fn client_fixes<S: Host>(k: &Kit, accounts: &Accounts) -> Option<El> {
-    let Status::Failed(Fault::Provider(p)) = &accounts.form.status else { return None };
-    let (words, next) = crate::words::client_problem(&p.reason)?;
-    let chosen = accounts.form.client.as_deref();
-    let project = chosen.and_then(|c| accounts.clients.by_id(c)).map(|c| c.project.clone()).filter(|p| !p.is_empty());
-    let mut r = row().key("client-fixes").w_full().px(12.0).pb(8.0).gap(4.0).flex_wrap();
-    for n in next {
-        let b = match n {
+/// A setup problem's one action besides trying again: Google's or Microsoft's page for it, or what
+/// to send an administrator.
+fn fixes<S: Host>(k: &Kit, accounts: &Accounts) -> Vec<El> {
+    let f = &accounts.form;
+    let Status::Failed(Fault::Provider(p)) = &f.status else { return Vec::new() };
+    if f.kind == Kind::Microsoft {
+        let app = accounts.ms_app.as_ref().map(|a| a.client_id.clone()).unwrap_or_default();
+        let Some((_, next)) = crate::words::ms_problem(p.reason) else { return Vec::new() };
+        return next
+            .iter()
+            .map(|n| match n {
+                crate::words::MsNext::Entra => link::<S>(k, "fix-entra", "Open Microsoft Entra", Action::OpenConsole(crate::microsoft::authentication_page(&app))),
+                crate::words::MsNext::CopyConsent => {
+                    let url = crate::microsoft::admin_consent(&app);
+                    let done = accounts.copied.as_deref() == Some(url.as_str());
+                    button::<S>(k, "fix-consent", if done { "Copied" } else { "Copy consent link" }, false, false, true, Action::CopyLink(url))
+                }
+            })
+            .collect();
+    }
+    // The client this build carries isn't the person's to set up.
+    let Some(chosen) = f.client.as_deref().filter(|c| *c != crate::clients::BUILT_IN) else { return Vec::new() };
+    let Some((_, next)) = crate::words::client_problem(p.reason) else { return Vec::new() };
+    next.iter()
+        .filter_map(|n| match n {
             crate::words::ClientNext::Google(url) => Some(link::<S>(k, "fix-google", "Open Google Cloud", Action::OpenConsole((*url).to_owned()))),
             crate::words::ClientNext::Api => {
-                let url = match &project { Some(p) => format!("https://console.cloud.google.com/apis/library/gmail.googleapis.com?project={p}"), None => "https://console.cloud.google.com/apis/library/gmail.googleapis.com".to_owned() };
+                let project = accounts.clients.by_id(chosen).map(|c| c.project.clone()).filter(|p| !p.is_empty());
+                let url = match &project {
+                    Some(p) => format!("https://console.cloud.google.com/apis/library/gmail.googleapis.com?project={p}"),
+                    None => "https://console.cloud.google.com/apis/library/gmail.googleapis.com".to_owned(),
+                };
                 Some(link::<S>(k, "fix-google", "Open Google Cloud", Action::OpenConsole(url)))
             }
-            crate::words::ClientNext::Choose if accounts.clients.list.len() > 1 => Some(button::<S>(k, "fix-choose", "Choose another client", false, false, true, Action::ToggleClients)),
-            crate::words::ClientNext::New => Some(button::<S>(k, "fix-new", "Add a client…", false, false, true, Action::NewClient)),
-            crate::words::ClientNext::CopyId => chosen.filter(|c| accounts.clients.whole_id(c).is_some()).map(|id| copy_id::<S>(k, accounts, id)),
-            crate::words::ClientNext::Choose | crate::words::ClientNext::SignInAgain => None,
-        };
-        if let Some(b) = b {
-            r = r.child(b);
-        }
-    }
-    // The sentence in the body, above what it leads to (read in that order; the foot stays one
-    // line).
-    Some(col().key("client-problem").w_full().gap(4.0).child(row().w_full().px(24.0).pt(4.0).child(text(words.to_owned()).key("client-problem-words").font(ty::UI).color(k.c.danger.fg).wrap().w_full().role("status"))).child(r))
-}
-
-/// A Microsoft setup problem: its sentence, then its actions (the registration's page in
-/// Microsoft Entra, the administrator's consent link to copy, another registration).
-fn ms_fixes<S: Host>(k: &Kit, accounts: &Accounts) -> Option<El> {
-    let Status::Failed(Fault::Provider(p)) = &accounts.form.status else { return None };
-    if accounts.form.kind != Kind::Microsoft {
-        return None;
-    }
-    let (words, next) = crate::words::ms_problem(p.reason)?;
-    let app = accounts.ms_app.as_ref().map(|a| a.client_id.clone()).unwrap_or_default();
-    let mut r = row().key("client-fixes").w_full().px(12.0).pb(8.0).gap(4.0).flex_wrap();
-    for n in next {
-        r = r.child(match n {
-            crate::words::MsNext::Entra => link::<S>(k, "fix-entra", "Open Microsoft Entra", Action::OpenConsole(crate::microsoft::authentication_page(&app))),
-            crate::words::MsNext::CopyConsent => {
-                let url = crate::microsoft::admin_consent(&app);
-                let done = accounts.copied.as_deref() == Some(url.as_str());
-                button::<S>(k, "fix-consent", if done { "Copied" } else { "Copy consent link" }, false, false, true, Action::CopyLink(url))
-            }
-            crate::words::MsNext::New => button::<S>(k, "fix-new", "Use another registration…", false, false, true, Action::NewClient),
-        });
-    }
-    Some(col().key("client-problem").w_full().gap(4.0).child(row().w_full().px(24.0).pt(4.0).child(text(words.to_owned()).key("client-problem-words").font(ty::UI).color(k.c.danger.fg).wrap().w_full().role("status"))).child(r))
+            crate::words::ClientNext::CopyId => accounts.clients.whole_id(chosen).map(|_| copy_id::<S>(k, accounts, chosen)),
+        })
+        .collect()
 }
 
 /// The address being added, quietly, with Change (back to the address).
@@ -1401,13 +1478,30 @@ fn address_line<S: Host>(k: &Kit, f: &Form) -> El {
     row()
         .key("address-line")
         .w_full()
-        .h(44.0)
-        .px(24.0)
+        .h(40.0)
+        .pl(24.0)
+        .pr(12.0)
+        .mb(4.0)
         .gap(12.0)
         .center_y()
         .justify_between()
-        .child(text(f.address.text.trim().to_owned()).key("adding-address").font(weight(ty::CONTROL, 560.0)).color(i.text).truncate().shrink().min_w(0.0))
-        .child(row().ml(-10.0).child(button::<S>(k, "change-address", "Change", false, false, !f.busy(), Action::Back)))
+        .child(
+            row()
+                .gap(10.0)
+                .center_y()
+                .shrink()
+                .min_w(0.0)
+                // Whose mail it is (the generic mark, in a new account's colour, for any other
+                // server). Added from Settings, it flies on to the account's row there; the first
+                // account's lands with its mail, not across the empty window before it.
+                .child({
+                    let m = crate::parts::mark::look_mark(k, f.look.as_ref(), 24.0).key("adding-logo");
+                    let m = if PAGE_ROOM.get().is_some() { m } else { m.matched(crate::parts::mark::look_flight(f.look.as_ref())) };
+                    m.motion(crate::parts::reveal::STEP).animated_changes()
+                })
+                .child(text(f.address.text.trim().to_owned()).key("adding-address").font(weight(ty::CONTROL, 560.0)).color(i.text).truncate().shrink().min_w(0.0)),
+        )
+        .children((!f.busy()).then(|| button::<S>(k, "change-address", "Change", false, false, true, Action::Back)))
 }
 
 /// An IMAP account's server turned its password down: the new one, and nothing else.
@@ -1416,213 +1510,173 @@ fn password_form<S: Host>(k: &Kit, accounts: &Accounts, body: El) -> El {
     let f = &accounts.form;
     let mut body = body;
     if let Some(address) = f.reauth_address.as_ref().filter(|a| f.reauth.as_ref() != Some(*a)) {
-        body = body.child(row().key("password-address").w_full().px(24.0).pt(8.0).pb(4.0).child(text(address.clone()).font(ty::CONTROL).color(i.muted).truncate()));
+        body = body.child(row().key("password-address").w_full().px(24.0).pt(8.0).pb(8.0).child(text(address.clone()).font(ty::CONTROL).color(i.muted).truncate()));
     }
-    let body = body.child(field::<S>(k, f, "password", "Password", &f.password, Field::Password, "", true, Action::SetPassword));
-    pinned(k, accounts, body, row().child(button::<S>(k, "set-password", "Sign in", true, false, !f.busy(), Action::SetPassword)))
+    let body = body.child(field::<S>(k, f, "password", "Password", &f.password, Field::Password, true, Action::SetPassword, None));
+    let mut foot = Vec::new();
+    if let Some(words) = problem(f, true) {
+        foot.push(sentence_row(k, "form-status", words, true));
+    }
+    foot.push(primary::<S>(k, "set-password", if f.busy() { crate::words::CHECKING } else { "Sign in" }, !f.busy(), Action::SetPassword));
+    step(accounts, body, foot)
 }
 
+/// The password, and Continue, which connects with it and adds the account. The server settings
+/// follow from the address and stay folded; they open when they couldn't be found, when asked, or
+/// when a problem names one of them.
 fn imap_form<S: Host>(k: &Kit, accounts: &Accounts, body: El) -> El {
-    let i = theme::ink(k.dark);
     let f = &accounts.form;
-    let security = {
-        let labels: Vec<&str> = Security::ALL.iter().map(|s| s.name()).collect();
-        let selected = Security::ALL.iter().position(|s| *s == f.security);
-        crate::theme::Segmented::new(&labels, selected)
-            .label("Security")
-            .width(None)
-            .on_pick(|s: &mut S, n: usize, tx: &mut Tx| {
-                if let Some(sec) = Security::ALL.get(n) {
-                    s.account(Action::SetSecurity(*sec), tx);
-                }
-            })
-            .build(k)
-    };
-    // Only what it must ask: the address and password. The server settings follow from the
-    // address and open when asked, or when a problem names one of them.
-    let server_problem = matches!(f.status, Status::Incomplete(Field::Server | Field::Port | Field::Username | Field::Name, _) | Status::Failed(Fault::Offline | Fault::ServerRefused | Fault::Certificate));
-    let silent = matches!(f.status, Status::Failed(Fault::Provider(ref p)) if p.reason == "noAnswer");
+    let known = f.known();
+    let server_problem = matches!(f.status, Status::Incomplete(Field::Server | Field::Port | Field::Username | Field::OutServer | Field::OutPort | Field::Name, _))
+        || names(f.status) == Some(Field::OutServer)
+        || (!known && matches!(f.status, Status::Failed(Fault::Offline | Fault::ServerRefused | Fault::Certificate)));
+    let silent = !known && matches!(f.status, Status::Failed(Fault::Provider(ref p)) if p.reason == "noAnswer");
     let open = f.show_server || server_problem || silent;
-    // The address (with Change), the password, and the server it will use as one quiet line;
-    // the settings open when asked, or when a problem names one of them. "IMAP" only in there.
-    let mut body = body.child(address_line::<S>(k, f)).child(field::<S>(k, f, "password", "Password", &f.password, Field::Password, "", true, Action::Add));
-    // A provider that takes an app-specific password says so here, with where to make one.
-    if let Some(p) = f.app_password() {
-        body = body.child(
-            col()
-                .key("app-password")
-                .w_full()
-                .px(24.0)
-                .pb(8.0)
-                .gap(2.0)
-                .child(text(p.words).font(ty::UI).color(i.muted).wrap().w_full())
-                // The button's words on the sentence's edge (its own 12 pt inset taken back, 118).
-                .child(row().ml(-12.0).child(button::<S>(k, "app-password-page", &p.button, false, false, true, Action::AppPasswordPage))),
-        );
+    let mut body = body.child(address_line::<S>(k, f));
+    // IMAP turned on first where the provider keeps it off: the one thing to do before the password.
+    let record = f.look.as_ref().and_then(|l| inbox_api::providers::by_id(&l.id).map(|p| (l, p)));
+    if let Some((l, page)) = record.and_then(|(l, p)| p.enable_imap.map(|page| (l, page))) {
+        body = body.child(sentence_row(k, "enable-imap", crate::words::fill(crate::words::ENABLE_IMAP_FIRST, &[("name", &l.name)]), false));
+        if let Some(url) = page {
+            body = body.children(links("enable-imap-links", vec![link::<S>(k, "enable-imap-page", crate::words::TURN_ON_IMAP, Action::OpenConsole(url.to_owned()))])).child(el().h(6.0).a11y_hidden());
+        }
     }
-    body = body.child(server_line::<S>(k, f, open));
+    // Proton's Bridge (the engine may name it by id where the look doesn't know it yet).
+    let bridge = record.map(|(_, p)| p).or_else(|| f.discovery.as_ref().and_then(|d| d.id.as_deref()).and_then(inbox_api::providers::by_id)).is_some_and(|p| p.kind == inbox_api::providers::Kind::Bridge);
+    // One sentence: which password it takes, or what wasn't found.
+    let app = f.app_password();
+    if let Some(p) = &app {
+        // Named for its provider where Crypt knows it (Google's own words name Google already).
+        let named = f.look.as_ref().filter(|l| inbox_api::providers::by_id(&l.id).is_none_or(|p| p.kind != inbox_api::providers::Kind::Google));
+        // Its page was opened from here: it says so, and the field beside it takes the password.
+        let words = if f.app_page_opened {
+            crate::words::app_password_opened(named.map(|l| l.name.as_str()))
+        } else {
+            match named {
+                Some(l) => crate::words::app_password_from(&l.name, f.two_step()),
+                None => p.words.to_owned(),
+            }
+        };
+        // Its page, where the provider publishes one.
+        let page = (!p.url.is_empty()).then(|| link::<S>(k, "app-password-page", crate::words::MAKE_APP_PASSWORD, Action::AppPasswordPage));
+        body = body.child(sentence_row(k, "app-password", words, false)).children(links("app-links", page.into_iter().collect())).child(el().h(6.0).a11y_hidden());
+    }
+    // What wasn't found, or the provider's note on the fields it leaves to the person.
+    if let Some(note) = f.by_password().and_then(|d| d.note.clone()) {
+        // Discovery gave up after about two seconds, not found nothing: a slow network, so it
+        // can be looked up again.
+        let timed_out = note.ends_with("fill in its server below.");
+        body = body.child(sentence_row(k, "form-note", note, false));
+        if timed_out && !f.busy() {
+            body = body.children(links("look-again-links", vec![button::<S>(k, "look-again", crate::words::LOOK_AGAIN, false, false, true, Action::LookAgain)]));
+        }
+        // Proton Mail comes only through its Bridge, part of its paid plans.
+        if bridge {
+            body = body.children(links("bridge-links", vec![link::<S>(k, "get-bridge", crate::words::GET_BRIDGE, Action::OpenConsole(crate::words::BRIDGE_URL.to_owned()))]));
+        }
+    }
+    body = body.child(field::<S>(k, f, "password", if app.is_some() && !f.two_step() { "App password" } else { "Password" }, &f.password, Field::Password, true, Action::Add, None));
     if open {
         body = body
-            .child(field::<S>(k, f, "server", "IMAP server", &f.server, Field::Server, "imap.example.com", false, Action::Add))
-            .child(label_row(k, "security", "Security", security))
-            .child(field::<S>(k, f, "port", "Port", &f.port, Field::Port, "993", false, Action::Add))
-            .child(field::<S>(k, f, "username", "Username", &f.username, Field::Username, "you@example.com", false, Action::Add));
+            .child(server_field::<S>(k, f, "server", "IMAP server", "IMAP server", &f.server, Field::Server))
+            .child(security_row::<S>(k, "security", "Security", f.security, Action::SetSecurity))
+            .child(server_field::<S>(k, f, "port", "Port", "Port", &f.port, Field::Port))
+            .child(server_field::<S>(k, f, "username", "Username", "Username", &f.username, Field::Username))
+            .child(server_field::<S>(k, f, "out-server", "SMTP server", "SMTP server", &f.out_server, Field::OutServer))
+            .child(security_row::<S>(k, "out-security", "SMTP security", f.out_security, Action::SetOutSecurity))
+            .child(server_field::<S>(k, f, "out-port", "Port", "SMTP port", &f.out_port, Field::OutPort))
+            .child(el().h(8.0).a11y_hidden());
     }
-    let busy = f.busy();
-    // Adding tests it: while it checks with the server, Cancel stands beside it (2R3); one
-    // element either way, so the keys stay on it (3N1).
-    let buttons = row()
-        .gap(6.0)
-        .center_y()
-        .children((f.status == Status::Testing).then(|| button::<S>(k, "cancel-check-connection", "Cancel", false, false, true, Action::CancelTest)))
-        .child(button::<S>(k, "add", "Add account", true, false, !busy, Action::Add));
-    pinned(k, accounts, body, buttons)
+    let mut foot = Vec::new();
+    if let Some(words) = problem(f, true) {
+        foot.push(sentence_row(k, "form-status", words, true));
+    }
+    foot.push(primary::<S>(k, "add", if f.busy() { crate::words::CHECKING } else { crate::words::CONTINUE }, !f.busy(), Action::Add));
+    // While it checks with the server, Cancel (2R3); else the server settings, where they were
+    // worked out rather than known, and the other ways to connect.
+    if f.status == Status::Testing {
+        foot.extend(links("ways", vec![button::<S>(k, "cancel-check-connection", "Cancel", false, false, true, Action::CancelTest)]));
+    } else {
+        let server = (!open && !known && !f.busy()).then(|| button::<S>(k, "server-settings", crate::words::SERVER_SETTINGS, false, false, true, Action::ToggleServer));
+        foot.extend(ways::<S>(k, accounts, server.into_iter().collect()));
+    }
+    step(accounts, body, foot)
 }
 
-/// Google: a name for the account, then one button. Once the browser has the sign-in, the
-/// form waits quietly with Cancel; where the browser can't hand the sign-in back, a field
-/// takes the address it ended up on.
+/// Google's and Microsoft's sign-in: one button that opens the browser, then a quiet wait; where
+/// the browser can't hand the sign-in back, a field takes the address it ended up on.
 fn google_form<S: Host>(k: &Kit, accounts: &Accounts, body: El) -> El {
     let i = theme::ink(k.dark);
     let f = &accounts.form;
-    let client_problem = matches!(&f.status, Status::Failed(Fault::Provider(p)) if crate::words::client_problem(p.reason).is_some() || (f.kind == Kind::Microsoft && crate::words::ms_problem(p.reason).is_some()));
     let microsoft = f.kind == Kind::Microsoft;
     let ready = accounts.google_ready || microsoft;
     let provider = if microsoft { "Microsoft" } else { "Google" };
-    let mut body = if f.modify.is_some() {
-        body.child(
-            row().key("modify-line").w_full().px(24.0).pt(10.0).pb(10.0).child(
-                text("Google asks you to allow Crypt to change your mail: archive, delete, star, label, mark it read and send.").font(ty::UI).color(i.muted).wrap().w_full(),
-            ),
-        )
-    } else if f.reauth.is_none() && client_problem {
-        // After a client's problem the step says that instead of what Google will ask.
-        body.child(address_line::<S>(k, f))
-    } else if f.reauth.is_none() {
-        // Adding: the address (with Change) and what will happen, in a sentence.
-        let address = f.address.text.trim().to_owned();
-        body.child(address_line::<S>(k, f)).child(
-            row().key("google-line").w_full().px(24.0).pb(6.0).child(
-                text(format!("{provider} will ask you to sign in as {address} and to let Crypt read and organize your mail. Then you'll come back here.")).font(ty::UI).color(i.muted).wrap().w_full(),
-            ),
-        )
-    } else {
-        body
+    let adding = f.reauth.is_none() && f.modify.is_none();
+    let mut body = if adding { body.child(address_line::<S>(k, f)) } else { body.child(el().h(8.0).a11y_hidden()) };
+    let waiting = |words: &str| {
+        // It has the keys while it waits (the button that had them is gone): a second Return does
+        // no harm.
+        row().key("sign-in-waiting").w_full().px(24.0).pb(4.0).focusable(true).no_focus_ring().child(text(words.to_owned()).font(ty::UI).color(i.muted).wrap().w_full()).role("status").label(words.to_owned())
     };
-    if microsoft {
-        // Its app registration, with Change (back to its ID), as a Google client is named.
-        if accounts.ms_app.is_some() {
-            body = body.child(
-                row()
-                    .key("client-choice")
-                    .w_full()
-                    .px(24.0)
-                    .pb(6.0)
-                    .gap(8.0)
-                    .center_y()
-                    .child(text("With your app registration").key("client-named").font(ty::UI).color(i.muted).wrap().grow(1.0).shrink().min_w(0.0))
-                    .child(row().ml(-6.0).child(button::<S>(k, "change-client", "Change", false, false, !f.busy(), Action::NewClient))),
-            );
+    let cancel = || button::<S>(k, "cancel-sign-in", "Cancel", false, false, true, Action::CancelSignIn);
+    match f.status {
+        Status::Opening | Status::Browser => {
+            // Google warns about Crypt's own client first: the sentence says what to choose.
+            let warns = !microsoft && f.client.as_deref() == Some(crate::clients::BUILT_IN);
+            let mut list = Vec::new();
+            if f.status == Status::Browser {
+                list.push(button::<S>(k, "open-again", crate::words::OPEN_AGAIN, false, false, true, Action::OpenAgain));
+            }
+            // While it waits, an app password is the other way in.
+            if !microsoft && f.by_password().is_some() && f.reauth.is_none() {
+                list.push(button::<S>(k, "way-app-password", crate::words::USE_APP_PASSWORD, false, false, true, Action::UsePassword));
+            }
+            // Half a minute and nothing back: the browser may be on another computer.
+            if accounts.browser_late && f.status == Status::Browser && f.request.is_some() {
+                list.push(button::<S>(k, "paste-instead", crate::words::PASTE_INSTEAD, false, false, true, Action::PasteInstead));
+            }
+            list.push(cancel());
+            // Late with nothing back: the browser's page may not have loaded.
+            let words = if accounts.browser_late && f.status == Status::Browser { crate::words::BROWSER_LATE.to_owned() } else { crate::words::waiting_for(provider, warns) };
+            step(accounts, body.child(waiting(&words)), links("sign-in-links", list).into_iter().collect())
         }
-    } else if f.modify.is_none()
-        && (f.reauth.is_none() || f.picking_client || f.client.is_some())
-        && let Some(choice) = client_choice::<S>(k, accounts)
-    {
-        body = body.child(choice);
+        Status::Finishing | Status::Adding => step(accounts, body.child(waiting(crate::words::SIGNING_IN)), links("sign-in-links", (f.status == Status::Finishing).then(cancel).into_iter().collect()).into_iter().collect()),
+        Status::Paste => {
+            let input = TextInput::new(&f.redirect)
+                .placeholder("http://localhost…")
+                .label("Address from your browser")
+                .width(None)
+                .height(36.0)
+                .text_style(ty::CONTROL)
+                .on_edit(|s: &mut S| s.form_edit(Field::Redirect))
+                .on_change(|s: &mut S, tx: &mut Tx| s.account(Action::Edited(Field::Redirect), tx))
+                .on_submit(|s: &mut S, tx: &mut Tx| s.account(Action::SubmitRedirect, tx))
+                .build(k)
+                .key("account-field-redirect");
+            body = body.child(sentence_row(k, "paste", crate::words::PASTE_LINE, false)).child(col().w_full().px(24.0).pb(10.0).child(input.w_full()));
+            let mut foot = vec![primary::<S>(k, "continue", crate::words::CONTINUE, !f.redirect.text.trim().is_empty(), Action::SubmitRedirect)];
+            foot.extend(links("sign-in-links", vec![cancel()]));
+            step(accounts, body, foot)
+        }
+        _ => {
+            // What the page will ask for, or what went wrong.
+            let mut foot = Vec::new();
+            match problem(f, ready) {
+                Some(words) => foot.push(sentence_row(k, "form-status", words, true)),
+                None if f.modify.is_some() => foot.push(sentence_row(k, "modify-line", crate::words::MODIFY_ASKS, false)),
+                None if adding => foot.push(sentence_row(k, "google-line", crate::words::provider_asks(provider), false)),
+                None => {}
+            }
+            foot.push(row().w_full().px(24.0).pb(6.0).child({
+                let b = primary_button::<S>(k, "sign-in", &crate::words::continue_with(provider), Some(crate::parts::mark::sign_in_mark(microsoft, 20.0)), ready, Action::SignIn);
+                // The step's one thing to do has the keys when it appears, and Return presses it:
+                // the address, Return, Return is the way through (6R1).
+                if ready { b.autofocus() } else { b }
+            }));
+            foot.extend(ways::<S>(k, accounts, fixes::<S>(k, accounts)));
+            step(accounts, body, foot)
+        }
     }
-    // The sign-in itself, with the presence of the one thing to do: a full-width button in the
-    // form, not tucked into its foot.
-    let idle = !matches!(f.status, Status::Opening | Status::Browser | Status::Paste | Status::Finishing);
-    if idle {
-        let words = if f.modify.is_some() { "Continue with Google" } else if f.reauth.is_some() { "Sign in again with Google" } else { "Continue in browser" };
-        let b = row()
-            .key("sign-in")
-            .role("button")
-            .label(words)
-            .h(44.0)
-            .w_full()
-            .center()
-            .gap(10.0)
-            .radius(10.0)
-            .fill(if ready { i.text } else { i.chip })
-            .focusable(ready)
-            .focus_ring(2.0, 2.0, i.accent)
-            .cursor(if ready { rune::Cursor::Pointer } else { rune::Cursor::Default })
-            .child(text(words).font(weight(ty::CONTROL, 600.0)).color(if ready { i.page } else { i.faint }).a11y_hidden());
-        // The step's one thing to do has the keys when it appears, and Return presses it as
-        // Space does: the address, Return, Return is the way through (6R1).
-        let b = if ready {
-            k.interactive(
-                b.autofocus()
-                    .on_key(|s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| {
-                        let plain = !(ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.shift);
-                        if plain && ev.key == rune::Key::Enter {
-                            // Letters just typed on it: this Return ends the word; the next signs in.
-                            if burst::<S>(false)(s, ev, tx) {
-                                return true;
-                            }
-                            s.account(Action::SignIn, tx);
-                            return true;
-                        }
-                        false
-                    })
-                    .on_press_tx(|s: &mut S, tx: &mut Tx| s.account(Action::SignIn, tx)),
-            )
-        } else {
-            b
-        };
-        body = body.child(row().key("sign-in-row").w_full().px(24.0).pt(8.0).pb(14.0).child(b));
-    }
-    if let Some(fixes) = client_fixes::<S>(k, accounts).or_else(|| ms_fixes::<S>(k, accounts)) {
-        body = body.child(fixes);
-    }
-    // The browser can be on another computer, or come back to nothing: always a way on.
-    if matches!(f.status, Status::Opening | Status::Browser) && f.request.is_some() {
-        body = body.child(row().key("paste-instead-row").w_full().px(12.0).pb(8.0).child(button::<S>(k, "paste-instead", crate::words::PASTE_INSTEAD, false, false, f.status == Status::Browser, Action::PasteInstead)));
-    }
-    if f.status == Status::Paste {
-        let input = TextInput::new(&f.redirect)
-            .placeholder("http://localhost…")
-            .label("Address from your browser")
-            .width(None)
-            .on_edit(|s: &mut S| s.form_edit(Field::Redirect))
-            .on_change(|s: &mut S, tx: &mut Tx| s.account(Action::Edited(Field::Redirect), tx))
-            .on_submit(|s: &mut S, tx: &mut Tx| s.account(Action::SubmitRedirect, tx))
-            .build(k)
-            .key("account-field-redirect");
-        body = body.child(
-            col()
-                .key("paste")
-                .w_full()
-                .px(24.0)
-                .pt(6.0)
-                .pb(10.0)
-                .gap(10.0)
-                .child(text(crate::words::PASTE_LINE).font(ty::UI).color(i.muted).wrap().w_full())
-                .child(input),
-        );
-    }
-    let buttons = match f.status {
-        Status::Browser if accounts.browser_late => row()
-            .gap(6.0)
-            .center_y()
-            .child(button::<S>(k, "cancel-sign-in", "Cancel", false, false, true, Action::CancelSignIn))
-            .child(button::<S>(k, "open-again", "Open again", true, false, true, Action::OpenAgain)),
-        // Cancel while finishing too: the engine's CancelGoogle stops the exchange at once.
-        Status::Opening | Status::Browser | Status::Finishing => row().gap(6.0).center_y().child(button::<S>(k, "cancel-sign-in", "Cancel", false, false, true, Action::CancelSignIn)),
-        Status::Paste => row()
-            .gap(6.0)
-            .center_y()
-            .child(button::<S>(k, "cancel-sign-in", "Cancel", false, false, true, Action::CancelSignIn))
-            .child(button::<S>(k, "continue", "Continue", true, false, !f.redirect.text.trim().is_empty(), Action::SubmitRedirect)),
-        _ => row(),
-    };
-    // Nothing to say and nothing more to press: the button ends the sheet (no empty foot). A
-    // client's problem is said in the step, with its actions: no foot either.
-    if (f.status == Status::Editing && ready) || client_problem {
-        return body.child(el().h(6.0).a11y_hidden());
-    }
-    pinned(k, accounts, body, buttons)
 }
 
 fn now_ms() -> i64 {

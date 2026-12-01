@@ -35,11 +35,19 @@ use rune::time::Instant;
 
 use rune::{AppHandle, AppSpec, Chrome, Titlebar, Tx};
 
-pub(crate) use prefs::{MacChange, MacState, Notify, Prefs};
+pub(crate) use prefs::{Badge, MacChange, MacState, Notify, Prefs};
 pub(crate) use session::begin;
 
-/// The window's place as kept between runs: the frame agent's `mail::Place`.
-pub(crate) type Session = crate::mail::Place;
+/// The window's place as kept between runs (the frame agent's `mail::Place`), and when it was
+/// kept: a place a night old comes back as the inbox's top (`session::begin`).
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Session {
+    #[serde(flatten)]
+    pub place: crate::mail::Place,
+    /// When it was kept (UTC ms); none in what earlier builds kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_ms: Option<i64>,
+}
 
 use crate::app::{self, APP_ID, App};
 use crate::{scenes, shell, theme};
@@ -93,7 +101,7 @@ pub struct Native {
     status: status::Status,
     /// The window coming back as it was left, and what was last kept of it.
     restore: session::Restore,
-    kept: Session,
+    kept: crate::mail::Place,
     kept_at: Option<Instant>,
     /// The composer's revision the crash copy of the open draft was taken at.
     draft_seen: u64,
@@ -142,6 +150,8 @@ pub struct Native {
     updates: update::Updates,
     /// Originals being written for new messages (Forward as Attachment).
     forwards: Vec<forward_attachment::Export>,
+    /// Where updating stood at the last poll: the window is drawn again when it moves.
+    update_seen: Update,
 }
 
 impl Native {
@@ -346,7 +356,13 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     update::poll(s, tx);
     let changed = app::poll(s, now, tx);
     tend(s, tx);
-    changed
+    let update = update_state(s);
+    let moved = std::mem::replace(&mut s.native.update_seen, update) != update;
+    // A change no input caused mounts at once unless asked: the update line fades in.
+    if moved {
+        tx.animated();
+    }
+    changed || moved
 }
 
 /// After anything changed the mail: the menus' enabled items, checkmarks and titles, the
@@ -465,6 +481,27 @@ pub(crate) fn tend(s: &mut App, tx: &mut Tx) {
     {
         write_to(s, m, tx);
     }
+    // And of Help › Send Beta Feedback…, which a headless run has no menu bar to pick:
+    // INBOX_TEST_FEEDBACK=N picks it N seconds after the mail is ready, once.
+    if cfg!(debug_assertions)
+        && s.mail.ready()
+        && let Some(after) = inbox_api::lab_var!("INBOX_TEST_FEEDBACK").ok().and_then(|v| v.parse::<f64>().ok())
+    {
+        static AT: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        static PICKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let at = *AT.get_or_init(|| Instant::now() + Duration::from_secs_f64(after));
+        if Instant::now() < at {
+            tx.wake_after(at - Instant::now());
+        } else if !PICKED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            feedback(s, tx);
+        }
+    }
+    #[cfg(not(all(crypt_release, not(debug_assertions))))]
+    if cfg!(debug_assertions)
+        && let Some(due) = test_update_due()
+    {
+        tx.wake_after(due);
+    }
     launch::tend(s, tx);
     watch::tend(s);
     status::tend(s);
@@ -512,6 +549,170 @@ pub(crate) fn version() -> String {
         Some(b) => format!("{version} ({b}) · {commit}"),
         None => format!("{version} · {commit}"),
     }
+}
+
+/// Where updating stands: the app menu's item, the window's line and Settings say it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Update {
+    /// This build doesn't update itself (a local or lab build, or a copy outside a distributed
+    /// install).
+    #[default]
+    Off,
+    Idle,
+    Checking,
+    /// A check the person asked for found nothing newer.
+    Current,
+    /// A newer version is downloaded and checked: quitting installs it, Restart to Update now.
+    Ready,
+}
+
+#[cfg(all(crypt_release, not(debug_assertions)))]
+pub(crate) fn update_state(s: &App) -> Update {
+    s.native.updates.state()
+}
+#[cfg(not(all(crypt_release, not(debug_assertions))))]
+pub(crate) fn update_state(_: &App) -> Update {
+    test_update()
+}
+
+/// A development build shows each state for a look at it: INBOX_TEST_UPDATE=idle, checking,
+/// current or ready, or ready@N (Idle, then Ready N seconds after the app first asks). The state,
+/// and when it turns Ready.
+#[cfg(not(all(crypt_release, not(debug_assertions))))]
+fn test_update_plan() -> (Update, Option<Instant>) {
+    static PLAN: std::sync::OnceLock<(Update, Option<Instant>)> = std::sync::OnceLock::new();
+    *PLAN.get_or_init(|| {
+        if !cfg!(debug_assertions) {
+            return (Update::Off, None);
+        }
+        let v = inbox_api::lab_var!("INBOX_TEST_UPDATE").unwrap_or_default();
+        if let Some(secs) = v.strip_prefix("ready@").and_then(|n| n.parse::<f64>().ok()) {
+            return (Update::Idle, Some(Instant::now() + Duration::from_secs_f64(secs)));
+        }
+        let state = match v.as_str() {
+            "idle" => Update::Idle,
+            "checking" => Update::Checking,
+            "current" => Update::Current,
+            "ready" => Update::Ready,
+            _ => Update::Off,
+        };
+        (state, None)
+    })
+}
+
+#[cfg(not(all(crypt_release, not(debug_assertions))))]
+fn test_update() -> Update {
+    match test_update_plan() {
+        (_, Some(at)) if Instant::now() >= at => Update::Ready,
+        (state, _) => state,
+    }
+}
+
+/// How long until the test's update turns Ready, for a wake then.
+#[cfg(not(all(crypt_release, not(debug_assertions))))]
+fn test_update_due() -> Option<Duration> {
+    test_update_plan().1.and_then(|at| at.checked_duration_since(Instant::now()))
+}
+
+/// Restart to Update, or a check for updates the person asked for.
+pub(crate) fn update_now(s: &mut App, tx: &mut Tx) {
+    #[cfg(all(crypt_release, not(debug_assertions)))]
+    update::press(s, tx);
+    #[cfg(not(all(crypt_release, not(debug_assertions))))]
+    {
+        let _ = tx;
+        if std::env::var_os("INBOX_METRICS").is_some() {
+            eprintln!("inbox: update pressed at {:?} (this build doesn't update itself)", update_state(s));
+        }
+    }
+}
+
+/// A release whose version is below 1.0 is the beta.
+pub(crate) fn beta() -> bool {
+    release_version().split('.').next() == Some("0")
+}
+
+fn release_version() -> String {
+    option_env!("CRYPT_RELEASE_VERSION").map(str::to_owned).or_else(|| inbox_mac::info("CFBundleShortVersionString")).unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned())
+}
+
+/// The About panel's line, after its "Version": "0.1.0 Beta (1234)" for a release, "Dev 1234 ·
+/// abc1234" for the dev channel, "0.1.0 Beta · development" for a local build. A release names
+/// no commit (the feedback message carries the whole `version`).
+fn about_version() -> String {
+    let whole = version();
+    if option_env!("CRYPT_RELEASE_CHANNEL") == Some("dev") {
+        let build = option_env!("CRYPT_BUILD_NUMBER").unwrap_or("");
+        let commit = whole.rsplit(" · ").next().unwrap_or("");
+        return format!("Dev {build} · {commit}");
+    }
+    let version = release_version();
+    let mut out = if beta() { format!("{version} Beta") } else { version.clone() };
+    let rest = whole.strip_prefix(&version).unwrap_or("");
+    match rest.split(" · ").next() {
+        // " (1234)": a release's build, without its commit.
+        Some(build) if !build.is_empty() && option_env!("CRYPT_RELEASE_CHANNEL").is_some() => out.push_str(build),
+        _ => out.push_str(rest),
+    }
+    out
+}
+
+/// "Crypt 0.1.0 Beta", "Crypt Dev 1234": Settings' line beside Check for Updates.
+pub(crate) fn name_and_version() -> String {
+    let line = about_version();
+    let short = line.split(" (").next().unwrap_or(&line).split(" · ").next().unwrap_or(&line);
+    format!("Crypt {short}")
+}
+
+/// Where beta feedback goes (Help › Send Beta Feedback…).
+pub(crate) const FEEDBACK: &str = "crypt@nightmail.dev";
+
+/// Help › Send Beta Feedback…: a new message to the team with the build and the system under
+/// it, the caret at its top. With no account here that can send, the system's mail app writes it
+/// (unless that's this app); else the address goes on the clipboard and the notice says so.
+pub(crate) fn feedback(s: &mut App, tx: &mut Tx) {
+    s.native.show();
+    let subject = if beta() { "Crypt beta feedback" } else { "Crypt feedback" };
+    let footer = format!("\n\n\n—\nCrypt {} · {}", version(), system());
+    if s.mail.ready() && crate::parts::sidebar::can_compose(&s.mail) {
+        // Over Settings or the shortcuts sheet: the message comes up in the window, not behind it.
+        if matches!(s.mail.overlay(), crate::mail::Overlay::Settings | crate::mail::Overlay::Shortcuts) {
+            crate::host::Host::send(s, crate::mail::Event::CloseOverlay, tx);
+        }
+        write_to(s, mailto::Mailto { to: vec![FEEDBACK.to_owned()], subject: subject.to_owned(), body: footer, ..mailto::Mailto::default() }, tx);
+        if s.composer.draft.is_some() {
+            let body = crate::host::Host::compose_edit(s, crate::compose::Field::Body);
+            body.focus = 0;
+            body.anchor = 0;
+        }
+        return;
+    }
+    let ours = matches!(s.native.mail_links, Some(inbox_mac::MailLinks::Inbox));
+    if !ours && !s.native.headless {
+        let enc = |t: &str| t.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>();
+        let link = format!("mailto:{FEEDBACK}?subject={}&body={}", enc(subject), enc(&footer));
+        if tx.open_url(&link).is_ok() {
+            return;
+        }
+    }
+    // The address on the clipboard and the notice saying so, as an action's answer does.
+    let words = format!("{FEEDBACK} is copied. Add an account to write from Crypt, or paste it into any mail app.");
+    s.agents_ran(crate::agents::Ran { ok: true, result: words, copy: Some(FEEDBACK.to_owned()) }, Some(tx));
+}
+
+/// The system under the app, for feedback: "macOS 26.1", "Windows", "Linux".
+#[cfg(target_os = "macos")]
+fn system() -> String {
+    let v = std::process::Command::new("/usr/bin/sw_vers").arg("-productVersion").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned()).filter(|v| !v.is_empty());
+    v.map_or_else(|| "macOS".to_owned(), |v| format!("macOS {v}"))
+}
+#[cfg(target_os = "windows")]
+fn system() -> String {
+    "Windows".to_owned()
+}
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn system() -> String {
+    "Linux".to_owned()
 }
 
 /// The window became active (true) or resigned, was closed or hidden (false): the engine checks
@@ -716,17 +917,15 @@ pub(crate) fn mac_state(s: &App) -> MacState {
     let login = s.native.login.unwrap_or(inbox_mac::LoginItem::Unavailable);
     MacState { prefs: s.native.prefs.clone(), permission: platform_permission(), login, login_error: s.native.login_error.clone(),
         mail_links: s.native.mail_links.clone().unwrap_or(inbox_mac::MailLinks::Unknown),
-        #[cfg(all(crypt_release, not(debug_assertions)))]
-        update_label: s.native.updates.label(),
+        update: update_state(s),
     }
 }
 
 /// A Mac choice changed in Settings.
-pub(crate) fn mac_change(s: &mut App, change: MacChange, _tx: &mut Tx) {
+pub(crate) fn mac_change(s: &mut App, change: MacChange, tx: &mut Tx) {
     match change {
-        #[cfg(all(crypt_release, not(debug_assertions)))]
-        MacChange::Update => return update::press(s, _tx),
-        MacChange::Badge(on) => s.native.prefs.badge = on,
+        MacChange::Update => return update_now(s, tx),
+        MacChange::Badge(b) => s.native.prefs.set_badge(b),
         MacChange::KeepRunning(on) => s.native.prefs.keep_running = on,
         MacChange::Notify(n) => {
             s.native.prefs.notify = n;

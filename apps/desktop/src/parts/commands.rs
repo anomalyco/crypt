@@ -1,7 +1,11 @@
 //! The command menu (⌘K, Ctrl+K elsewhere): every command for the current state, searchable,
-//! each with its keys beside it. A raised sheet under the bar, over a faint scrim: the search
-//! field in reading size, then quiet groups of rows. Going to an account shows its unread count.
+//! each with its keys beside it as keycaps. As Superhuman's command palette is: a dark panel in
+//! both appearances (the dark look's colours), 680 pt wide, its top a little above the window's
+//! middle less half its usual height, nothing dimmed behind it, its height the results' own; the
+//! search field in reading size, then quiet groups of 52 pt rows, the one under the keys in the
+//! text's ink and the rest a tone back. Going to an account shows its unread count.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 use inbox_core::MailScope;
@@ -17,6 +21,43 @@ use crate::theme::{self, ty, weight};
 
 /// The search field's key.
 pub const INPUT_KEY: &str = "command-input";
+/// Rows Page Down and Page Up go by.
+const PAGE: i32 = 8;
+/// A row, as Superhuman's palette rows are.
+const ROW_H: f32 = 52.0;
+/// The panel's width (Superhuman's 680).
+const PANEL_W: f32 = 680.0;
+/// What's typed, in large type as Superhuman's palette (21 px) and search's query (shell/places.rs).
+const QUERY: rune::TextStyle = rune::TextStyle::new(20.0, 400.0).lh(26.0);
+
+/// The dark look's kit, for the panel in either appearance (kept while the look stays).
+fn dark_kit() -> Kit {
+    thread_local! {
+        static DARK: RefCell<Option<(theme::Look, Kit)>> = const { RefCell::new(None) };
+    }
+    let look = theme::Look { dark: true, ..theme::look() };
+    DARK.with_borrow_mut(|cached| match cached {
+        Some((l, kit)) if *l == look => kit.clone(),
+        _ => {
+            let kit = theme::kit(look);
+            *cached = Some((look, kit.clone()));
+            kit
+        }
+    })
+}
+
+/// Keys as keycaps at a row's end: each cap of a key ("⌘", "K"), or each key of a pair ("G",
+/// "O"). A phone or a touch screen has no keys to show.
+fn caps(k: &Kit, keys: Vec<String>) -> El {
+    if theme::frame::touch() {
+        return el();
+    }
+    let mut r = row().key("cmd-shortcut").gap(4.0).center_y().a11y_hidden();
+    for cap in keys {
+        r = r.child(keycap::chip(k, &cap));
+    }
+    r
+}
 
 /// A row key for index `index`, for when no command there has one of its own.
 pub fn row_key(index: usize) -> String {
@@ -62,19 +103,31 @@ fn unread_in(mail: &Mail, scope: &MailScope) -> usize {
 
 fn command_row<S: Host>(k: &Kit, mail: &Mail, index: usize, item_key: &str, c: &Command, active: bool) -> El {
     let i = theme::ink(k.dark);
+    // The row under the keys in the text's ink, the rest a tone back.
+    let ink = if active { i.text } else { i.muted };
+    let timed = crate::mail::commands::time_hint(mail.command_verb()).is_some();
+    let named = c.label.strip_prefix(mail.command_verb()).filter(|_| !mail.command_verb().is_empty()).unwrap_or(&c.label);
+    // A time's choice ("Tomorrow · 8:00 AM"): its words, and when it is at the row's end.
+    let (named, when) = match named.split_once(" · ") {
+        Some((n, w)) if timed => (n, Some(w)),
+        _ => (named, None),
+    };
     let mut r = row()
         .key(item_key)
         .role("option")
         .label(c.label.clone())
         .w_full()
-        .h(36.0)
-        .px(12.0)
+        .h(ROW_H)
+        .px(16.0)
         .gap(10.0)
         .center_y()
         .radius(8.0)
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
         // Under a verb standing before the field ("Label as"), each row is the name alone (65).
-        .child(text(c.label.strip_prefix(mail.command_verb()).filter(|_| !mail.command_verb().is_empty()).unwrap_or(&c.label).to_owned()).key("cmd-label").font(weight(ty::ROW, 400.0)).color(i.text).truncate().grow(1.0).shrink().min_w(0.0).a11y_hidden());
+        .child(text(named.to_owned()).key("cmd-label").font(weight(ty::ROW, 400.0)).color(ink).truncate().grow(1.0).shrink().min_w(0.0).a11y_hidden());
+    if let Some(when) = when {
+        r = r.child(text(when.to_owned()).key("cmd-when").font(weight(ty::ROW, 400.0)).color(if active { i.muted } else { i.faint }).a11y_hidden());
+    }
     // A conversation (someone's mail under their name): who it's from before it, and its date.
     if let Event::Activate(Item::Thread(key)) = &c.event
         && let Some(s) = mail.summary(key)
@@ -87,20 +140,22 @@ fn command_row<S: Host>(k: &Kit, mail: &Mail, index: usize, item_key: &str, c: &
             .role("option")
             .label(format!("{who}, {subject}, {when}"))
             .w_full()
-            .h(36.0)
-            .px(12.0)
+            .h(ROW_H)
+            .px(16.0)
             .gap(10.0)
             .center_y()
             .radius(8.0)
             .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
-            .child(text(who).key("conv-who").font(weight(ty::ROW, 400.0)).color(i.text).truncate().max_w(200.0).a11y_hidden())
+            .child(text(who).key("conv-who").font(weight(ty::ROW, 400.0)).color(ink).truncate().max_w(200.0).a11y_hidden())
             .child(text(subject).key("conv-subject").font(weight(ty::ROW, 400.0)).color(i.muted).truncate().grow(1.0).shrink().min_w(0.0).a11y_hidden())
-            .child(text(when).key("conv-when").font(ty::META).color(i.faint).a11y_hidden());
+            .child(text(when).key("conv-when").font(ty::META).color(if active { i.muted } else { i.faint }).a11y_hidden());
     }
     if let Event::SetScope(scope) = &c.event {
         let n = unread_in(mail, scope);
         if n > 0 {
-            r = r.child(text(n.to_string()).key("cmd-unread").font(ty::META).color(i.faint).a11y_hidden());
+            // Said as the folders' rows say it ("Work, 15 unread"), not shown alone.
+            r = r.label(format!("{}, {n} unread", c.label));
+            r = r.child(text(n.to_string()).key("cmd-unread").font(ty::META).color(if active { i.muted } else { i.faint }).a11y_hidden());
         }
     }
     // Ticked or not only where the command is a toggle: "Search mail for …" isn't "unchecked" (87).
@@ -111,9 +166,9 @@ fn command_row<S: Host>(k: &Kit, mail: &Mail, index: usize, item_key: &str, c: &
         r = r.child(icon(&glyphs::CHECK, 14.0).key("cmd-check").color(i.muted).a11y_hidden());
     }
     if let Some(chord) = c.chord {
-        r = r.shortcut_hint(chord).child(keycap::words(k, chord).key("cmd-shortcut"));
+        r = r.shortcut_hint(chord).child(caps(k, chord.split(' ').map(str::to_owned).collect()));
     } else if let Some(key) = c.keys.first() {
-        r = r.shortcut_hint(keys::label(key)).child(keycap::words_for(k, key).key("cmd-shortcut"));
+        r = r.shortcut_hint(keys::label(key)).child(caps(k, keys::keycaps(key)));
     }
     r = k.interactive(r);
     if active {
@@ -122,17 +177,22 @@ fn command_row<S: Host>(k: &Kit, mail: &Mail, index: usize, item_key: &str, c: &
     r.on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(Event::CommandPick(index), tx))
 }
 
-/// Mounts the menu in `layer` while it's open.
-pub fn command_menu<S: Host>(k: &Kit, mail: &Mail, query: &TextEdit, layer: &mut Vec<El>) {
+/// Mounts the menu in `layer` while it's open. (The window's kit isn't used: the panel is drawn
+/// in the dark look's.)
+pub fn command_menu<S: Host>(_kit: &Kit, mail: &Mail, query: &TextEdit, layer: &mut Vec<El>) {
     let Overlay::Commands { active, .. } = mail.overlay() else { return };
     let active = *active;
+    // Dark in both appearances, as Superhuman's palette is: drawn in the dark look's colours.
+    let dark = dark_kit();
+    let k = &dark;
     let i = theme::ink(k.dark);
     let commands = mail.filtered_commands();
     let keys = row_keys(&commands);
     let field = TextInput::new(query)
         .plain()
         .large()
-        .placeholder(if mail.command_verb().is_empty() { "Search mail, or type a command" } else { "" })
+        .text_style(QUERY)
+        .placeholder(if mail.command_verb().is_empty() { "Search mail, or type a command" } else { crate::mail::commands::time_hint(mail.command_verb()).unwrap_or("") })
         // The dialog is "Command menu"; the field says what it's for, not the name again (87).
         .label("Search mail, or type a command")
         .active_descendant(Some(keys.get(active).cloned().unwrap_or_else(|| row_key(active))))
@@ -150,10 +210,26 @@ pub fn command_menu<S: Host>(k: &Kit, mail: &Mail, query: &TextEdit, layer: &mut
             if s.opener_blocks(ev, tx) || (tx.key_repeat() && matches!(ev.key, Key::Enter | Key::Escape)) {
                 return true;
             }
+            // Tab and Shift-Tab, and ⌃N ⌃P, step as the arrows do, so the keys never leave the field;
+            // Page Down and Page Up go a screen's worth, stopping at the ends.
+            let ctrl = |c: &str| rune::Chord::parse(c).is_ok_and(|ch| ch.matches(ev));
+            let page = |s: &S, by: i32| {
+                let n = s.mail().filtered_commands().len() as i32;
+                let at = match s.mail().overlay() {
+                    Overlay::Commands { active, .. } => *active as i32,
+                    _ => 0,
+                };
+                Event::CommandMove((at + by).clamp(0, (n - 1).max(0)) - at)
+            };
             let event = match ev.key {
                 Key::Backspace if s.query_edit().text.is_empty() && !s.mail().command_verb().is_empty() => Event::CommandVerbOff,
                 Key::Up => Event::CommandMove(-1),
                 Key::Down => Event::CommandMove(1),
+                Key::Tab if !ev.mods.cmd && !ev.mods.alt && !ev.mods.ctrl => Event::CommandMove(if ev.mods.shift { -1 } else { 1 }),
+                _ if ctrl("ctrl+n") => Event::CommandMove(1),
+                _ if ctrl("ctrl+p") => Event::CommandMove(-1),
+                Key::PageDown => page(s, PAGE),
+                Key::PageUp => page(s, -PAGE),
                 Key::Enter => Event::CommandRun,
                 Key::Escape => Event::CloseOverlay,
                 _ => return false,
@@ -169,16 +245,21 @@ pub fn command_menu<S: Host>(k: &Kit, mail: &Mail, query: &TextEdit, layer: &mut
     let field = if verb.is_empty() {
         field
     } else {
-        row().key("command-verb-field").w_full().gap(8.0).center_y().pl(16.0).child(text(verb).font(ty::CONTROL).color(i.muted).a11y_hidden()).child(field.grow(1.0).shrink().min_w(0.0))
+        row().key("command-verb-field").w_full().gap(8.0).center_y().pl(16.0).child(text(verb).font(QUERY).color(i.muted).a11y_hidden()).child(field.grow(1.0).shrink().min_w(0.0))
     };
-    let mut list = col().key("command-list").role("listbox").label("Commands").w_full().px(8.0).pb(8.0);
+    // The row under the keys moves at once, as Superhuman's (its fill doesn't fade across).
+    let mut list = col().key("command-list").role("listbox").label("Commands").w_full().px(8.0).pb(8.0).motion(theme::motion::INSTANT);
     let mut group = None;
     for (n, c) in commands.iter().enumerate() {
-        if group != Some(c.group) {
+        // A time's verb is the heading of its choices.
+        if group != Some(c.group) && crate::mail::commands::time_hint(mail.command_verb()).is_some() {
+            group = Some(c.group);
+            list = list.child(el().h(6.0));
+        } else if group != Some(c.group) {
             let top = if group.is_none() { 6.0 } else { 14.0 };
             list = list.child(
                 row()
-                    .key(format!("group-{}", c.group.name()))
+                    .key(format!("group-{n}-{}", c.group.name()))
                     .h(26.0 + top)
                     .pt(top)
                     .px(12.0)
@@ -258,26 +339,34 @@ pub fn command_menu<S: Host>(k: &Kit, mail: &Mail, query: &TextEdit, layer: &mut
             named("label as").or_else(|| named("move to")).map(|n| crate::words::no_such_mailbox(folders, &n))
         });
         let words = date_hint.or(across).or(why).unwrap_or_else(|| format!("No mail or commands match “{q}”"));
-        list = list.child(row().w_full().min_h(44.0).py(8.0).px(12.0).center_y().child(text(words).font(ty::ROW).color(i.muted).w_full().min_w(0.0).wrap().max_lines(3)));
+        // Under a time's verb, a row's height, so a line here in a result's place leaves the
+        // panel as it was.
+        let timed = crate::mail::commands::time_hint(mail.command_verb()).is_some();
+        if timed {
+            list = list.child(el().h(6.0));
+        }
+        list = list.child(row().w_full().min_h(if timed { ROW_H } else { 44.0 }).py(8.0).px(12.0).center_y().child(text(words).font(ty::ROW).color(i.muted).w_full().min_w(0.0).wrap().max_lines(3)));
     }
     let close = |s: &mut S| s.send_quiet(Event::CloseOverlay);
-    // In a short window it opens nearer the top and its list stops above the window's foot
-    // (640x440: it ran off it).
+    // Superhuman's place: its top at the window's middle less 199 pt (a quarter down at 800 pt),
+    // never higher than just under the band (a short window's edge would cut through its words),
+    // its list stopping above the window's foot (640x440).
     let window = rune::memo::layout_size("window").map_or(900.0, |[_, h]| h);
-    let top = theme::frame::safe()[0] + ((window - 440.0) * 0.4 + 24.0).clamp(24.0, 96.0);
-    let most = (window - top - 16.0 - 57.0).clamp(120.0, 420.0);
+    let band = crate::shell::zen::head(window).0;
+    let top = (theme::frame::safe()[0] + window / 2.0 - 199.0).max(band + 8.0);
+    let most = (window - top - 16.0 - 65.0).clamp(120.0, 8.0 * ROW_H + 12.0);
     let panel = col()
         .key("command-menu")
         .role("dialog")
         .label("Command menu")
         .w_full()
-        .max_w(620.0)
+        .max_w(PANEL_W)
         .radius(14.0)
         .fill(i.raised)
         .border(1.0, i.edge)
         .clip_rounded(14.0)
-        // Whole the frame it opens and gone the frame it closes: text never fades through
-        // text (appearance 14). The scrim under it still fades.
+        // Whole the frame it opens, its rows landing at once as it's typed in, and gone the frame
+        // it closes: what it ran shows at once, nothing fading over it (acceptance O8).
         .transition(rune::Transition::none())
         .instant_changes()
         .modal(true, close)
@@ -285,9 +374,9 @@ pub fn command_menu<S: Host>(k: &Kit, mail: &Mail, query: &TextEdit, layer: &mut
         .child(
             row()
                 .w_full()
-                .h(56.0)
-                .pl(18.0)
-                .pr(12.0)
+                .h(64.0)
+                .pl(22.0)
+                .pr(16.0)
                 .gap(4.0)
                 .center_y()
                 .child(icon(&glyphs::SEARCH, 16.0).color(i.faint).a11y_hidden())
@@ -295,8 +384,9 @@ pub fn command_menu<S: Host>(k: &Kit, mail: &Mail, query: &TextEdit, layer: &mut
         )
         .child(el().h(1.0).w_full().fill(i.rule).a11y_hidden())
         // Named as search's is (68): the list inside it is "Commands".
-        .child(col().key("command-scroll").label("Results").w_full().min_h(most.min(260.0)).max_h(most).scroll(rune::ScrollSpec { stick_bottom: false }).scroll_edge_fade(20.0).child(list));
+        // As tall as its results (the bottom edge snaps to them), up to the room there is.
+        .child(col().key("command-scroll").label("Results").w_full().max_h(most).scroll(rune::ScrollSpec { stick_bottom: false }).scroll_edge_fade(20.0).child(list));
     let panel = k.elevate(panel, &k.elevation.overlay);
-    layer.push(el().key("command-scrim").absolute(0.0, 0.0).w_full().h_full().fill(k.c.scrim).token_motion(k.motion.overlay).a11y_hidden());
+    // Nothing dimmed behind it, as Superhuman's palette (the mail stays in view).
     layer.push(col().key("command-layer").absolute(0.0, 0.0).w_full().h_full().padding(16.0).pt(top).items_center().transition(rune::Transition::none()).child(panel));
 }

@@ -145,7 +145,7 @@ pub fn run(dir: &Path, args: &[&str]) -> Result<()> {
                         .is_some_and(|c| c.caps.split_whitespace().any(|s| s == ext))
                 ));
             }
-            out.push_str(&format!(" send={}", st.send_enabled(&id)?));
+            out.push_str(&format!(" send={}", st.transport_ready(&id)?));
             println!("{out}");
             if args
                 .get(3)

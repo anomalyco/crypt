@@ -365,11 +365,21 @@ impl Mail {
         // The right column's count of the person's files, with their conversations: the column
         // shows neither until both are here (shell/aside.rs).
         if self.browse.counting.is_none()
-            && let Some((_, Some(address))) = self.person()
+            && let Some((_, Some(address))) = self.person_coming()
         {
             let address = address.to_lowercase();
             let counted = self.browse.counts.get(&address).is_some_and(|count| count.2 == self.latest);
             if !counted && (self.person_asked(&address) || self.person_recent().is_some()) {
+                self.browse.counting = Some(address.clone());
+                out.push(Req::Files(Ask { round: 0, source: Source::Search { text: format!("from:{address}"), scope: "@live".to_owned() }, after: None, limit: 1, count_for: Some(address) }));
+            }
+        }
+        // Then the people either side's, once their conversations are here (mail/person.rs asks
+        // them ahead): the next key's column then lands whole, files line and all.
+        let settled = self.person_coming().and_then(|p| p.1).is_none_or(|a| self.person_complete(&a.to_lowercase()));
+        if self.browse.counting.is_none() && settled {
+            let next = self.person_ahead().into_iter().find(|a| self.person_missing(a).is_none() && !self.browse.counts.get(a).is_some_and(|count| count.2 == self.latest));
+            if let Some(address) = next {
                 self.browse.counting = Some(address.clone());
                 out.push(Req::Files(Ask { round: 0, source: Source::Search { text: format!("from:{address}"), scope: "@live".to_owned() }, after: None, limit: 1, count_for: Some(address) }));
             }

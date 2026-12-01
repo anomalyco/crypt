@@ -20,6 +20,7 @@ pub mod mail;
 pub mod mesh;
 mod profile;
 pub mod provider;
+pub mod providers;
 mod reader;
 pub mod state;
 pub mod wire;

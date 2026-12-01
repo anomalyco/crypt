@@ -306,6 +306,13 @@ pub(crate) fn clean(doc: &mut HtmlDocument, media: Media) -> Cleaned {
                             Media::Render => media_prelude(v),
                             Media::Export(width) => freeze_prelude(v, width),
                         }));
+                    } else if k == "align" {
+                        // Blitz's presentational hints match `align` case-sensitively ("center",
+                        // "left", "right"); email builders often emit `align="CENTER"`.
+                        let lower = v.trim().to_ascii_lowercase();
+                        if matches!(lower.as_str(), "center" | "left" | "right" | "justify") && lower != v {
+                            set.push((k.clone(), lower));
+                        }
                     } else if matches!(k.as_str(), "bgcolor" | "color" | "bordercolor") && bare_hex(v) {
                         // A colour written without its # (`bgcolor=\"5caad2\"`): browsers read it
                         // as hex (the legacy colour rules), Blitz ignored it.
@@ -539,12 +546,10 @@ fn pushed_by_row(base: &blitz_dom::BaseDocument, id: blitz_dom::NodeId, page_wid
                     return false;
                 }
                 if pn.element_data().is_some_and(|e| &*e.name.local == "table") {
-                    // Every cell of the row given a width, as the table pass fits only such rows.
-                    let row = n.parent.and_then(|r| base.get_node(r));
-                    let all_given = row.is_some_and(|r| {
-                        r.children.iter().filter_map(|&c| base.get_node(c)).filter(|c| c.element_data().is_some_and(|e| matches!(&*e.name.local, "td" | "th"))).all(|c| c.element_data().and_then(crate::declared_px).is_some())
-                    });
-                    return all_given && n.absolute_position(0.0, 0.0).x >= page_width && pn.absolute_position(0.0, 0.0).x < page_width;
+                    // Any in-flow table starting inside the page may still be narrowed by table
+                    // fitting or scaled by fit_width; never delete its right-hand cell text early.
+                    let tx = pn.absolute_position(0.0, 0.0).x;
+                    return n.absolute_position(0.0, 0.0).x >= page_width && tx >= -1.0 && tx < page_width;
                 }
                 t = pn.parent;
             }

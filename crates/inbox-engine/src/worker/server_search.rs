@@ -81,6 +81,7 @@ impl Worker {
         }
         let dir = self.dir.clone();
         let scope = scope.to_owned();
+        self.server_searches += 1;
         self.jobs.spawn(async move {
             let mut results = vec![];
             for (a, remote, folders, known) in plans {
@@ -117,6 +118,7 @@ impl Worker {
         Ok(())
     }
     pub(super) fn finish_server_search(&mut self, id: u64, scope: String, results: Results, mut not_searched: Vec<(String, String)>) {
+        self.server_searches = self.server_searches.saturating_sub(1);
         let r = (|| -> Result<Answer> {
             let mut searched = vec![];
             let mut convs: Vec<Key> = vec![];

@@ -24,6 +24,7 @@ impl Worker {
         };
         for a in list {
             if let Some(w) = self.accounts.get_mut(&a) {
+                if !w.cooldown.lock().unwrap_or_else(|p| p.into_inner()).remaining().is_zero() { continue; }
                 w.attempt = 0;
                 if w.state == SyncState::SignInNeeded {
                     continue;

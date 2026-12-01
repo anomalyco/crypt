@@ -52,6 +52,8 @@ const ROW: f32 = 32.0;
 const SMALL: f32 = 28.0;
 /// How far a nested label steps in.
 const NEST: f32 = 16.0;
+/// The keys' column at a row's end ("G I"), kept on every row so the counts line up.
+const KEYS_W: f32 = 30.0;
 
 /// A navigation entry's glyph.
 pub fn glyph(g: Glyph) -> &'static Icon {
@@ -154,10 +156,19 @@ fn entry_row<S: Host>(k: &Kit, mail: &Mail, n: usize, e: &SwitchEntry, open: boo
             .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(Event::ToggleLabel(id.clone()), tx));
         k.interactive(b)
     });
-    // Its count, then the pair of keys that goes there, one under the other down the drawer.
+    // Its count, then the pair of keys that goes there, one under the other down the drawer: every
+    // row keeps that column (a label's chevron stands in it), so the counts make one column too.
     // A phone has no keys, so its counts stand at the row's end.
-    let keys = chord.filter(|_| !theme::frame::touch()).map(|c| row().w(30.0).justify_end().child(keycap::words(k, c)));
-    let trailing = match (trailing, disclose.or(keys)) {
+    let end = if theme::frame::touch() {
+        disclose
+    } else {
+        // The keys start together ("G I" over "G S"); a chevron keeps to the column's end.
+        Some(match disclose {
+            Some(d) => row().w(KEYS_W).justify_end().center_y().child(d),
+            None => row().w(KEYS_W).center_y().children(chord.map(|c| keycap::words(k, c))),
+        })
+    };
+    let trailing = match (trailing, end) {
         (Some(t), Some(d)) => Some(row().gap(10.0).center_y().child(t).child(d)),
         (t, d) => t.or(d),
     };
@@ -214,7 +225,8 @@ fn entry_row<S: Host>(k: &Kit, mail: &Mail, n: usize, e: &SwitchEntry, open: boo
             });
         });
     let r = if active { r.fill(i.selected) } else { r };
-    let r = if e.kids { r.pr(4.0) } else { r };
+    // A chevron stands in the keys' column like the keys, at the same edge (on a phone, its end).
+    let r = if e.kids && theme::frame::touch() { r.pr(4.0) } else { r };
     let r = r.on_layout_tx(move |_s: &mut S, rect, tx: &mut Tx| {
         NAV_RECTS.with_borrow_mut(|m| m.insert(n, rect));
         tx.live_only();
@@ -346,14 +358,12 @@ fn group(k: &Kit, name: &str) -> El {
 /// changes on the first try).
 pub fn can_compose(mail: &Mail) -> bool {
     let dir = mail.directory();
-    // With mail of the person's own, New message stays while sending is off: pressed, it says
-    // why and offers to switch sending on (the tester's 7R1).
-    dir.accounts.iter().any(|a| a.info.kind != "synthetic" || crate::compose::can_compose(dir, &a.info.id) != crate::compose::Can::No)
+    dir.accounts.iter().any(|a| crate::compose::can_account(a) != crate::compose::Can::No)
 }
 
 /// The drawer: the places, over the list from the left, as tall as the window; `head` is the
 /// band's height (its glyph closes it).
-pub fn drawer<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts, band: El) -> El {
+pub fn drawer<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts, band: El, update: bool) -> El {
     let i = theme::ink(k.dark);
     let mut body = col().key("nav-body").w_full().px(theme::frame::inset()).pb(16.0);
     let entries = mail.switcher_entries();
@@ -407,7 +417,7 @@ pub fn drawer<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Account
         .fill(i.page)
         .child(band)
         .child(k.scroll_bar(scroll))
-        .child(foot::<S>(k, mail, accounts, WIDTH))
+        .child(foot::<S>(k, mail, accounts, WIDTH, update))
         .child(el().w(1.0).pin(None, Some(0.0), Some(0.0), Some(0.0)).fill(i.rule).a11y_hidden())
         .transition(rune::Transition::none())
 }
@@ -415,19 +425,20 @@ pub fn drawer<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Account
 /// The drawer in `layer` while it's open: the arrows or J and K move, Return goes, Escape or a
 /// press outside closes. Rows being dragged open it too, to drop on (not modal then: the drag
 /// keeps the pointer).
-pub fn mount<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts, band: El, layer: &mut Vec<El>) {
+pub fn mount<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts, band: El, update: bool, layer: &mut Vec<El>) {
     let dragging = mail.row_drag().is_some();
     if !dragging && !matches!(mail.overlay(), crate::mail::Overlay::Switcher { .. }) {
         return;
     }
     shown_this_frame();
-    // Whole the frame it opens: what it holds would fade in by itself.
-    let panel = drawer::<S>(k, mail, accounts, band).transition(rune::Transition::none()).instant_changes();
+    // Out of the window's leading edge, where its glyph is, and back into it; what it holds
+    // comes whole with it.
+    let panel = drawer::<S>(k, mail, accounts, band, update).transition(crate::shell::turn::drawer()).instant_changes();
     if dragging {
         layer.push(panel.absolute(0.0, 0.0));
         return;
     }
-    layer.push(el().key("drawer-scrim").absolute(0.0, 0.0).w_full().h_full().fill(k.c.scrim).transition(rune::Transition::none()).a11y_hidden());
+    layer.push(el().key("drawer-scrim").absolute(0.0, 0.0).w_full().h_full().fill(k.c.scrim).transition(crate::shell::turn::drawer_scrim()).a11y_hidden());
     let close = |s: &mut S| s.send_quiet(Event::CloseOverlay);
     layer.push(panel.absolute(0.0, 0.0).role("dialog").label("Folders").modal(true, close).modal_click_outside(true));
 }
@@ -436,7 +447,7 @@ pub fn mount<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts
 /// The foot, with the mail store's state over it: the disk full, damage seen while running,
 /// mail downloading again after a repair (quiet lines), or what a repair couldn't keep (a
 /// notice that stays until OK).
-fn foot<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts, width: f32) -> El {
+fn foot<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts, width: f32, update: bool) -> El {
     let i = theme::ink(k.dark);
     let body = foot_body::<S>(k, mail, accounts, width);
     let dir = mail.directory();
@@ -514,6 +525,13 @@ fn foot<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts, wid
             lines.push(row().key("nav-store-lost-wrap").w_full().px(10.0).pt(8.0).child(note));
         }
         _ => {}
+    }
+    // A new version ready: Restart to update, its dot where the rows' glyphs stand, its words on
+    // theirs.
+    if update {
+        let glyph = theme::frame::dot_x() - theme::frame::inset() - 9.0;
+        let gap = (theme::frame::text_x() - theme::frame::dot_x() - 9.0).max(6.0);
+        lines.push(row().key("nav-update-wrap").w_full().px(theme::frame::inset()).pt(8.0).child(crate::parts::bar::update_line::<S>(k, "nav-update", glyph + 6.0, gap + 6.0)));
     }
     if lines.is_empty() {
         return body;
@@ -638,7 +656,7 @@ fn foot_body<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts
             } else if let Some(eta) = crate::mail::dir::eta_secs(a, &dir.progress(&a.info.id), crate::compose::now_ms()) {
                 // Older mail on its way, by time left rather than counts (Settings has those).
                 // Two lines at most where it needs them, as the counts had.
-                let whole = crate::words::older_mail(Some(eta), None);
+                let whole = crate::words::older_mail(a, Some(eta), None);
                 let bare = whole.trim_start_matches("Older mail · ").to_owned();
                 fit(&[whole, bare])
             } else if state.contains(" downloaded") {

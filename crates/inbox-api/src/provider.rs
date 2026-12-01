@@ -57,6 +57,10 @@ pub struct Discovery {
     pub address: String,
     pub provider: ProviderKind,
     pub provider_name: Option<String>,
+    /// The provider by its id in `crate::providers` (the catalog's id): its name, colour and logo
+    /// for the add-your-mail steps. None for one discovery doesn't know by name.
+    #[serde(default)]
+    pub provider_id: Option<String>,
     pub sign_in: SignIn,
     pub imap: Vec<ServerSetting>,
     pub smtp: Vec<ServerSetting>,

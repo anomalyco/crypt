@@ -28,6 +28,8 @@ pub struct Status {
     request: Option<u64>,
     /// Important's unread conversations, once known.
     count: Option<usize>,
+    /// The engine has answered once (`count` stays None for an inbox with no Important).
+    answered: bool,
     /// Its latest unread conversations, newest first: (conversation, who, subject).
     latest: Vec<(Key, String, String)>,
     /// What the item was last given, so it's given again only when it changes.
@@ -127,6 +129,7 @@ pub(super) fn answer(s: &mut App, id: u64, result: &Result<Answer, Fault>) -> bo
     }
     st.request = None;
     if let Ok(Answer::View(page)) = result {
+        st.answered = true;
         st.count = page.tabs.iter().find(|tab| tab.id == "important").map(|tab| tab.unread);
         st.latest = page.rows.iter().filter_map(|row| match row {
             Row::Thread(t) if t.facts.unread => {
@@ -137,6 +140,13 @@ pub(super) fn answer(s: &mut App, id: u64, result: &Result<Answer, Fault>) -> bo
         }).take(LATEST).collect();
     }
     true
+}
+
+/// The Dock badge's count: Important's unread once the engine has said it, the inboxes' where
+/// the inbox has no Important; None before its first answer (no badge flashing a second number).
+pub(super) fn badge_count(s: &App) -> Option<usize> {
+    let st = &s.native.status;
+    st.answered.then(|| st.count.unwrap_or(s.mail.directory().inbox.unread))
 }
 
 /// A line of the item's menu was picked: "new" New Message, "open" Open Inbox, "c<n>" the

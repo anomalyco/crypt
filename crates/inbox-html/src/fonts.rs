@@ -123,6 +123,9 @@ impl BaseStyle {
              overflow-wrap: break-word;
              }}
              a:any-link {{ color: rgb({}, {}, {}); }}
+             center {{ display: block; text-align: -moz-center; }}
+             table[align='center' i] {{ margin-left: auto; margin-right: auto; }}
+             table[align='right' i] {{ margin-left: auto; margin-right: 0; }}
              pre, code {{ font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }}
              pre {{ white-space: pre-wrap !important; overflow-wrap: anywhere !important; }}
              blockquote {{ margin: 8px 0 8px 0; padding-left: 12px; border-left: 2px solid rgba(128,128,128,0.35); }}
@@ -183,23 +186,35 @@ pub(crate) fn build_font_context() -> FontContext {
             font_ctx.collection.set_fallbacks(key, combined.into_iter());
         }
     }
-    #[cfg(target_os = "windows")]
-    {
-        let cjk: Vec<_> = ["Microsoft YaHei", "Yu Gothic", "Malgun Gothic", "SimSun"]
-            .into_iter()
+    // Register explicit script fallbacks across macOS, Linux, and Windows so mixed-script
+    // emails (Emoji, Arabic, Hebrew, CJK, Korean, Devanagari, Thai) render cleanly even when
+    // the sender's font-family names only a Latin typeface.
+    let script_groups: &[(&[[u8; 4]], &[&str])] = &[
+        (&[*b"Zsye"], &["Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji"]),
+        (&[*b"Arab"], &["Geeza Pro", "SF Arabic", "Segoe UI", "Tahoma", "Noto Naskh Arabic", "DejaVu Sans"]),
+        (&[*b"Hebr"], &["Arial Hebrew", "SF Hebrew", "Segoe UI", "Arial", "Noto Sans Hebrew", "DejaVu Sans"]),
+        (&[*b"Hani", *b"Hira", *b"Kana"], &["PingFang SC", "Hiragino Sans", "Microsoft YaHei", "Yu Gothic", "SimSun", "Noto Sans CJK SC", "Noto Sans CJK JP"]),
+        (&[*b"Hang"], &["Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans CJK KR"]),
+        (&[*b"Deva"], &["Kohinoor Devanagari", "Nirmala UI", "Noto Sans Devanagari"]),
+        (&[*b"Thai"], &["Thonburi", "Leelawadee UI", "Noto Sans Thai"]),
+    ];
+    for &(tags, names) in script_groups {
+        let fids: Vec<_> = names
+            .iter()
             .filter_map(|name| font_ctx.collection.family_id(name))
             .collect();
-        if !cjk.is_empty() {
-            for tag in [*b"Hani", *b"Hira", *b"Kana", *b"Hang"] {
-                let key = FallbackKey::new(Script::from_bytes(tag), None);
-                let mut combined: Vec<_> = font_ctx.collection.fallback_families(key).collect();
-                for &id in &cjk {
-                    if !combined.contains(&id) {
-                        combined.push(id);
-                    }
+        if fids.is_empty() {
+            continue;
+        }
+        for &tag in tags {
+            let key = FallbackKey::new(Script::from_bytes(tag), None);
+            let mut combined: Vec<_> = font_ctx.collection.fallback_families(key).collect();
+            for &id in &fids {
+                if !combined.contains(&id) {
+                    combined.push(id);
                 }
-                font_ctx.collection.set_fallbacks(key, combined.into_iter());
             }
+            font_ctx.collection.set_fallbacks(key, combined.into_iter());
         }
     }
     font_ctx

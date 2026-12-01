@@ -20,7 +20,8 @@ impl Layout {
     pub fn reader(self) -> ReaderLook {
         match self {
             Layout::Column => ReaderLook {
-                title: TextStyle::new(26.0, 600.0).lh(33.0).tracking(-0.2),
+                // Superhuman's subject: 21 px on 32 px lines, regular weight (live spec 2.2).
+                title: TextStyle::new(21.0, 400.0).lh(32.0),
                 body: TextStyle::new(16.0, 400.0).lh(26.0),
                 sender: TextStyle::new(14.5, 600.0).lh(21.0),
                 measure: 548.0,

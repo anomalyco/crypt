@@ -132,6 +132,21 @@ echo 'Shared libraries:'
 ldd_summary "$gui"
 ldd_summary "$cli"
 
+# A release may supply the matching, architecture-independent web build from its build job.
+web=${CRYPT_WEB_DIR:-$target/web}
+if [ -z "${CRYPT_WEB_DIR:-}" ] && [ "$skip_build" = no ]; then
+    rustup target add wasm32-unknown-unknown
+    version_bindgen=$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/"/, "", $3); print $3 }' Cargo.lock)
+    if [ "$(wasm-bindgen --version 2>/dev/null || :)" != "wasm-bindgen $version_bindgen" ]; then
+        cargo install --locked --version "$version_bindgen" --root "$target/web-tools" wasm-bindgen-cli
+        export PATH="$target/web-tools/bin:$PATH"
+    fi
+    CARGO_TARGET_DIR="$target" sh scripts/web-build.sh --package
+fi
+for file in index.html app.js app_bg.wasm fonts/InterVariable.ttf fonts/IBMPlexMono-Regular.ttf; do
+    [ -s "$web/$file" ] || die "Missing web asset $web/$file; run scripts/web-build.sh first"
+done
+
 for icon in 192 512; do
     [ -f "$root/apps/desktop/assets/Inbox-$icon.png" ] || die "Missing icon: apps/desktop/assets/Inbox-$icon.png"
 done
@@ -171,6 +186,8 @@ install -m 755 "$cli" "$pkg/usr/bin/inboxctl"
 install -m 644 "$root/apps/desktop/assets/Inbox-512.png" "$pkg/usr/share/icons/hicolor/512x512/apps/ly.anoma.inbox.png"
 install -m 644 "$root/apps/desktop/assets/Inbox-192.png" "$pkg/usr/share/icons/hicolor/192x192/apps/ly.anoma.inbox.png"
 install -m 644 "$desktop_deb" "$pkg/usr/share/applications/ly.anoma.inbox.desktop"
+mkdir -p "$pkg/usr/share/crypt"
+cp -R "$web" "$pkg/usr/share/crypt/web"
 cat > "$pkg/DEBIAN/control" <<EOF
 Package: inbox
 Version: $version
@@ -209,6 +226,8 @@ ln -s ly.anoma.inbox.png "$appdir/.DirIcon"
 install -m 644 "$root/apps/desktop/assets/Inbox-512.png" "$appdir/usr/share/icons/hicolor/512x512/apps/ly.anoma.inbox.png"
 install -m 644 "$desktop" "$appdir/ly.anoma.inbox.desktop"
 install -m 644 "$desktop" "$appdir/usr/share/applications/ly.anoma.inbox.desktop"
+mkdir -p "$appdir/usr/share/crypt"
+cp -al "$pkg/usr/share/crypt/web" "$appdir/usr/share/crypt/web"
 cat > "$appdir/AppRun" <<'EOF'
 #!/bin/sh
 if [ -z "${APPDIR:-}" ]; then
@@ -504,7 +523,7 @@ sha256sum "$deb" "$appimage"
 archive="$target/dist/Inbox-${version}-${arch}.tar.gz"
 tar -czf "$archive" -C "$appdir" --transform='s,^,inbox/,' \
     usr/bin/{inbox,inboxctl} usr/share/applications/ly.anoma.inbox.desktop \
-    usr/share/icons/hicolor/512x512/apps/ly.anoma.inbox.png
+    usr/share/icons/hicolor/512x512/apps/ly.anoma.inbox.png usr/share/crypt/web
 sha256sum "$archive"
 
 if command -v rpmbuild >/dev/null; then
@@ -528,6 +547,7 @@ cp -a "%{inbox_pkg}/usr" "%{buildroot}/"
 /usr/bin/inboxctl
 /usr/share/applications/ly.anoma.inbox.desktop
 /usr/share/icons/hicolor/*/apps/ly.anoma.inbox.png
+/usr/share/crypt
 EOF
     rpmbuild -bb --define "_topdir $stage/rpmbuild" --define "_rpmdir $target/dist" \
         --define '_rpmfilename %{NAME}-%{VERSION}-%{RELEASE}.%{ARCH}.rpm' \

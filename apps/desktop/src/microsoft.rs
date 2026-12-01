@@ -18,6 +18,7 @@ pub struct App {
     /// The Application (client) ID: a GUID, not a secret (a public client has none). Empty for
     /// the registration Inbox carries (MicrosoftClient::BuiltIn).
     pub client_id: String,
+    pub tenant: Option<String>,
 }
 
 /// Whether this build carries Inbox's own app registration for personal Microsoft accounts
@@ -36,7 +37,7 @@ pub fn personal(address: &str) -> bool {
 /// The registration a sign-in for this address uses without asking: Inbox's own for a personal
 /// address when it ships one.
 pub fn built_in_for(address: &str) -> Option<App> {
-    (personal(address) && has_built_in()).then(|| App { client_id: String::new() })
+    (personal(address) && has_built_in()).then(|| App { client_id: String::new(), tenant: None })
 }
 
 /// An Application (client) ID as pasted: a GUID (8-4-4-4-12 hexadecimal), spaces and braces
@@ -60,7 +61,7 @@ pub fn input(name: &str, app: &App, fixture: bool) -> inbox_api::MicrosoftInput 
     let host = |v: Result<String, std::env::VarError>| env(v).and_then(|v| v.rsplit_once(':').and_then(|(h, p)| p.parse::<u16>().ok().map(|p| (h.to_owned(), p))));
     inbox_api::MicrosoftInput {
         name: name.to_owned(),
-        client: if app.client_id.is_empty() { inbox_api::MicrosoftClient::BuiltIn } else { inbox_api::MicrosoftClient::Own { app: app.client_id.clone(), tenant: "common".to_owned() } },
+        client: if app.client_id.is_empty() { inbox_api::MicrosoftClient::BuiltIn } else { inbox_api::MicrosoftClient::Own { app: app.client_id.clone(), tenant: app.tenant.clone().unwrap_or_else(|| "common".to_owned()) } },
         paste: crate::accounts::paste_sign_in(),
         authority: env(inbox_api::lab_var!("INBOX_MS_AUTHORITY")),
         imap: host(inbox_api::lab_var!("INBOX_MS_IMAP")),
