@@ -50,9 +50,42 @@ sign --identifier ly.anoma.inbox.inboxctl -r="designated => $dr" "$app/Contents/
 sign --identifier ly.anoma.inbox -r="designated => $dr" "$app"
 codesign --verify --strict --deep "$app"
 notarize() {
-  xcrun notarytool submit "$1" --key "$CRYPT_NOTARY_KEY" --key-id "$CRYPT_NOTARY_KEY_ID" \
-    --issuer "$CRYPT_NOTARY_ISSUER" --wait --timeout 45m --output-format json > "$work/notary.json"
-  [[ "$(plutil -extract status raw "$work/notary.json")" == Accepted ]]
+  local -a auth=(--key "$CRYPT_NOTARY_KEY" --key-id "$CRYPT_NOTARY_KEY_ID" --issuer "$CRYPT_NOTARY_ISSUER")
+  local id
+  xcrun notarytool submit "$1" "${auth[@]}" --no-wait --output-format json > "$work/notary.json"
+  id=$(plutil -extract id raw -expect string "$work/notary.json")
+  printf 'Notarization submission for %s: %s\n' "${1##*/}" "$id"
+
+  # A timed-out status request does not cancel Apple's submission. Bound the requests as
+  # well as the sleeps so an unresponsive service cannot hold the signer indefinitely.
+  python3 - "$id" "${auth[@]}" <<'PY'
+import json, subprocess, sys, time, uuid
+
+submission = str(uuid.UUID(sys.argv[1]))
+query = ["xcrun", "notarytool", "info", submission, *sys.argv[2:], "--output-format", "json"]
+deadline = time.monotonic() + 30 * 60
+delay = 15
+while (remaining := deadline - time.monotonic()) > 0:
+    try:
+        result = subprocess.run(query, stdout=subprocess.PIPE, timeout=min(90, remaining))
+    except subprocess.TimeoutExpired:
+        print(f"Status request timed out for {submission}", file=sys.stderr)
+    else:
+        if result.returncode == 0:
+            info = json.loads(result.stdout)
+            if str(info.get("id")).lower() != submission:
+                sys.exit(f"Notary status response does not match submission {submission}")
+            status = info.get("status")
+            if status == "Accepted":
+                sys.exit(0)
+            if status != "In Progress":
+                sys.exit(f"Notarization {submission}: unexpected or unsuccessful status {status!r}")
+        else:
+            print(f"Status request for {submission} exited {result.returncode}", file=sys.stderr)
+    time.sleep(min(delay, max(0, deadline - time.monotonic())))
+    delay = min(2 * delay, 60)
+sys.exit(f"Timed out after 30 minutes waiting for notarization {submission}")
+PY
 }
 /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$app" "$work/notarize.zip"
 notarize "$work/notarize.zip"
