@@ -138,7 +138,7 @@ fn settings(s: &App) -> Value {
 /// Runs one request with the window's own state. An error is what the agent is told; a result
 /// says only what was done or asked for, never that the system agreed.
 fn run(s: &mut App, name: &str, arguments: &Value, tx: &mut rune::Tx) -> Result<Value, String> {
-    if (s.headless || s.profile_is_test()) && matches!(name, "set_open_at_login" | "request_default_mail_app" | "sign_in_again") {
+    if (s.headless || s.profile_is_test()) && matches!(name, "set_open_at_login" | "request_default_mail_app" | "sign_in_again" | "latest_sign_in") {
         return Err("This action needs the person's foreground desktop.".into());
     }
     match name {
@@ -148,6 +148,24 @@ fn run(s: &mut App, name: &str, arguments: &Value, tx: &mut rune::Tx) -> Result<
             s.send(Event::Split(crate::mail::splits::Act::Open(id.to_owned())), tx);
             if s.mail.split_shown().is_none_or(|split| split.id != id) { return Err("The split could not be shown in this mailbox.".into()); }
             Ok(json!({"split":id}))
+        }
+        "latest_sign_in" => {
+            if !cfg!(target_os = "macos") || cfg!(debug_assertions) && std::env::var_os("INBOX_TEST_ALERT_PNG").is_some() {
+                return Err("Sharing a sign-in needs a live approval dialog on this Mac.".into());
+            }
+            let found = s.mail.signins();
+            let Some(item) = found.first() else { return Ok(json!({"sign_in":null})); };
+            let sign = &item.sign;
+            let client = arguments["client"].as_str().ok_or("Missing client identity.")?;
+            let host = sign.link.as_deref().and_then(inbox_core::signin::host);
+            let detail = format!("Allow {client} to use this sign-in from account {}? Destination: {}.", item.key.account, host.unwrap_or("one-time code"));
+            if inbox_mac::ask("Share this sign-in once?", &detail, &["Cancel", "Share Once"]) != Some(1) {
+                return Err("The sign-in was not shared.".to_owned());
+            }
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
+            if now >= sign.ends.max(0) as u128 { return Err("This sign-in expired.".to_owned()); }
+            Ok(json!({"sign_in":{"account":item.key.account,"conversation":item.key.id,"service":sign.service,
+                "code":sign.code,"link":sign.link,"expires_ms":sign.ends}}))
         }
         "get_system_settings" => Ok(settings(s)),
         "set_open_at_login" => {

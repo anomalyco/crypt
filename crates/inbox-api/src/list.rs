@@ -57,6 +57,10 @@ pub enum RowChangeKind {
 pub struct ViewQuery {
     pub preset: PresetId,
     pub route: Route,
+    /// A flat list of the mailbox's currently unread conversations, newest first. Filter
+    /// before paging; a row's presentation freshness can differ from its unread state.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unread_only: bool,
     pub epoch: u64,
     pub after: Option<String>,
     pub limit: usize,
@@ -67,6 +71,7 @@ impl ViewQuery {
         Self {
             preset,
             route: Route::default(),
+            unread_only: false,
             epoch: 0,
             after: None,
             limit: 64,

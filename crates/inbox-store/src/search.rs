@@ -403,6 +403,12 @@ impl Store {
         let visible = "SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic')";
         let mut args: Vec<Value> = vec![];
         let mut cond = vec![format!("e.a IN({visible})")];
+        let account = scope.strip_prefix("@account:");
+        if let Some(id) = account {
+            args.push(Value::Text(id.to_owned()));
+            cond.push("e.a=?1".into());
+        }
+        let scope = if account.is_some() { "@everywhere" } else { scope };
         let expr = match_expr(p);
         let fts = expr.is_some();
         // Short or filter-only queries are newest first; others rank by bm25 with the sender
@@ -414,7 +420,7 @@ impl Store {
         // Only text decides the match (no filter or mailbox narrows it later), so the best
         // 20,000 text matches hold the first 1,000 conversations.
         let f0 = &p.filters;
-        let plain = f0.before_ms.is_none() && f0.after_ms.is_none() && f0.unread.is_none() && f0.starred.is_none() && f0.attachment.is_none() && f0.mailbox.is_empty() && f0.filename.is_empty() && f0.waiting.is_none() && matches!(scope, "@live" | "@everywhere");
+        let plain = account.is_none() && f0.before_ms.is_none() && f0.after_ms.is_none() && f0.unread.is_none() && f0.starred.is_none() && f0.attachment.is_none() && f0.mailbox.is_empty() && f0.filename.is_empty() && f0.waiting.is_none() && matches!(scope, "@live" | "@everywhere");
         let mut with = String::new();
         if let Some(x) = &expr {
             args.push(Value::Text(x.clone()));

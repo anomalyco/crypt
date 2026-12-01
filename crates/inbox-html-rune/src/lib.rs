@@ -32,11 +32,12 @@ pub fn catching() -> bool {
 }
 
 /// `f`, None if it panicked (counted as caught for the host's panic hook).
-fn caught<T>(place: &str, armed: bool, f: impl FnOnce() -> T) -> Option<T> {
+fn caught<T>(place: &str, _armed: bool, f: impl FnOnce() -> T) -> Option<T> {
     CATCHING.set(CATCHING.get() + 1);
     UNWINDING.set(false);
     let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if armed {
+        #[cfg(debug_assertions)]
+        if _armed {
             panic!("injected panic in a message view's {place} (INBOX_TEST_PANIC)");
         }
         f()

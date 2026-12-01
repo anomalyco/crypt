@@ -21,6 +21,7 @@ mod account_controls;
 mod catalog;
 mod desktop_preferences;
 mod mail_controls;
+mod messages;
 mod native_controls;
 mod preference_controls;
 mod setup_controls;

@@ -74,10 +74,12 @@ def compare(tool, field, schema, offered):
 # Both directions matter: a new UI group or a removed option must fail this check.
 groups_in_ui = settings_choices()
 labels = {"New mail": "notify", "Dock badge": "badge", "Mode": "appearance", "Accent": "accent",
-          "Density": "density", "Text size": "text_size", "Bundles": "bundles", "Sign-in codes": "done_after_copy"}
+          "Density": "density", "Text size": "text_size", "Bundles": "bundles", "Sign-in codes": "done_after_copy",
+          "Morning brief": "morning_brief"}
 translations = {"notify": {"All mail": "All", "People": "People", "Off": "Off"},
                 "text_size": {"90%": "smaller", "100%": "default", "110%": "larger", "125%": "largest"},
                 "done_after_copy": {"Keep": False, "Done once copied": True},
+                "morning_brief": {"Off": False, "On": True},
                 "bundles": {"Off": False, "On": True}, "open_at_login": {"Off": False, "On": True}}
 if "Open at login" in groups_in_ui:  # hidden when the OS doesn't offer a login item
     labels["Open at login"] = "open_at_login"

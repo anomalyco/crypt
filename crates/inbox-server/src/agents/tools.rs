@@ -41,12 +41,12 @@ pub(crate) fn list() -> Vec<Value> {
         reading(
             "list_conversations",
             "List conversations",
-            "One page of a mailbox's conversations, newest first, each with the id read_conversation takes. unread_only filters this page's rows, not the whole mailbox.",
+            "One page of a mailbox's conversations, newest first, each with the id read_conversation takes. unread_only selects unread conversations throughout the mailbox before paging. Use next as cursor with the same mailbox and filter.",
             json!({
                 "type": "object",
                 "properties": {
                     "mailbox": { "type": "string", "default": "@inboxes", "description": "A mailbox id from list_mailboxes, or a unified id such as @inboxes or @starred." },
-                    "unread_only": { "type": "boolean", "description": "Only conversations with unread mail, within this page." },
+                    "unread_only": { "type": "boolean", "description": "Only conversations with unread mail in this mailbox." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 20 },
                     "cursor": { "type": "string", "description": "The next cursor from a previous call, for the page after it." },
                 },
@@ -56,10 +56,11 @@ pub(crate) fn list() -> Vec<Value> {
         reading(
             "search_mail",
             "Search mail",
-            "Conversations whose senders, subjects or text match a query, newest first, each with the id read_conversation takes. It searches this Mac's index, so mail not downloaded or still being indexed can be missing (indexing says how much).",
+            "Conversations whose senders, subjects or text match a query (filter-only queries are newest first), each with the id read_conversation takes. It searches this Mac's index, so mail not downloaded or still being indexed can be missing (indexing says how much).",
             json!({
                 "type": "object",
                 "properties": {
+                    "account": { "type": "string", "description": "Search all mail of one account, instead of specifying mailbox. Omit both to search across accounts." },
                     "query": { "type": "string", "minLength": 1, "maxLength": 500, "description": "The app's search syntax: words and \"phrases\", from:, to:, subject:, has:attachment, is:unread, in:NAME, before:/after:YYYY-MM-DD, newer_than:/older_than:N(d|w|m|y)." },
                     "mailbox": { "type": "string", "default": "@everywhere", "description": "A mailbox id from list_mailboxes, or @everywhere." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 20 },
@@ -72,11 +73,13 @@ pub(crate) fn list() -> Vec<Value> {
         reading(
             "read_conversation",
             "Read conversation",
-            "The newest messages of one conversation, oldest first, each with its people, date, text and files; earlier says how many older messages are not shown. The conversation id comes from list_conversations, search_mail or new_mail.",
+            "The newest messages of one conversation, oldest first, each with its people, date, text and files; pass before back to read the preceding page; earlier counts older messages on the first page. The conversation id comes from list_conversations, search_mail or new_mail.",
             json!({
                 "type": "object",
                 "properties": {
                     "conversation": { "type": "string", "description": "A conversation id from list_conversations, search_mail or new_mail." },
+                    "include_html": { "type": "boolean", "default": false, "description": "Also return each message’s HTML where available." },
+                    "before": { "type": "string", "description": "Opaque before cursor from this conversation's previous result." },
                     "max_chars": { "type": "integer", "minimum": 200, "maximum": 50000, "default": 8000, "description": "How much of each message's text to give." },
                 },
                 "required": ["conversation"],
@@ -295,10 +298,11 @@ fn box_row(b: &BoxInfo) -> Value {
 async fn conversations(served: &Served, args: &Value) -> Result<Value, CallError> {
     let mailbox = text(args, "mailbox")?.unwrap_or_else(|| "@inboxes".into());
     let unread_only = flag(args, "unread_only")?;
-    let mut query = ViewQuery::new(PresetId::Column);
+    // Runway's All view has neither stacks nor day headings, so a limit counts conversations.
+    let mut query = ViewQuery::new(PresetId::Runway);
     query.route.scope = scope(&mailbox);
-    // A unified scope's sections would hold mail back in stacks: ask for every conversation.
-    query.route.all = mailbox.starts_with('@');
+    query.route.all = true;
+    query.unread_only = unread_only;
     query.limit = number(args, "limit", 1, 50, 20)?;
     query.after = text(args, "cursor")?;
     let page = match ask(served, Command::View(query)).await {
@@ -306,7 +310,7 @@ async fn conversations(served: &Served, args: &Value) -> Result<Value, CallError
         Ok(_) => return Ok(refusal("Crypt couldn't list that mailbox.")),
         Err(fault) => return Ok(refusal(fault_words(&fault))),
     };
-    let conversations = page.rows.iter().filter_map(thread).filter(|s| !unread_only || s.facts.unread).map(row).collect::<Vec<_>>();
+    let conversations = page.rows.iter().filter_map(thread).map(row).collect::<Vec<_>>();
     // count.total: every conversation in the mailbox (rows_total also counts headings and stacks).
     let mut out = json!({ "conversations": conversations, "total": page.count.total });
     when(&mut out, "next", page.next.is_some(), json!(page.next));
@@ -355,7 +359,11 @@ async fn search(served: &Served, args: &Value) -> Result<Value, CallError> {
     if query.chars().count() > 500 {
         return Err(CallError::Invalid("query must be 500 characters or fewer.".into()));
     }
-    let mailbox = text(args, "mailbox")?.unwrap_or_else(|| "@everywhere".into());
+    let mailbox = match (text(args, "account")?, text(args, "mailbox")?) {
+        (Some(_), Some(_)) => return Err(CallError::Invalid("Pass either account or mailbox.".into())),
+        (Some(account), None) => format!("@account:{account}"),
+        (None, mailbox) => mailbox.unwrap_or_else(|| "@everywhere".into()),
+    };
     let limit = number(args, "limit", 1, 50, 20)?;
     let after = text(args, "cursor")?;
     let page = match ask(served, Command::SearchMail { text: query, scope: mailbox, limit, after }).await {
@@ -363,10 +371,11 @@ async fn search(served: &Served, args: &Value) -> Result<Value, CallError> {
         Ok(_) => return Ok(refusal("Crypt couldn't search the mail.")),
         Err(fault) => return Ok(refusal(fault_words(&fault))),
     };
-    let conversations = page.hits.iter().map(|hit| row(&hit.row)).collect::<Vec<_>>();
+    let conversations = page.hits.iter().skip(page.top).map(|hit| row(&hit.row)).collect::<Vec<_>>();
     let mut out = json!({ "conversations": conversations, "total": page.total });
     when(&mut out, "more", page.more, json!(true));
     when(&mut out, "next", page.next.is_some(), json!(page.next));
+    when(&mut out, "rejected", !page.rejected.is_empty(), json!(page.rejected));
     when(&mut out, "indexing", page.indexing > 0, json!(page.indexing));
     Ok(ok(out))
 }
@@ -374,12 +383,14 @@ async fn search(served: &Served, args: &Value) -> Result<Value, CallError> {
 /// A conversation's newest page, oldest first within it, fetching text that isn't here yet.
 async fn read(served: &Served, args: &Value) -> Result<Value, CallError> {
     let id = required(args, "conversation")?;
+    let include_html = flag(args, "include_html")?;
     let max = number(args, "max_chars", 200, 50_000, 8_000)?;
     let key = match locate(served, &id).await {
         Ok(key) => key,
         Err(answer) => return Ok(answer),
     };
-    let mut page = match read_page(served, &key).await {
+    let before = text(args, "before")?;
+    let mut page = match read_page(served, &key, before.as_deref()).await {
         Ok(page) => page,
         Err(answer) => return Ok(answer),
     };
@@ -398,20 +409,46 @@ async fn read(served: &Served, args: &Value) -> Result<Value, CallError> {
         fetched |= ask(served, Command::Hydrate { key: key.clone(), message }).await.is_ok();
     }
     if fetched {
-        page = match read_page(served, &key).await {
+        page = match read_page(served, &key, before.as_deref()).await {
             Ok(page) => page,
             Err(answer) => return Ok(answer),
         };
     }
-    let messages = page.messages.iter().map(|m| message(m, max)).collect::<Vec<_>>();
+    // Bound both transport size and cold-body fetches. The cursor includes omitted messages.
+    let limit = if include_html { 5 } else { (250_000 / max).clamp(1, 50) };
+    if page.messages.len() > limit {
+        page.messages.drain(..page.messages.len()-limit);
+        page.earlier = page.messages.first().map(|m| m.header.id.clone());
+    }
+    let mut messages = Vec::with_capacity(page.messages.len());
+    for item in &page.messages {
+        let mut value = message(item,max);
+        if include_html {
+            match super::messages::html(served,&key,&item.header.id).await {
+                Ok(Some(body)) => {
+                    let (body,truncated) = cut(&body,max);
+                    value["html"] = json!(body);
+                    value["html_cut"] = json!(truncated);
+                }
+                Ok(None) => (),
+                Err(failure) => return Ok(failure),
+            }
+        }
+        messages.push(value);
+    }
     let mut out = json!({ "id": page.key.id, "subject": page.title, "account": page.key.account, "messages": messages });
-    when(&mut out, "earlier", page.earlier.is_some(), json!(page.total.saturating_sub(page.messages.len())));
+    when(&mut out, "before", page.earlier.is_some(), json!(page.earlier));
+    when(&mut out, "earlier", page.earlier.is_some() && before.is_none(), json!(page.total.saturating_sub(page.messages.len())));
     Ok(ok(out))
 }
 
 /// The newest page of a conversation as the reader has it now (ReaderTail carries no HTML).
-async fn read_page(served: &Served, key: &Key) -> Result<ReaderPage, Value> {
-    match ask(served, Command::ReaderTail { key: key.clone() }).await {
+pub(super) async fn read_page(served: &Served, key: &Key, before: Option<&str>) -> Result<ReaderPage, Value> {
+    let command = match before {
+        Some(cursor) => Command::ReaderEarlier { key: key.clone(), before: cursor.to_owned() },
+        None => Command::ReaderTail { key: key.clone() },
+    };
+    match ask(served, command).await {
         Ok(Answer::Reader(page)) => Ok(page),
         Ok(_) => Err(refusal("Crypt couldn't read that conversation.")),
         Err(fault) => Err(refusal(fault_words(&fault))),
@@ -419,7 +456,7 @@ async fn read_page(served: &Served, key: &Key) -> Result<ReaderPage, Value> {
 }
 
 /// One message: its people, date, unread, its text (the reader's `header.text`, cut) and files.
-fn message(m: &ReaderMessage, max: usize) -> Value {
+pub(super) fn message(m: &ReaderMessage, max: usize) -> Value {
     let mut out = json!({
         "id": m.header.id,
         "from": person(&m.header.from),
@@ -433,10 +470,10 @@ fn message(m: &ReaderMessage, max: usize) -> Value {
     if let Some(text) = &m.header.text {
         let (text, cut) = cut(text, max);
         out["text"] = json!(text);
-        when(&mut out, "cut", cut, json!(true));
+        when(&mut out, "cut", cut || m.header.clipped || m.text_cut.is_some(), json!(true));
     }
-    let files = m.header.attachments.iter().filter(|f| !f.inline).map(|f| {
-        let mut file = json!({ "name": f.name, "mime": f.mime, "bytes": f.size });
+    let files = m.header.attachments.iter().map(|f| {
+        let mut file = json!({ "part": f.id, "name": f.name, "mime": f.mime, "bytes": f.size, "inline": f.inline, "downloadable": f.downloadable });
         when(&mut file, "original_name", f.original_name.as_deref().is_some_and(|n| n != f.name), json!(f.original_name));
         file
     }).collect::<Vec<_>>();
@@ -450,7 +487,7 @@ fn person(p: &Person) -> Value {
 }
 
 /// A message's text to `max` characters, and whether anything was left out.
-fn cut(text: &str, max: usize) -> (String, bool) {
+pub(super) fn cut(text: &str, max: usize) -> (String, bool) {
     match text.char_indices().nth(max) {
         Some((end, _)) => (text[..end].to_owned(), true),
         None => (text.to_owned(), false),
@@ -463,8 +500,7 @@ async fn arrivals(served: &Served, args: &Value) -> Result<Value, CallError> {
     let limit = number(args, "limit", 1, 100, 20)?;
     // With a seq, its page is the answer. Without one the newest are wanted, and the feed only
     // reads forwards: walk it from its start, a page at a time, until it reaches the feed's last
-    // (the engine drops the person's own after its limit, so a short page doesn't say it's over)
-    // or twenty pages have.
+    // or twenty pages have. A full page can end before the global high-water mark.
     let paging = after.is_none();
     let size = if paging { 500 } else { limit };
     let mut items = Vec::new();
@@ -476,10 +512,9 @@ async fn arrivals(served: &Served, args: &Value) -> Result<Value, CallError> {
             Ok(_) => return Ok(refusal("Crypt couldn't read what arrived.")),
             Err(fault) => return Ok(refusal(fault_words(&fault))),
         };
-        last = page.last;
-        let reached = page.items.last().map(|item| item.seq);
-        let over = reached.is_none_or(|seq| seq >= page.last) || reached <= cursor;
-        cursor = reached;
+        last = if page.items.len() == size { page.items.last().map_or(page.last, |item| item.seq) } else { page.last };
+        let over = last >= page.last || Some(last) <= cursor;
+        cursor = Some(last);
         items.extend(page.items);
         if !paging || over {
             break;

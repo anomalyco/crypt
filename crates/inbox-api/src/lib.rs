@@ -32,6 +32,7 @@ pub use fault::*;
 pub use files::*;
 pub use inbox_core::model::MailboxId;
 pub use inbox_core::{LocalClock, MailScope, PresetId, Route, Tab};
+pub use inbox_mail::{links, trackers};
 /// Round 12: an answer to an invitation (Accepted, Tentative, Declined).
 pub use inbox_mail::invite::Partstat as InvitationAnswer;
 pub use inbox_mail::{AttachState, Draft, DraftAttachment, DraftServer, Fields as DraftFields, Mode as ComposeMode};

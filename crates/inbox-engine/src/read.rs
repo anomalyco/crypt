@@ -782,28 +782,40 @@ const SENDER_GROUPS: usize = 200;
 /// new mail's storing and the rules' and the screener's look at it nothing else is answered there,
 /// so no notification, hook or count ever has mail they take out of the inbox.
 pub(super) fn new_mail(st: &Store, after: i64, limit: usize) -> Result<Answer> {
-    let (rows, last) = st.arrivals(after, limit.clamp(1, 500))?;
+    let limit = limit.clamp(1, 500);
+    let mut cursor = after;
     let mut own: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut items = vec![];
-    for v in rows {
-        if !own.contains_key(&v.account) {
-            own.insert(v.account.clone(), st.own_addresses(&v.account)?);
+    let last = loop {
+        let remaining = limit - items.len();
+        let (rows, newest) = st.arrivals(cursor, remaining)?;
+        let complete = rows.len() < remaining || rows.last().is_none_or(|row| row.seq >= newest);
+        if let Some(row) = rows.last() {
+            cursor = row.seq;
         }
-        let mine = v.endpoint.as_deref().is_some_and(|e| own[&v.account].iter().any(|o| o.eq_ignore_ascii_case(e)));
-        if mine {
-            continue;
+        for v in rows {
+            if !own.contains_key(&v.account) {
+                own.insert(v.account.clone(), st.own_addresses(&v.account)?);
+            }
+            let mine = v.endpoint.as_deref().is_some_and(|e| own[&v.account].iter().any(|o| o.eq_ignore_ascii_case(e)));
+            if mine {
+                continue;
+            }
+            items.push(Arrival {
+                seq: v.seq,
+                from: inbox_store::text::best_name(&v.author, v.endpoint.as_deref()),
+                address: v.endpoint,
+                key: Key::new(v.account, v.conversation),
+                message: v.entry,
+                subject: v.subject,
+                preview: inbox_store::text::preview(&v.preview, 200),
+                arrived_ms: v.at_ms,
+                date_ms: v.date_ms,
+            });
         }
-        items.push(Arrival {
-            seq: v.seq,
-            from: inbox_store::text::best_name(&v.author, v.endpoint.as_deref()),
-            address: v.endpoint,
-            key: Key::new(v.account, v.conversation),
-            message: v.entry,
-            subject: v.subject,
-            preview: inbox_store::text::preview(&v.preview, 200),
-            arrived_ms: v.at_ms,
-            date_ms: v.date_ms,
-        });
-    }
+        if complete || items.len() == limit {
+            break newest;
+        }
+    };
     Ok(Answer::Arrivals(ArrivalPage { items, last }))
 }

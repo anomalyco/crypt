@@ -15,7 +15,7 @@ const READ: &[&str] = &[
 
 /// Changes undo takes back, drafts, and what only steers this Mac's own work.
 const ORGANIZE: &[&str] = &[
-    "FollowUp", "Unfollow", "Mute", "BeginDraft", "PutDraft", "ContinueDraft", "AttachBytes", "AttachPart", "RemoveAttachment", "ReorderAttachments", "CreateLabel", "RenameLabel", "UndoLabel", "DismissRepair", "RefreshIdentities",
+    "FollowUp", "Unfollow", "Mute", "BeginDraft", "PutDraft", "ContinueDraft", "AttachBytes", "AttachPart", "RemoveAttachment", "ReorderAttachments", "DismissRepair", "RefreshIdentities",
     "RetryUnreadable", "Snooze", "Unsnooze", "CancelSend", "SaveDraftParts", "UndoDiscardDraft", "SaveDraft", "CancelAttachment", "DiscardDraft", "UndoSend", "DiscardHeldSend", "SubmitMail",
     "UndoMail", "SubmitMailAll", "SubmitMailKeys", "Sync", "CheckNow", "CheckNew", "FlushDraft", "ResolveDraft", "Act", "Undo", "CloseReader", "CloseReaderFor", "VisibleScope", "RowsInView", "SetForeground", "SyncPages",
 ];

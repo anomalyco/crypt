@@ -197,7 +197,7 @@ pub(super) fn commands() -> Vec<Spec> {
             group: "Mail",
             name: "create_label",
             description: "Creates a label in a Gmail account. A name with a slash nests it: Projects/2026 is made under Projects.",
-            tier: Tier::Organize,
+            tier: Tier::Manage,
             confirm: false,
             schema: object(json!({
                 "account": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": ACCOUNT, "description": "The Gmail account's id from list_accounts or list_mailboxes." },
@@ -211,7 +211,7 @@ pub(super) fn commands() -> Vec<Spec> {
             group: "Mail",
             name: "rename_label",
             description: "Renames a Gmail label; labels nested under it move with it.",
-            tier: Tier::Organize,
+            tier: Tier::Manage,
             confirm: false,
             schema: object(json!({
                 "account": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": ACCOUNT, "description": "The Gmail account's id from list_accounts or list_mailboxes." },
@@ -254,7 +254,7 @@ pub(super) fn commands() -> Vec<Spec> {
             group: "Mail",
             name: "undo_label",
             description: "Takes back a label change (create, rename or delete) by the undo number it answered.",
-            tier: Tier::Organize,
+            tier: Tier::Manage,
             confirm: false,
             schema: object(json!({
                 "undo": { "type": "integer", "description": "The undo number create_label, rename_label or delete_label answered." }
