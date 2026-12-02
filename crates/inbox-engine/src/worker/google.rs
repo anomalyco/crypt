@@ -597,7 +597,7 @@ impl Worker {
             not_before: 0,
         };
         let host = credential_host(c.base.as_deref(), self.fixture)?;
-        let vault = secrets::open(&self.dir, &c.credential, &host, self.fixture, self.fixture)
+        let vault = secrets::open_account(&self.dir, &c.credential, &host, self.fixture, self.fixture, &c.email)
             .map_err(secrets::account_fault)?;
         self.store
             .reserve_handle(&c.credential, &host, self.fixture)?;

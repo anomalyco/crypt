@@ -3,7 +3,7 @@
 ## Crypt desktop releases
 
 The repository, the downloads and the application are **Crypt** (`Crypt.app`, bundle ID
-`ly.anoma.inbox`, executables `inbox` and `inboxctl`). The local personal-signing
+`ly.anoma.inbox`, executables `inbox` and `crypt`). The local personal-signing
 instructions below are separate from distribution.
 
 Only `anomalyco/crypt`’s **dev** branch releases the app. Each push publishes the
@@ -22,9 +22,9 @@ On Linux with systemd, replace the hostname with your HTTPS proxy’s name:
 curl -fsSL https://anoma.ly/crypt/install | sh -s -- --server --host mail.example.com
 ```
 
-Open the printed one-use link within five minutes and press **Connect**. Continue to mail, or set a password for **inbox**. Bookmark the password setup page to return to it from the same browser. The installer never prints the password. It installs only `inboxctl` (also the service process), the browser assets and a restarting user unit. It asks logind to enable lingering without a prompt; if system policy refuses, the one-line error gives the administrator command. Crypt never needs to run as root.
+Open the printed one-use link within five minutes and press **Connect**. Continue to mail, or set a password for **inbox**. Bookmark the password setup page to return to it from the same browser. The installer never prints the password. It installs only `crypt` (also the service process), the browser assets and a restarting user unit. It asks logind to enable lingering without a prompt; if system policy refuses, the one-line error gives the administrator command. Crypt never needs to run as root.
 
-Without `--host`, Enter accepts this machine’s tailnet DNS name, or loopback if none is detected. A named host needs an existing HTTPS reverse proxy (including a Tailscale Serve proxy for a tailnet name), forwarding WebSockets and preserving Host and overwriting X-Forwarded-Proto. The backend stays on loopback; its actual port is in `inboxctl service status`. For loopback, use an SSH local forward on that port. The installer does not issue certificates, publish DNS, open public ports or replace existing proxy routes.
+Without `--host`, Enter accepts this machine’s tailnet DNS name, or loopback if none is detected. A named host needs an existing HTTPS reverse proxy (including a Tailscale Serve proxy for a tailnet name), forwarding WebSockets and preserving Host and overwriting X-Forwarded-Proto. The backend stays on loopback; its actual port is in `crypt service status`. For loopback, use an SSH local forward on that port. The installer does not issue certificates, publish DNS, open public ports or replace existing proxy routes.
 
 In a terminal questions use `/dev/tty`; on a headless machine without a keyring, Enter accepts owner-only files. With `--yes`, accept the same defaults without a terminal. Without a terminal or `--yes`, choose `--file-credentials` or `--keyring-only` when there is no keyring. Rerun to upgrade: previous answers, allowed hosts, mail, password and browser sessions are kept. If no browser has connected, the installer prints a fresh link. Run with `--uninstall` to remove the service and executable but keep mail and settings. Lingering belongs to the user and is left alone.
 
@@ -38,7 +38,7 @@ keyring does not retain the credentials across a reboot. Protect or exclude this
 If a Secret Service becomes available later, it takes precedence: sign the account in again to
 put its credential there; removal clears the local item. Files and tokens are never mesh data.
 
-The local MCP client can run `~/.local/bin/inboxctl mcp` on this Linux server (or use
+The local MCP client can run `~/.local/bin/crypt mcp` on this Linux server (or use
 `--profile PATH mcp` for a chosen profile); use stdio over SSH from another computer.
 There is no public MCP endpoint. See [client authentication and sign-in](api.md#account-credentials-from-a-client).
 
@@ -75,7 +75,7 @@ There is no public MCP endpoint. See [client authentication and sign-in](api.md#
 On Linux the corresponding `linux-{x64,arm64}-deb` targets install with the system
 package manager. For a user-owned, self-updating installation, download
 https://anoma.ly/release/crypt/desktop/stable/linux-install and run it with Bash.
-It needs curl, jq, xxd, flock, OpenSSL with Ed25519 support and squashfs-tools. It writes
+It needs curl, jq, xxd, flock, and OpenSSL with Ed25519 support. It writes
 `~/.local/bin/inbox` and an install receipt. Windows also has a portable ZIP at
 `windows-x64`. Append `/info` to a download link for its size, version and SHA-256.
 
@@ -175,8 +175,8 @@ and on uninstall stops it and removes everything except the mail. Running one ag
 | | Started at login by | Files | The mail (never removed) |
 | --- | --- | --- | --- |
 | macOS | `~/Library/LaunchAgents/ly.anoma.inbox.service.plist` (RunAtLoad, no KeepAlive) | `/Applications/Crypt.app`, or `~/Applications` | `~/Library/Application Support/ly.anoma.inbox/profile` |
-| Windows | HKCU `…\CurrentVersion\Run` value `Inbox service` | `%LOCALAPPDATA%\Programs\Inbox`, a Start menu shortcut | `%APPDATA%\ly.anoma.inbox\profile` |
-| Linux | systemd user unit `ly.anoma.inbox.service`, else `~/.config/autostart/ly.anoma.inbox.service.desktop` | `~/.local/share/crypt/app`, `~/.local/bin/inbox` and `inboxctl`, a menu entry | `~/.local/share/ly.anoma.inbox/profile` |
+| Windows | HKCU `…\CurrentVersion\Run` value `Crypt` | `%LOCALAPPDATA%\Programs\Crypt` on the user PATH, a Start menu shortcut | `%APPDATA%\ly.anoma.inbox\profile` |
+| Linux | systemd user unit `ly.anoma.inbox.service`, else `~/.config/autostart/ly.anoma.inbox.service.desktop` | `~/.local/share/crypt/app`, `~/.local/bin/inbox` and `crypt`, a menu entry | `~/.local/share/ly.anoma.inbox/profile` |
 
 What each system asks a person, by path:
 - **macOS:** the curl install, nothing (curl sets no quarantine). A DMG or zip from a browser:
@@ -189,7 +189,7 @@ What each system asks a person, by path:
   listens on loopback only.
 - **Linux:** nothing to answer. The app needs Vulkan (the installer names the packages when
   `libvulkan.so.1` is missing) and normally uses a Secret Service such as gnome-keyring for passwords. For a machine without a desktop, see [Headless Linux server](#headless-linux-server). The
-  `.deb` and `.rpm` install system-wide without the service; the AppImage needs squashfs-tools.
+  `.deb` and `.rpm` install system-wide without the service; the AppImage mounts with FUSE or extracts itself. On first opening it offers a desktop entry and the two CLI names in `~/.local/bin`. Run the image with `--integrate` to add them later or `--remove-integration` to undo it; mail stays in the profile.
 
 None of these builds updates itself: the updater requires the signed release. Running the
 one-liner again is the upgrade. The signed channel's Linux installer (`linux-install` above)
@@ -224,10 +224,10 @@ scripts/check-migration.sh "$HOME/Library/Application Support/ly.anoma.inbox/pro
 - **`--install-plan`** changes nothing. It prints the exact commands for that profile: quit Crypt and check nothing holds it, back the profile up whole beside it with `ditto` (then `integrity_check`), run the check, and how to go back. Going back means quitting, setting the opened profile aside (kept, never deleted), and putting the backup in its place.
 - **The check** never touches the profile it's given:
   - It refuses while anything has the profile open (exit 2).
-  - It copies the files into a private 0700 folder, makes a clean copy with `VACUUM INTO`, and opens only that with the build's `inboxctl directory`. That runs the migrations with sync off: no network, no keychain.
+  - It copies the files into a private 0700 folder, makes a clean copy with `VACUUM INTO`, and opens only that with the build's `crypt directory`. That runs the migrations with sync off: no network, no keychain.
   - It prints the schema version and its oldest reader (`schema_compat.min_reader`) and `integrity_check`, before and after, then every table's rows before and after.
   - It checks the profile's files are byte-identical at the end (exit 3 if not).
-- **Each table's kind comes from the build being checked.** After it opens the copy, the same build's `inboxctl schema` (read-only; docs/engine.md, "Tables by kind") names every table:
+- **Each table's kind comes from the build being checked.** After it opens the copy, the same build's `crypt schema` (read-only; docs/engine.md, "Tables by kind") names every table:
   - **derived:** shown with its change, never fails;
   - **mail, state, precious:** any loss fails, and the kind is printed;
   - **unknown to the build itself:** fails ("the engine must classify it").
@@ -238,14 +238,14 @@ scripts/check-migration.sh "$HOME/Library/Application Support/ly.anoma.inbox/pro
   - the integrity check fails;
   - the build refuses the copy (a profile from a newer version says so in the build's own words);
   - tables appear or vanish while the version stays the same ("UNMARKED the shape changed (+t -u) but the schema stayed N");
-  - the opened profile has tables beyond its version's recorded shape (recorded in the script for each version a round changed: `SHAPE_4`, round 4's 87 tables; `SHAPE_6`, 91; `SHAPE_7`, 94; `SHAPE_8`, 96, schema 7's plus the precious `draft_remote` and `google_clients`; `SHAPE_9`, 98; `SHAPE_10`, 99; `SHAPE_13`, 104, adding `default_from`, `entry_problem`, `identity_check`, `identity_seen`, `provider_count`; each the same list the build's own `inboxctl schema` declares): a build added tables without a new version, which a profile that starts at an older version would never show the first way.
+  - the opened profile has tables beyond its version's recorded shape (recorded in the script for each version a round changed: `SHAPE_4`, round 4's 87 tables; `SHAPE_6`, 91; `SHAPE_7`, 94; `SHAPE_8`, 96, schema 7's plus the precious `draft_remote` and `google_clients`; `SHAPE_9`, 98; `SHAPE_10`, 99; `SHAPE_13`, 104, adding `default_from`, `entry_problem`, `identity_check`, `identity_seen`, `provider_count`; each the same list the build's own `crypt schema` declares): a build added tables without a new version, which a profile that starts at an older version would never show the first way.
 - **When the version rises**, it says "after this build opens the profile, builds before schema N will refuse it: keep the backup to go back". That's the case `--install-plan` is for.
 
 ## The icon
 
 Put the icon at **`apps/desktop/assets/Inbox.icns`**, or a 1024×1024-pixel square PNG at **`apps/desktop/assets/Inbox.png`** (the script makes the `.icns` from it with `sips` and `iconutil`, 16 to 1024 pixels). A release bundle then carries `Contents/Resources/Inbox.icns` and `CFBundleIconFile`; the script prints `Icon: <path>`. With neither file the bundle is as before, with the system's generic icon. A PNG of another size stops the build.
 
-The same drawing ships in two more shapes, all three written from one source (`Inbox.svg` is the Mac one). **`apps/desktop/assets/Inbox-512.png`** and **`Inbox-192.png`** are the rounded square filling the canvas with clear corners: Windows and Linux show an icon as it is, so `scripts/bundle-win.ps1` wraps the 512 as `Inbox.ico` and `scripts/bundle-linux.sh` installs both. **`apps/web/site/icons/icon-180.png`**, **`icon-192.png`** and **`icon-512.png`** are the full square with no rounding, because a phone's home screen rounds a web page's icon itself.
+The same drawing ships in two more shapes, all three written from one source (`Inbox.svg` is the Mac one). **`apps/desktop/assets/Inbox-512.png`** and **`Inbox-192.png`** are the rounded square filling the canvas with clear corners: Windows and Linux show an icon as it is, so Windows embeds the 16–256 px `Crypt.ico` made from the 512 and ships it as `Inbox.ico` and `scripts/bundle-linux.sh` installs both. **`apps/web/site/icons/icon-180.png`**, **`icon-192.png`** and **`icon-512.png`** are the full square with no rounding, because a phone's home screen rounds a web page's icon itself.
 
 ## Mac behaviour
 
@@ -285,14 +285,14 @@ What the app does as a Mac app (`apps/desktop/src/native/`, and `crates/inbox-ma
 
 | # | Do | You should see | If not | Pass / fail |
 | --- | --- | --- | --- | --- |
-| A0a | Before opening the new Crypt, in Terminal: `"/Applications/Crypt.app/Contents/Helpers/inboxctl" --profile "$HOME/Library/Application Support/ly.anoma.inbox/profile" keychain-orphans` (the listing only). | Exactly one line `item account=5abb2ec7… state=in-use` (his account's sign-in), eight `state=orphan` (four of them from 25 November, the afternoon of the older `~/Library/Application Support/Inbox/profiles/workspace-readonly` sign-in), and last `keychain-orphans items=9 in_use=1 orphans=8 removed=0 left=0`. No keychain question; the keychain doesn't change. | `in_use=0`, or more or fewer than nine items: stop and send the listing. "quit Crypt first" or "only the released, signed inboxctl": quit, and use exactly the path above. | ☐ pass ☐ fail |
+| A0a | Before opening the new Crypt, in Terminal: `"/Applications/Crypt.app/Contents/Helpers/crypt" --profile "$HOME/Library/Application Support/ly.anoma.inbox/profile" keychain-orphans` (the listing only). | Exactly one line `item account=5abb2ec7… state=in-use` (his account's sign-in), eight `state=orphan` (four of them from 25 November, the afternoon of the older `~/Library/Application Support/Inbox/profiles/workspace-readonly` sign-in), and last `keychain-orphans items=9 in_use=1 orphans=8 removed=0 left=0`. No keychain question; the keychain doesn't change. | `in_use=0`, or more or fewer than nine items: stop and send the listing. "quit Crypt first" or "only the released, signed crypt": quit, and use exactly the path above. | ☐ pass ☐ fail |
 | A0b | **Don't run `keychain-orphans --remove` yet.** It treats every item this profile doesn't name as an orphan, and removes, without asking, any item a signed Crypt build wrote. On the Studio it removed a second profile's live sign-in and client (Mac round 15). Ryan has that second profile (the 25 November one), so wait until the engine tags each item with its profile and `--remove` takes only this profile's own. | Nothing to do now: tick pass once you've read it. | If `--remove` was run anyway: the second profile's account will ask to sign in again; nothing of the real profile is touched (its items are in use). | ☐ pass ☐ fail |
 | A1 | Install the build and open Crypt from the Dock or Finder. | No keychain question. His mail in the list. The sidebar's foot says it's syncing, then nothing (up to date) within a minute or two. | A keychain question: note its exact words, choose **Always Allow** with the Mac's password, and write it down here (it means an item's access list doesn't name the signed app). An empty Inbox, or "Signing in didn't finish": stop and send the line. | ☐ pass ☐ fail |
 | A2 | Crypt › About Crypt. | "Version 0.1.0 (<build>)" with the build installed, then "·" and the commit. | An older build: quit and reinstall. | ☐ pass ☐ fail |
-| A3 | Settings (⌘,): his account, then **Google clients**. | His account by its address. One client, "Google project <number>", used by his account: the old configuration file, adopted into the keychain. | No client, or the account says it needs a client: stop; the adoption didn't happen (send the log, `INBOX_METRICS=1` from Terminal). | ☐ pass ☐ fail |
+| A3 | Settings (⌘,): his account, then **Advanced › Google sign-in**. | His account by its address. One client, "Google project <number>", used by his account: the old configuration file, adopted into the keychain. | No client, or the account says it needs a client: stop; the adoption didn't happen (send the log, `INBOX_METRICS=1` from Terminal). | ☐ pass ☐ fail |
 | A4 | (Google's sign-in for a new account is off unless Crypt runs with `CRYPT_GOOGLE_SIGN_IN=1`: `launchctl setenv CRYPT_GOOGLE_SIGN_IN 1`, then reopen Crypt; without it A4 and A5 add the second address with an app password.) **Add account**, his Gmail address, **Other ways to connect › Use your own Google client**: drop or paste his Desktop app client, then Continue, and Esc without signing in. | The client in the list under its name, no keychain question. | A sentence under a field: it says which (malformed ID, wrong secret, the Gmail API off). Fix it in Google Cloud and paste again. | ☐ pass ☐ fail |
 | A5 | **Add account** › Google, choose the pasted client, sign in in the browser with the second address. | "Continue in your browser", then back in Crypt the second account in the sidebar and its mail downloading. | "Access blocked" in the browser: the client's consent screen is in testing; add the address as a test user, then try again. | ☐ pass ☐ fail |
-| A6 | Quit Crypt (⌘Q). In Terminal: `CTL=/Applications/Crypt.app/Contents/Helpers/inboxctl; P="$HOME/Library/Application Support/ly.anoma.inbox/profile"`, then `"$CTL" --profile "$P" directory | grep kind=google` (each line starts with the account's name: use those for A and B), then `"$CTL" --profile "$P" mail send-check A B` and `"$CTL" --profile "$P" mail send-check B A`. (One account alone: `mail send-check A A`, to its own address.) | Each prints `action_id=N state=checking`, `state=confirmed`, then `action_id=N state=checked sent_match=true inbox_match=true conversation_match=true`, exit 0; `directory` then shows `can_send=true` for both. | "Crypt (or another inboxctl) has this profile open. Quit Crypt (⌘Q), then run this again.": quit and run it again. `fail …`, a `false`, or `can_send=false`: stop and send the output (engine-notes-r9.md, "Ryan's two accounts"). | ☐ pass ☐ fail |
+| A6 | Quit Crypt (⌘Q). In Terminal: `CTL=/Applications/Crypt.app/Contents/Helpers/crypt; P="$HOME/Library/Application Support/ly.anoma.inbox/profile"`, then `"$CTL" --profile "$P" directory | grep kind=google` (each line starts with the account's name: use those for A and B), then `"$CTL" --profile "$P" mail send-check A B` and `"$CTL" --profile "$P" mail send-check B A`. (One account alone: `mail send-check A A`, to its own address.) | Each prints `action_id=N state=checking`, `state=confirmed`, then `action_id=N state=checked sent_match=true inbox_match=true conversation_match=true`, exit 0; `directory` then shows `can_send=true` for both. | "Crypt (or another crypt) has this profile open. Quit Crypt (⌘Q), then run this again.": quit and run it again. `fail …`, a `false`, or `can_send=false`: stop and send the output (engine-notes-r9.md, "Ryan's two accounts"). | ☐ pass ☐ fail |
 | A7 | Open Crypt. ⌘N from A to B, a subject and a line, ⌘↩. | "Sending" with Undo for ten seconds, then it's in A's Sent and in B's Inbox within a minute. | Still "Waiting to send" after two minutes: note the line's reason. | ☐ pass ☐ fail |
 | A8 | The same from B to A (From: B). | In B's Sent and A's Inbox. | As above. | ☐ pass ☐ fail |
 | A9 | In B, reply to A's message; in A, reply to that reply. | Each reply arrives in the same conversation, threaded under the first. | A reply as a new conversation: note which way. | ☐ pass ☐ fail |
@@ -305,7 +305,7 @@ Signed builds were not available to the agent, so this is the part only Ryan can
 
 1. Before row A1: open Keychain Access (⌘Space, "Keychain Access"), choose the login keychain and search `ly.anoma.inbox.imap`. Note how many items there are (one per account and client; the development build's run may have added nothing).
 2. After row A1: one more item, for the adopted client. Double-click the account's item, open Access Control, and check that "Inbox" is listed. If a development `inbox` is listed too (it's there if "Always Allow" was clicked for it on the 26th), select it, click −, and Save Changes.
-3. After row A4: one more item. After removing that client in Settings › Google clients (not now, if he keeps it): the item goes.
+3. After row A4: one more item. After removing that client in Settings › Advanced › Google sign-in (not now, if he keeps it): the item goes.
 4. When the next signed build is installed: open it. No keychain question, same as row A1. A question here means the release's signing changed (it shouldn't): Deny, and send the words.
 5. If he ever runs a development build on purpose (`INBOX_REAL_PROFILE=1`), macOS asks before it reads an item. That question is right; Deny it unless he means it.
 
@@ -426,7 +426,7 @@ Usage descriptions in Info.plist: `NSLocalNetworkUsageDescription` ("Crypt conne
 
 ## Windows and Linux: what the Mac layer does that they don't have yet
 
-Written in Mac round 12, before anything is built. The order is macOS first, then Windows, Linux and iOS. The engine and inboxctl already build for Linux and Windows targets, and inbox-html-rune does after a feature fix. This section covers the app around them: `apps/desktop/src/native/` and `crates/inbox-mac`, which today do nothing off a Mac.
+Written in Mac round 12, before anything is built. The order is macOS first, then Windows, Linux and iOS. The engine and crypt already build for Linux and Windows targets, and inbox-html-rune does after a feature fix. This section covers the app around them: `apps/desktop/src/native/` and `crates/inbox-mac`, which today do nothing off a Mac.
 
 | Part (where on the Mac) | Windows | Linux | What Rune offers |
 | --- | --- | --- | --- |
@@ -481,7 +481,7 @@ What it costs:
 - **Entitlements:** none. A non-sandboxed app under the hardened runtime loads a framework signed with the same Team ID without any exception, and Sparkle's own helpers need none.
 - **Code:** a few lines in `inbox-mac`: load `Contents/Frameworks/Sparkle.framework` with `NSBundle` at launch (a release bundle only, so debug builds and `cargo run` are unaffected and `check_binary`'s "system libraries only" rule for the executables stands), create `SPUStandardUpdaterController` with `startingUpdater: YES`, and call `checkForUpdates:` from a new Crypt › Check for Updates… item. Info.plist gains `SUFeedURL` (the appcast's HTTPS address), `SUPublicEDKey`, and `SUEnableAutomaticChecks` true.
 - **The key:** Sparkle signs every update with an EdDSA (ed25519) key. `generate_keys` (in Sparkle's release) creates it once and keeps the private half in the signing Mac's login keychain; it prints the public half, which goes in Info.plist. Back the private half up once (`generate_keys -x <file>`, then into Deadbolt, and delete the file); it never goes in the repository or on the host. Losing it means a build signed with a new key can't be installed by Sparkle: people would download that one by hand. A stolen key alone can't ship an update: the download must also carry our Developer ID signature and notarization, which Sparkle and Gatekeeper both check.
-- **Signing and notarization:** sign inside out with the hardened runtime and `--timestamp`, never `--deep`: `Sparkle.framework/Versions/B/Autoupdate`, `…/Updater.app`, the two XPC services, the framework, then `inboxctl`, the network helper and the app (the script's existing order, with the framework first). Notarize and staple the app, then make the ZIP with `ditto -c -k --sequesterRsrc --keepParent`, and only then sign that ZIP for Sparkle (`sign_update Inbox-<build>.zip`, or `generate_appcast <folder>`, which also writes delta updates). The EdDSA signature covers the archive's bytes, so nothing may re-zip it afterwards.
+- **Signing and notarization:** sign inside out with the hardened runtime and `--timestamp`, never `--deep`: `Sparkle.framework/Versions/B/Autoupdate`, `…/Updater.app`, the two XPC services, the framework, then `crypt`, the network helper and the app (the script's existing order, with the framework first). Notarize and staple the app, then make the ZIP with `ditto -c -k --sequesterRsrc --keepParent`, and only then sign that ZIP for Sparkle (`sign_update Inbox-<build>.zip`, or `generate_appcast <folder>`, which also writes delta updates). The EdDSA signature covers the archive's bytes, so nothing may re-zip it afterwards.
 - **The host:** any static HTTPS host serving two kinds of file: `appcast.xml` and the ZIPs (Cloudflare R2 or Pages, or GitHub Releases for the archives). No server code.
 
 Steps, once:
@@ -511,7 +511,7 @@ The builder needs the pinned Rust toolchain. The local signer uses **Developer I
 | Code | Signing identifier |
 | --- | --- |
 | `Contents/MacOS/inbox` (and the standalone debug GUI) | `ly.anoma.inbox` |
-| `Contents/Helpers/inboxctl` (and the standalone debug CLI) | `ly.anoma.inbox.inboxctl` |
+| `Contents/Helpers/crypt` (also available as `inboxctl`, including in signed debug builds) | `ly.anoma.inbox.inboxctl` |
 | `inbox-network-path` (release and debug) | `ly.anoma.inbox.network-path` |
 
 The engine looks for `inbox-network-path` beside `current_exe()`. Release installs byte-identical copies in `Contents/MacOS` and `Contents/Helpers`; the script signs one and copies its signed bytes, verifies each path, then checks the sealed bundle. In debug, one monitor beside both executables suffices. This native Network.framework process reports path changes and needs **no mail keychain access**. Its DR matches only its own identifier.
@@ -530,17 +530,17 @@ The two mail binaries carry **one explicit designated requirement (DR)**: an App
 1. Quit the old Inbox. If its background service is running, stop it with the **old** bundled helper (`/Applications/Inbox.app/Contents/Helpers/inboxctl --profile "$HOME/Library/Application Support/ly.anoma.inbox/profile" service stop`). Keep the old signed bundle for rollback. Install the verified new bundle in `/Applications/Crypt.app`; do not open it yet. Unlock the login keychain in your own macOS session.
 2. **Check without prompting.** In Terminal on that Mac:
    ```sh
-   ctl=/Applications/Crypt.app/Contents/Helpers/inboxctl
+   ctl=/Applications/Crypt.app/Contents/Helpers/crypt
    profile="$HOME/Library/Application Support/ly.anoma.inbox/profile"
    "$ctl" --profile "$profile" keychain-transition --check
    ```
    It reports counts only. It checks mail items this profile references, including Gmail refresh tokens, saved Google clients and IMAP/SMTP passwords. It does not enumerate the keychain, contact a provider or touch orphan items. Missing items are counted while remaining items are checked; the command exits nonzero and replaces nothing. If there are connected accounts but the command finds no mail credentials, stop and check which profile is installed.
-3. **Grant once per item that needs it.** Run `"$ctl" --profile "$profile" keychain-transition --allow`. In the macOS dialog naming **inboxctl** and the **ly.anoma.inbox.imap** item, choose **Always Allow** and enter the login-keychain password in the system dialog if asked. **Allow** is temporary. **Deny** or Cancel stops the run; previous approvals remain and a retry skips accessible items. A locked keychain can ask to unlock separately. The grant comes from macOS; Crypt never deletes/recreates the credential or asks for its value.
+3. **Grant once per item that needs it.** Run `"$ctl" --profile "$profile" keychain-transition --allow`. In the macOS dialog naming **crypt** and the **ly.anoma.inbox.imap** item, choose **Always Allow** and enter the login-keychain password in the system dialog if asked. **Allow** is temporary. **Deny** or Cancel stops the run; previous approvals remain and a retry skips accessible items. A locked keychain can ask to unlock separately. The grant comes from macOS; Crypt never deletes/recreates the credential or asks for its value.
 4. **Prove it persists.** Run the step 2 check as a fresh process; expect the correct item count and **Still need approval: 0. Missing: 0.** with no dialog. Open Crypt, sync each Gmail and IMAP account, check sending if it has a separate SMTP password, quit and relaunch. There should be no credential prompt or new provider sign-in. If approval does not stick, stop: keep the old bundle and the original items. In **Keychain Access → login → the affected Crypt item → Access Control**, add only the verified Anomaly Crypt app or bundled helper, save using the system prompt, then repeat the check. If the fresh check still fails, that Mac has not migrated. Preserve the old build for rollback; do not remove an account, select “Allow all applications” or change the whole keychain’s partition list.
 
 **Retire Ryan’s team** only after step 4 passes on **both Macs**, the Anomaly build has survived a quit/relaunch on each, and neither needs a personal-team rollback. Then remove the personal OU from the shared requirement, retire the personal signing path for real-mail builds, and verify a fresh Anomaly-only app and helper on both machines. That change narrows *future* ACLs; existing items can still retain old-team or transitional entries. To revoke that historical access, use each item’s Access Control with the final Anomaly-only build: retain other intentional grants, replace the old/transition Inbox grants with the final signed app/helper, then repeat step 4. Do not count source cleanup alone as revocation.
 
-**Signing account matters.** Using the personal login keychain is incompatible with a no-login-keychain build session. Even `codesign --keychain <file>` consults the normal search list for the certificate chain (see `man codesign`). For unattended signing use a separate signing account with the authorized identity and noninteractive private-key access. For a no-keychain check on the development Mac use `./scripts/bundle-mac.sh --from-studio --preflight` after the Studio build: it stages, lints the plist, checks the binaries' architectures, minimum OS and `otool -L` dependencies, and runs only `inboxctl --help`, which exits before opening any profile. It reports unsigned sizes and removes the temporary stage.
+**Signing account matters.** Using the personal login keychain is incompatible with a no-login-keychain build session. Even `codesign --keychain <file>` consults the normal search list for the certificate chain (see `man codesign`). For unattended signing use a separate signing account with the authorized identity and noninteractive private-key access. For a no-keychain check on the development Mac use `./scripts/bundle-mac.sh --from-studio --preflight` after the Studio build: it stages, lints the plist, checks the binaries' architectures, minimum OS and `otool -L` dependencies, and runs only `crypt --help`, which exits before opening any profile. It reports unsigned sizes and removes the temporary stage.
 
 ## Which builds may open the real profile
 
@@ -556,21 +556,21 @@ On macOS, the app also has to be a release build without `lab`, running inside a
 
 **Options:** `inbox --version` prints the version, commit, profile schema and whether this binary may open the real profile. `inbox --help` lists the options. Any option the app doesn't take exits 64 before anything starts. Rune's tooling options and `--html-batch` are taken as before.
 
-Released `inboxctl` defaults to the same user data folder as the app. Development/lab helpers still require `--profile PATH`; on macOS the release helper must also satisfy its own Developer ID requirement. An implicit profile refuses test overrides, test databases and redirected profile directories. An explicit `--profile PATH` still uses the existing copy, fixture and credential guards.
+Released `crypt` defaults to the same user data folder as the app. Development/lab helpers still require `--profile PATH`; on macOS the release helper must also satisfy its own Developer ID requirement. An implicit profile refuses test overrides, test databases and redirected profile directories. An explicit `--profile PATH` still uses the existing copy, fixture and credential guards.
 
 ## The release has no test mode (the `lab` feature)
 
 Everything that exists for tests is compiled only with the cargo feature `lab`. It covers:
 - test profiles and what they relax: loopback servers, file credentials, a certificate authority named in INBOX_FIXTURE_CA;
 - the INBOX_FIXTURE_*, INBOX_TEST_*, INBOX_GOOGLE_API_BASE, INBOX_GOOGLE_OAUTH_CONFIG, INBOX_MS_*, INBOX_POLL_SECS, INBOX_DEMO and clock variables;
-- inboxctl's `--fixture`, `--api-base`, `--test-ca` and `--fixture-secret-file`;
+- crypt's `--fixture`, `--api-base`, `--test-ca` and `--fixture-secret-file`;
 - the headless runs: `--snap`, `--script`, `--html-batch` and the rest.
 
 `lab` is a default feature of inbox-desktop, inboxctl, inbox-engine, inbox-store, source-imap and source-gmail, so every development build has it: cargo build, test and run, studio-cargo, `--release` builds, and `bundle-mac.sh --sign-debug`. Only `scripts/bundle-mac.sh`'s release is built without it (`--no-default-features`). Without it:
 - the variables' names aren't in the binaries (`inbox_source::lab_var!` reads them only with the feature);
 - the engine refuses to make or open a test profile;
 - the credential store refuses a test profile's files;
-- inboxctl refuses its test options;
+- crypt refuses its test options;
 - the app refuses INBOX_PROFILE, RUNE_DIRS_ROOT and every headless option, before any window, store or keychain call (exit 64). `inbox --version` says "test mode: no".
 
 **Why INBOX_PROFILE is refused rather than kept as "another real profile":** a second real profile would share the keychain's service with the first. That is the case keychain-orphans had to be taught about, and nothing in the product needs it.
@@ -586,7 +586,7 @@ Everything that exists for tests is compiled only with the cargo feature `lab`. 
 ./scripts/bundle-mac.sh --from-studio --sign-debug
 ```
 
-The signed copies land in `target/signed-debug/`: `inbox`, `inboxctl` and `inbox-network-path`. For a fully local debug build, use `./scripts/bundle-mac.sh --sign-debug`. Use the signed CLI for authorized real-account checks. Debug Crypt includes Rune’s headless tooling, but headless profiles are fixtures. Release does not enable that tooling. Packaging never launches Crypt.
+The signed copies land in `target/signed-debug/`: `inbox`, `crypt` and `inbox-network-path`. For a fully local debug build, use `./scripts/bundle-mac.sh --sign-debug`. Use the signed CLI for authorized real-account checks. Debug Crypt includes Rune’s headless tooling, but headless profiles are fixtures. Release does not enable that tooling. Packaging never launches Crypt.
 
 ## Releasing: the notarized path, rehearsed
 
@@ -594,7 +594,7 @@ Rehearsed on 26 November 2026, round 7: everything up to, but not including, sig
 
 ### What has to be true, and how it was checked
 
-- **Every Mach-O on the hardened runtime, with a secure timestamp and Developer ID.** There are four: `Contents/MacOS/inbox`, `Contents/MacOS/inbox-network-path` (the app's copy of the network helper), `Contents/Helpers/inboxctl` and `Contents/Helpers/inbox-network-path`.
+- **Every Mach-O on the hardened runtime, with a secure timestamp and Developer ID.** There are four Mach-O files (`Contents/Helpers/inboxctl` links to `crypt`): `Contents/MacOS/inbox`, `Contents/MacOS/inbox-network-path` (the app's copy of the network helper), `Contents/Helpers/crypt` and `Contents/Helpers/inbox-network-path`.
   - `sign` in `bundle-mac.sh` passes `--options runtime --timestamp` for each.
   - `check_signature` fails the run on a missing `flags=…(runtime)`, a missing `Timestamp=` or a wrong designated requirement.
   - On the installed signed build (440): each shows `flags=0x10000(runtime)`, a `Timestamp`, `Authority=Developer ID Application: Ryan Vogel (9G68SMNHEU)`, and `codesign --verify --deep --strict` is valid.
@@ -603,7 +603,7 @@ Rehearsed on 26 November 2026, round 7: everything up to, but not including, sig
   - It doesn't run JIT code: printing's web view runs in WebKit's own processes.
   - It sends no Apple Events.
   - With none, there's no `get-task-allow`. That entitlement appears only when Xcode signs for debugging, and notarization refuses it.
-- **Signed inside out.** The helper is signed once and its signed bytes are copied beside the app; then `inboxctl`, then the bundle. The bundle's `_CodeSignature/CodeResources` seals each nested program by its cdhash: `MacOS/inbox-network-path`, `Helpers/inbox-network-path`, `Helpers/inboxctl`. Never `--deep` for signing.
+- **Signed inside out.** The helper is signed once and its signed bytes are copied beside the app; then `crypt`, then the bundle. The bundle's `_CodeSignature/CodeResources` seals each nested program by its cdhash: `MacOS/inbox-network-path`, `Helpers/inbox-network-path`, `Helpers/crypt`. Never `--deep` for signing.
 - **Info.plist sealed, `LSEnvironment` with it.** The plist is written before the bundle is signed and its hash is part of the signature (`codesign -dvvv` shows `Info.plist entries=…`). An edit afterwards fails `codesign --verify` with "invalid Info.plist (plist or signature have been modified)". The preflight checks `LSEnvironment.MallocLargeCache` is `0` in the plist it builds, the one that is then signed.
 - **The keys a notarized app needs:**
   - `CFBundleIdentifier` ly.anoma.inbox, matching the signature's identifier.
@@ -619,7 +619,7 @@ Rehearsed on 26 November 2026, round 7: everything up to, but not including, sig
   - `security find-generic-password -a com.apple.gke.notary.tool.saved-creds.isocast-notary` finds notarytool's `isocast-notary` profile. That reads metadata only and contacts nobody.
 
 **The rehearsal's run** (36e5ce2, build 491):
-- `--studio --preflight` passed: Info.plist OK with `LSEnvironment`; `inbox`, `inboxctl` and `inbox-network-path` arm64 for macOS 13.0 with system libraries only; the two helper copies identical; permissions readable by every account; 87 MB. Nothing signed.
+- `--studio --preflight` passed: Info.plist OK with `LSEnvironment`; `inbox`, `crypt` and `inbox-network-path` arm64 for macOS 13.0 with system libraries only; the two helper copies identical; permissions readable by every account; 87 MB. Nothing signed.
 - Its first run had stopped at "Contents/Helpers/inbox-network-path: unexpected deployment target 27.2": a build without `MACOSX_DEPLOYMENT_TARGET` had left its helper in the Studio's `target/release`. The engine's build.rs now always passes the minimum and reruns when it changes. This is why the preflight runs before every release.
 
 ### The commands, in order, and what each failure looks like
@@ -725,7 +725,7 @@ An unnotarized local build normally reports **rejected / source=Unnotarized Deve
 
    ```sh
    support="$HOME/Library/Application Support/ly.anoma.inbox"
-   ctl="$HOME/Applications/Crypt.app/Contents/Helpers/inboxctl"
+   ctl="$HOME/Applications/Crypt.app/Contents/Helpers/crypt"
    "$ctl" --profile "$support/profile" account list
    # Repeat only for real accounts you added to this test profile:
    "$ctl" --profile "$support/profile" account remove 'test-account-name'

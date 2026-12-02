@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 #[cfg(target_os = "windows")]
 mod win_desktop;
 #[cfg(windows)]
-pub use win_desktop::extend_caption;
+mod win_window;
+#[cfg(windows)]
+pub use win_window::configure_window;
 #[cfg(target_os = "windows")]
 mod win_fs;
 #[cfg(windows)]
@@ -26,6 +28,17 @@ mod linux_desktop;
 mod linux_notify;
 #[cfg(target_os = "linux")]
 mod linux_sys;
+
+/// Version of a Crypt executable, using the release stamp or the development checkout.
+pub fn build_version(package_version: &str) -> String {
+    let version = option_env!("CRYPT_RELEASE_VERSION").unwrap_or(package_version);
+    let build = env!("CRYPT_BUILD_NUMBER");
+    let commit = env!("CRYPT_RELEASE_COMMIT");
+    let (sha, suffix) = commit.split_once('-').unwrap_or((commit, ""));
+    let short: String = sha.chars().take(7).collect();
+    let suffix = if suffix.is_empty() { String::new() } else { format!("-{suffix}") };
+    format!("{version} ({build}) · {short}{suffix}")
+}
 
 /// Network reachability and cost state reported to `inbox-engine`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -35,7 +35,7 @@ pub fn compose_word<S: Host>(k: &Kit, mail: &Mail, c: &Composer) -> Option<El> {
         .h(34.0)
         .px(10.0)
         .center_y()
-        .radius(8.0)
+        .radius(theme::radius::CARD)
         .shrink()
         .min_w(0.0)
         .focusable(true)

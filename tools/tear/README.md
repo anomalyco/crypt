@@ -10,7 +10,7 @@
 Build the app first (debug, so it has the headless tooling and the test mode), then, with the tear CLI at the revision Cargo.toml pins:
 
 ```sh
-export INBOX_BIN=$PWD/target/debug/inbox INBOXCTL_BIN=$PWD/target/debug/inboxctl INBOX_REPO=$PWD BUN=$(command -v bun)
+export INBOX_BIN=$PWD/target/debug/inbox INBOXCTL_BIN=$PWD/target/debug/crypt INBOX_REPO=$PWD BUN=$(command -v bun)
 tear test inbox-mail --manifest tools/tear/Cargo.toml --runs 30 --max-steps 15
 tear test inbox-keys --manifest tools/tear/Cargo.toml --runs 25 --max-steps 12
 ```

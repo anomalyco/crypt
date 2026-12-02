@@ -37,6 +37,11 @@ pub(super) enum Action {
     },
     /// A fixed native UI action on the open desktop (OS dialogs keep their own consent).
     Desktop,
+    /// The feedback message Help › Send Feedback… opens, as text, or (issue) the GitHub link Report
+    /// an Issue on GitHub… opens (`crate::feedback`); sends and opens nothing.
+    Feedback {
+        issue: bool,
+    },
 }
 
 /// A JSON Schema object; required keys and property types are validated before dispatch.
@@ -73,6 +78,24 @@ fn additional() -> Vec<Spec> {
     let id = || json!({"type":"string","minLength":1,"maxLength":512});
     let pins = json!({"type":"array","maxItems":256,"uniqueItems":true,"items":id()});
     vec![
+        spec(
+            "General",
+            "feedback_draft",
+            "The feedback message for the Crypt team that Help › Send Feedback… opens, as text: to, subject and body with the version and build, the system, chip, theme, accounts by kind and their sync, and the newest warnings and errors from Crypt's log with addresses, names, subjects and tokens hidden. It sends nothing: show it to the person, who adds their words and sends it.",
+            Tier::Read,
+            false,
+            empty(),
+            Action::Feedback { issue: false },
+        ),
+        spec(
+            "General",
+            "issue_url",
+            "The link Help › Report an Issue on GitHub… opens: a new issue on anomalyco/crypt with the title \"[beta] \" and the label beta, its body three questions (what happened, what was expected, the steps) and, folded in <details>, the same facts as feedback_draft with addresses, names, subjects and tokens hidden. At most 7,500 characters (the oldest log lines are left out first). It opens and submits nothing: give the link to the person, who checks it and submits it.",
+            Tier::Read,
+            false,
+            empty(),
+            Action::Feedback { issue: true },
+        ),
         spec(
             "Accounts",
             "list_sign_in_clients",
@@ -384,6 +407,25 @@ pub(super) async fn call(served: &Served, agents: &Agents, caller: &Caller, spec
             })
             .await;
             Ok(answer.unwrap_or_else(|_| refusal("Crypt couldn't read its themes folder.")))
+        }
+        Action::Feedback { issue } => {
+            let accounts = match ask(served, Command::Directory).await {
+                Ok(Answer::Directory(page)) => inbox_api::feedback::accounts(&page.accounts),
+                Err(e) => return Ok(refusal(fault_words(&e))),
+                _ => return Ok(refusal("Crypt couldn't read the accounts.")),
+            };
+            // The theme as the person chose it; the defaults when the desktop hasn't saved one.
+            let values = agents.preferences.snapshot().await.map(|s| s["values"].clone()).unwrap_or(Value::Null);
+            let theme = crate::feedback::theme_words(values["theme"].as_str().unwrap_or("slate"), values["appearance"].as_str().unwrap_or("system"));
+            let (profile, version, issue) = (agents.profile.clone(), served.version.clone(), *issue);
+            Ok(match tokio::task::spawn_blocking(move || crate::feedback::facts(&profile, version, theme, accounts, None)).await {
+                Ok(facts) if issue => ok(json!({"url": inbox_api::feedback::issue_url(&facts)})),
+                Ok(facts) => {
+                    let p = inbox_api::feedback::prefill(&facts);
+                    ok(json!({"to": p.to, "subject": p.subject, "body": p.body}))
+                }
+                Err(_) => refusal("Crypt couldn't read its log."),
+            })
         }
         Action::Engine(build) => {
             let shape = build(arguments);

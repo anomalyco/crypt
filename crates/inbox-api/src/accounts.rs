@@ -422,7 +422,7 @@ pub struct Account {
     pub identities: Vec<inbox_source::SendAs>,
     /// Round 12: every address this account has had in From, with what the app can say of it:
     /// unusable ("notVerified", "goneFromAccount": Gmail no longer lists it) and the last
-    /// identities check (inboxctl delivery-check --identities). A gone address is here only.
+    /// identities check (crypt delivery-check --identities). A gone address is here only.
     pub identity_facts: Vec<IdentityFact>,
     pub write_rights: WriteRights,
     pub backfill: BackfillState,

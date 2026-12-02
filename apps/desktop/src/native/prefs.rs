@@ -77,6 +77,8 @@ pub struct MacState {
     pub prefs: Prefs,
     /// The system's answer about notifications.
     pub permission: inbox_mac::Permission,
+    /// Whether the system shows the Dock badge (`inbox_mac::badge_allowed`; None off a Mac).
+    pub(super) badge_allowed: Option<bool>,
     pub login: inbox_mac::LoginItem,
     /// Why turning opening at login on or off didn't take, said once.
     pub login_error: Option<String>,
@@ -84,6 +86,15 @@ pub struct MacState {
     pub mail_links: inbox_mac::MailLinks,
     /// Where updating stands (`native::Update`).
     pub update: super::Update,
+}
+
+impl MacState {
+    /// The chosen Dock badge (Important or All unread) isn't shown because the system won't show
+    /// it: notifications for the app are off in System Settings, or its badge is. False while the
+    /// system hasn't answered (not asked yet), with the badge Off, and off a Mac.
+    pub fn badge_hidden(&self) -> bool {
+        self.prefs.badge_choice() != Badge::Off && self.badge_allowed == Some(false)
+    }
 }
 
 /// A change Settings asks for.
@@ -102,4 +113,6 @@ pub enum MacChange {
     OpenNotificationSettings,
     /// Email links open in Inbox: the system asks the person to confirm.
     UseForMailLinks,
+    /// Settings' Report an issue: a new GitHub issue in the browser (`report_issue`).
+    ReportIssue,
 }

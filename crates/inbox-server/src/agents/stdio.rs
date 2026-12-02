@@ -1,4 +1,4 @@
-//! `inboxctl mcp`: MCP over stdio, for an agent that starts it as its server, carried to the
+//! `crypt mcp`: MCP over stdio, for an agent that starts it as its server, carried to the
 //! profile's running service (POST /mcp over loopback, the registration's secret as a Bearer).
 //!
 //! One line in is one message, one line out is the answer: nothing else ever goes to stdout. Each
@@ -37,7 +37,7 @@ pub fn run(profile: &Path) -> i32 {
 /// Bind the transport to the identity in the owner's launch configuration.
 pub fn run_as(profile: &Path, client: Option<&str>) -> i32 {
     if client.is_some_and(|id| id == "unbound" || super::clients::id_of(id) != id) {
-        eprintln!("inboxctl: invalid client id");
+        eprintln!("crypt: invalid client id");
         return 2;
     }
     let carried = Arc::new(Carried { client: client.map(str::to_owned), profile: profile.to_path_buf(), out: Mutex::new(()), session: Mutex::new(Session::default()), restart: Mutex::new(()) });

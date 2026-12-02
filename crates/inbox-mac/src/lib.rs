@@ -228,14 +228,28 @@ pub fn permission() -> Permission {
     Permission::Unavailable
 }
 
+/// Whether the system shows the app's Dock badge, as last read (`refresh_permission`,
+/// `ask_permission`): macOS shows an app's badge only once the person has allowed its
+/// notifications with the badge among them. None until the system has answered (not asked yet,
+/// not read yet, not a bundled app, or not a Mac); Some(false) when notifications are refused or
+/// the badge is off for the app (System Settings › Notifications).
+pub fn badge_allowed() -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    return mac::badge_allowed();
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
 /// Reads the notification permission again, in the background; `permission` has it soon after.
+/// Notifications allowed without the badge ever asked for (as the app asked before it asked for
+/// the badge) are asked again with it, once a run: the system adds it without a question.
 pub fn refresh_permission() {
     #[cfg(target_os = "macos")]
     mac::refresh_permission();
 }
 
-/// Asks the person to allow notifications (the system shows its question once; later calls
-/// only read the answer). `permission` follows the answer.
+/// Asks the person to allow notifications and the Dock badge (the system shows its question
+/// once; later calls only read the answer). `permission` and `badge_allowed` follow the answer.
 pub fn ask_permission() {
     #[cfg(target_os = "macos")]
     mac::ask_permission();
@@ -823,8 +837,12 @@ mod mac {
         }
     }
 
-    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
     static PERMISSION: AtomicU8 = AtomicU8::new(0);
+    /// The Dock badge: 0 not known, 1 shown, 2 hidden (`badge_allowed`).
+    static BADGE: AtomicU8 = AtomicU8::new(0);
+    /// Allowed notifications were asked again with the badge this run (`refresh_permission`).
+    static BADGE_ASKED: AtomicBool = AtomicBool::new(false);
 
     fn store(p: super::Permission) {
         let n = match p {
@@ -845,6 +863,17 @@ mod mac {
             2 => super::Permission::Refused,
             3 => super::Permission::Unavailable,
             _ => super::Permission::Unknown,
+        }
+    }
+
+    pub(super) fn badge_allowed() -> Option<bool> {
+        if !bundled() {
+            return None;
+        }
+        match BADGE.load(Ordering::Acquire) {
+            1 => Some(true),
+            2 => Some(false),
+            _ => None,
         }
     }
 
@@ -877,13 +906,25 @@ mod mac {
                 return;
             }
             // SAFETY: the UNNotificationSettings the center hands the block; authorizationStatus
-            // is an NSInteger: 0 not determined, 1 denied, 2 authorized, 3 provisional, 4 ephemeral.
-            let status: isize = unsafe { msg_send![settings, authorizationStatus] };
+            // is an NSInteger: 0 not determined, 1 denied, 2 authorized, 3 provisional, 4 ephemeral;
+            // badgeSetting one too: 0 not supported (never asked for), 1 disabled, 2 enabled.
+            let (status, badge): (isize, isize) = unsafe { (msg_send![settings, authorizationStatus], msg_send![settings, badgeSetting]) };
             store(match status {
                 0 => super::Permission::Unknown,
                 1 => super::Permission::Refused,
                 _ => super::Permission::Allowed,
             });
+            let shown = match (status, badge) {
+                (0, _) => 0,
+                (2.., 2) => 1,
+                _ => 2,
+            };
+            BADGE.store(shown, Ordering::Release);
+            // Allowed before the app asked for the badge: asked again with it (no question; a
+            // badge the person turned off stays off: that is `disabled`, not `not supported`).
+            if status >= 2 && badge == 0 && !BADGE_ASKED.swap(true, Ordering::AcqRel) {
+                request();
+            }
         });
         // SAFETY: the center copies the block and calls it once, on a queue of its own.
         unsafe {
@@ -895,6 +936,11 @@ mod mac {
         if !bundled() {
             return;
         }
+        request();
+    }
+
+    /// Asks for alerts and the Dock badge, then reads what the system settled on.
+    fn request() {
         let done = block2::RcBlock::new(|granted: objc2::runtime::Bool, error: Id| {
             store(if granted.as_bool() { super::Permission::Allowed } else { super::Permission::Refused });
             if !error.is_null() {
@@ -906,11 +952,14 @@ mod mac {
                 };
                 eprintln!("inbox: the system didn't allow notifications: {why}");
             }
+            // Which of them (the badge may be off even when banners are allowed).
+            refresh_permission();
         });
-        // UNAuthorizationOptionAlert (1 << 2): banners, no sound or badge (the app sets its own
-        // Dock badge). SAFETY: the center copies the block and calls it once.
+        // UNAuthorizationOptionAlert (1 << 2) and UNAuthorizationOptionBadge (1 << 0): banners,
+        // and the Dock badge, which macOS hides for an app not allowed it; no sound. SAFETY: the
+        // center copies the block and calls it once.
         unsafe {
-            let _: () = msg_send![center(), requestAuthorizationWithOptions: 1usize << 2, completionHandler: &*done];
+            let _: () = msg_send![center(), requestAuthorizationWithOptions: (1usize << 2) | 1, completionHandler: &*done];
         }
     }
 

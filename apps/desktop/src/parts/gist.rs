@@ -79,8 +79,9 @@ pub fn of(mail: &Mail, page: &ReaderPage) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("  ·  "))
 }
 
-/// The gist's line, in the byline's type: one line, the whole of it under the pointer.
+/// The gist's line, in the status line's type (Superhuman's, 12/16 at 600 in the quiet tone): one
+/// line, the whole of it under the pointer.
 pub fn line(k: &Kit, gist: String) -> El {
     let i = theme::ink(k.dark);
-    text(gist.clone()).key("gist").font(ty::UI).color(i.muted).truncate().help(gist.clone()).role("note").label(gist.replace("  ·  ", ", "))
+    text(gist.clone()).key("gist").font(ty::HEADING).color(i.faint).truncate().help(gist.clone()).role("note").label(gist.replace("  ·  ", ", "))
 }

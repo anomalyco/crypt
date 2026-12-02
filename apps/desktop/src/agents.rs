@@ -1,5 +1,5 @@
 //! Settings › Agents: the person's own agents on this Mac, which reach the mail through the
-//! service's MCP server (`inboxctl mcp`). What the section shows, the commands its setup rows
+//! service's MCP server (`crypt mcp`). What the section shows, the commands its setup rows
 //! copy, and the calls it makes. The calls run on a thread of their own as the service's local
 //! client (inbox_server::local), as Remote access's do; nothing here waits for one. Only an app
 //! whose mail is the service's has the section.
@@ -347,7 +347,7 @@ impl Agents {
             Act::Copy(tool) => {
                 let exe = std::env::current_exe().ok()?;
                 self.copied = Some((tool, Instant::now()));
-                Some(setup(tool, &inboxctl(&exe, Path::is_file), profile))
+                Some(setup(tool, &cli_path(&exe, Path::is_file), profile))
             }
             Act::Set(id, may, on) => {
                 self.problem = None;
@@ -491,15 +491,15 @@ impl Agents {
     }
 }
 
-/// The `inboxctl` beside the running program: the bundle's Helpers one (Contents/MacOS/Inbox →
+/// The `inboxctl` beside the running program: the bundle's Helpers one (Contents/MacOS/inbox →
 /// Contents/Helpers/inboxctl) when there is one, else the one in the program's own folder (a
 /// development build's target/debug).
-pub fn inboxctl(exe: &Path, exists: impl Fn(&Path) -> bool) -> PathBuf {
+pub fn cli_path(exe: &Path, exists: impl Fn(&Path) -> bool) -> PathBuf {
     let dir = exe.parent().unwrap_or(Path::new(""));
     let helper = dir.parent().map(|contents| contents.join("Helpers").join("inboxctl"));
     match helper {
         Some(h) if dir.file_name().is_some_and(|n| n == "MacOS") && exists(&h) => h,
-        _ => dir.join("inboxctl"),
+        _ => dir.join(format!("inboxctl{}", std::env::consts::EXE_SUFFIX)),
     }
 }
 
@@ -525,13 +525,13 @@ fn segment(id: &str) -> String {
     out
 }
 
-/// The command that adds Inbox's MCP server to `tool` for every project.
-pub fn setup(tool: Tool, inboxctl: &Path, profile: &Path) -> String {
+/// The command that adds Crypt's MCP server to `tool` for every project.
+pub fn setup(tool: Tool, crypt: &Path, profile: &Path) -> String {
     let client = match tool { Tool::OpenCode => OPENCODE_ID, Tool::ClaudeCode => CLAUDE_CODE_ID };
-    let server = format!("{} --profile {} mcp --client {client}", quoted(inboxctl), quoted(profile));
+    let server = format!("{} --profile {} mcp --client {client}", quoted(crypt), quoted(profile));
     match tool {
-        Tool::OpenCode => format!("opencode mcp add inbox --global -- {server}"),
-        Tool::ClaudeCode => format!("claude mcp add --scope user inbox -- {server}"),
+        Tool::OpenCode => format!("opencode mcp add crypt --global -- {server}"),
+        Tool::ClaudeCode => format!("claude mcp add --scope user crypt -- {server}"),
     }
 }
 

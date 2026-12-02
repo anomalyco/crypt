@@ -2,6 +2,9 @@
 use crate::mail;
 use serde::{Deserialize, Serialize};
 
+/// Cached remote message images shared by accounts in this profile.
+pub const IMAGE_CACHE_DIR: &str = "image-cache";
+
 /// What is in a profile directory, read before starting an engine on it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProfileCheck {

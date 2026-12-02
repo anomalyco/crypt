@@ -38,7 +38,7 @@ $metadata = (& cargo metadata --locked --no-deps --format-version 1 | Out-String
 if ($LASTEXITCODE -ne 0) { throw 'cargo metadata failed.' }
 $package = ($metadata | ConvertFrom-Json).packages | Where-Object { $_.name -eq 'inbox-desktop' } | Select-Object -First 1
 if ($null -eq $package) { throw 'Cargo has no inbox-desktop package.' }
-$version = $package.version
+$version = if ($env:CRYPT_RELEASE_VERSION) { $env:CRYPT_RELEASE_VERSION } else { $package.version }
 
 $target = if ([string]::IsNullOrEmpty($env:CARGO_TARGET_DIR)) { Join-Path $root 'target' } else { $env:CARGO_TARGET_DIR }
 New-Item -ItemType Directory -Force -Path $target | Out-Null
@@ -162,7 +162,7 @@ try {
     $sandbox = New-Sandbox 'ctl-fixture'
     $profile = Join-Path $sandbox 'p'
     $run = Invoke-Program $ctl @('--profile', $profile, '--fixture', 'directory') @{ USERPROFILE = $sandbox; APPDATA = $sandbox; LOCALAPPDATA = $sandbox }
-    if ($run.ExitCode -eq 0) { throw 'inboxctl accepted --fixture in a release build.' }
+    if ($run.ExitCode -eq 0) { throw 'crypt accepted --fixture in a release build.' }
     if ($run.Output -notmatch 'no test mode') {
         throw "inboxctl --fixture did not say 'no test mode': $($run.Output.Trim())"
     }
@@ -171,41 +171,22 @@ try {
         throw 'inboxctl --fixture made something in the throwaway folder.'
     }
 
-    # The app's 512-pixel PNG as an .ico: a 6-byte ICONDIR, a 16-byte ICONDIRENTRY, then the PNG
-    # itself. Windows Vista and later read PNG-compressed icons; no image tool is needed. A width
-    # or height of 0 in the entry means 256, the entry's largest; the PNG keeps its own size.
-    $icon = Join-Path $stage 'Inbox.ico'
-    $pngPath = Join-Path $root 'apps\desktop\assets\Inbox-512.png'
-    $png = [System.IO.File]::ReadAllBytes($pngPath)
-    $signature = [byte[]](0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
-    if ($png.Length -lt 24) { throw "$pngPath is not a PNG" }
-    for ($i = 0; $i -lt $signature.Length; $i++) {
-        if ($png[$i] -ne $signature[$i]) { throw "$pngPath is not a PNG" }
+    # These resources must be in the signed executables; never stamp them after signing.
+    foreach ($exe in @($gui, $ctl)) {
+        $info = (Get-Item -LiteralPath $exe).VersionInfo
+        if ($info.ProductVersion -ne $version -or $info.CompanyName -ne 'Anomaly Innovations, Inc.') {
+            throw "Wrong Windows version resources in $exe"
+        }
     }
-    if ([System.Text.Encoding]::ASCII.GetString($png, 12, 4) -ne 'IHDR') { throw "$pngPath has no IHDR" }
-    $width = $png[16] * 16777216 + $png[17] * 65536 + $png[18] * 256 + $png[19]
-    $height = $png[20] * 16777216 + $png[21] * 65536 + $png[22] * 256 + $png[23]
-    if ($width -le 0 -or $height -le 0) { throw "$pngPath has no size" }
-    $ico = New-Object byte[] ($png.Length + 22)
-    $ico[2] = 1
-    $ico[4] = 1
-    $ico[6] = if ($width -ge 256) { 0 } else { $width }
-    $ico[7] = if ($height -ge 256) { 0 } else { $height }
-    $ico[10] = 1
-    $ico[12] = 32
-    $ico[14] = [byte]($png.Length -band 0xFF)
-    $ico[15] = [byte](($png.Length -shr 8) -band 0xFF)
-    $ico[16] = [byte](($png.Length -shr 16) -band 0xFF)
-    $ico[17] = [byte](($png.Length -shr 24) -band 0xFF)
-    $ico[18] = 22
-    [System.Array]::Copy($png, 0, $ico, 22, $png.Length)
-    [System.IO.File]::WriteAllBytes($icon, $ico)
+    $run = Invoke-Program $ctl @('--version') @{ USERPROFILE = $sandbox; APPDATA = $sandbox; LOCALAPPDATA = $sandbox }
+    if ($run.ExitCode -ne 0 -or -not $run.Output.StartsWith("Crypt $version (")) { throw "CLI version mismatch: $($run.Output)" }
+    $icon = Join-Path $root 'apps\desktop\assets\Crypt.ico'
 
     $packageDir = Join-Path $stage 'package'
     New-Item -ItemType Directory -Path $packageDir | Out-Null
     Copy-Item -LiteralPath $gui -Destination $packageDir
     Copy-Item -LiteralPath $ctl -Destination $packageDir
-    Copy-Item -LiteralPath $icon -Destination $packageDir
+    Copy-Item -LiteralPath $icon -Destination (Join-Path $packageDir 'Inbox.ico')
     @("Crypt $version", $stamp) | Set-Content -LiteralPath (Join-Path $packageDir 'README.txt') -Encoding ASCII
 
     $dist = Join-Path $target 'dist'

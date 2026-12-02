@@ -83,6 +83,7 @@ fn groups(st: &Store, q: &ViewQuery) -> Result<Groups, Fault> {
         category: m::Category::People,
         team: false,
         unread: false,
+        unread_tail: 1,
         starred: false,
         last_ms: 0,
         has_attachments: false,

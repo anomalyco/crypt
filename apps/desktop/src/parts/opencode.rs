@@ -3,55 +3,19 @@
 //! is sorted with as one menu. Off until Connect; another server's address and password are typed
 //! here when this Mac's OpenCode isn't running.
 
-use rune::{Anim, El, Tx, col, row, text};
+use rune::{El, Tx, col, row, text};
 use rune_kit::Kit;
 
-use super::settings::setting;
+use super::remote::{field_type, underlined};
+use super::settings::{dialog_button, setting};
 use crate::host::Host;
 use crate::mail::{Event, Mail};
-use crate::theme::{self, ty};
+use crate::theme::{self, ty, weight};
 use crate::words as w;
 
-/// A quiet text button (strong fills it), as the sheet's own.
-fn button<S: Host>(
-    k: &Kit,
-    key: &str,
-    label: &str,
-    strong: bool,
-    enabled: bool,
-    event: Event,
-) -> El {
-    let i = theme::ink(k.dark);
-    let mut b = row()
-        .key(key.to_owned())
-        .role("button")
-        .label(label.to_owned())
-        .h(30.0)
-        .px(12.0)
-        .center()
-        .radius(8.0)
-        .focusable(enabled)
-        .focus_ring(2.0, 1.0, i.accent)
-        .hover_motion(Anim::INSTANT, Anim::INSTANT)
-        .cursor(rune::Cursor::Pointer)
-        .child(
-            text(label.to_owned())
-                .font(if strong || !enabled {
-                    ty::UI_MEDIUM
-                } else {
-                    ty::UI
-                })
-                .color(i.text)
-                .a11y_hidden(),
-        );
-    if strong {
-        b = b.fill(i.chip);
-    }
-    if !enabled {
-        return b.disabled(true).layer_opacity(0.5);
-    }
-    k.interactive(b)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(event.clone(), tx))
+/// A dialog's word button (`settings::dialog_button`): `strong` is the primary one.
+fn button<S: Host>(k: &Kit, key: &str, label: &str, strong: bool, enabled: bool, event: Event) -> El {
+    dialog_button::<S>(k, key, label, strong, enabled, move |s: &mut S, tx: &mut Tx| s.send(event.clone(), tx))
 }
 
 /// The model new mail is sorted with, on a menu of the ones the server offers (named, the one in
@@ -59,28 +23,33 @@ fn button<S: Host>(
 fn models<S: Host>(k: &Kit, status: &inbox_api::OpenCode, model: &str) -> El {
     let i = theme::ink(k.dark);
     if status.models.len() < 2 {
-        return text(model.to_owned()).key("opencode-model").font(ty::UI).color(i.text).truncate();
+        return text(model.to_owned()).key("opencode-model").font(ty::DIALOG_ROW).color(i.muted).truncate();
     }
     let current = status.model.as_ref().map(|m| (m.provider.clone(), m.id.clone()));
     let items: Vec<(String, String, String, bool)> = status.models.iter().map(|m| (m.provider.clone(), m.id.clone(), m.name.clone(), current.as_ref() == Some(&(m.provider.clone(), m.id.clone())))).collect();
-    let b = row()
+    // Superhuman's select-like field (`.GenericDropdown`): no box, padding 8 / 0 / 7 over a 1 pt
+    // rule, its value 12/16, the caret a quiet glyph that steps up under the pointer.
+    row()
         .key("opencode-model")
         .role("button")
         .label(w::opencode_sorting(model))
         .w(220.0)
-        .h(32.0)
-        .px(10.0)
-        .gap(8.0)
+        .pt(8.0)
+        .pb(7.0)
+        .gap(10.0)
         .center_y()
         .justify_between()
-        .radius(8.0)
-        .border(1.0, i.rule)
+        .border_sides([0.0, 0.0, 1.0, 0.0], i.underline)
+        .radius(theme::radius::ROW)
         .focusable(true)
-        .focus_ring(2.0, 1.0, i.accent)
-        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+        // Superhuman's keyboard focus on a dropdown: a quiet fill behind it, no ring.
+        .focus_fill(i.hover)
+        .no_focus_ring()
+        .hover_motion(theme::motion::FADE, theme::motion::FADE)
+        .group_color(i.glyph_on)
         .cursor(rune::Cursor::Pointer)
-        .child(text(model.to_owned()).font(ty::CONTROL).color(i.text).truncate().shrink().min_w(0.0).a11y_hidden())
-        .child(rune::icon(&crate::icons::CHEVRON_DOWN, 12.0).color(i.muted).a11y_hidden())
+        .child(text(model.to_owned()).font(ty::UI).color(i.text).truncate().shrink().min_w(0.0).a11y_hidden())
+        .child(rune::icon(&crate::icons::CHEVRON_DOWN, 10.0).color(i.glyph).a11y_hidden())
         .on_press_tx(move |_s: &mut S, tx: &mut Tx| {
             use rune::{PopupItem, PopupMenu};
             let mut menu = PopupMenu::new();
@@ -93,32 +62,15 @@ fn models<S: Host>(k: &Kit, status: &inbox_api::OpenCode, model: &str) -> El {
                     s.send(Event::OpenCodeModel { provider: provider.clone(), id: id.clone() }, tx);
                 }
             });
-        });
-    k.interactive(b)
-}
-
-/// A field in the box Settings' own fields have (a signature's, the add account form's), so it
-/// reads as something to type in even when it is empty.
-fn boxed(k: &Kit, input: El) -> El {
-    let i = theme::ink(k.dark);
-    col()
-        .grow(1.0)
-        .min_w(140.0)
-        .h(32.0)
-        .px(10.0)
-        .justify_center()
-        .radius(8.0)
-        .border(1.0, i.edge)
-        .fill(i.page)
-        .child(input)
+        })
 }
 
 /// One quiet line under the row: what is sent, or how it stands; a problem in the danger red.
 fn note(k: &Kit, key: &str, words: String, problem: bool) -> El {
     let i = theme::ink(k.dark);
     let mut line = text(words)
-        .font(ty::META)
-        .color(if problem { k.c.danger.fg } else { i.muted })
+        .font(ty::DIALOG_ROW)
+        .color(if problem { i.danger } else { i.muted })
         .wrap()
         .shrink();
     if problem {
@@ -128,9 +80,8 @@ fn note(k: &Kit, key: &str, words: String, problem: bool) -> El {
     row()
         .key(key.to_owned())
         .w_full()
-        .min_h(22.0)
         .px(24.0)
-        .pb(4.0)
+        .pb(8.0)
         .child(line)
 }
 
@@ -158,7 +109,7 @@ pub fn section<S: Host>(k: &Kit, mail: &Mail) -> El {
             false,
             !state.busy,
             Event::OpenCodeDisconnect,
-        ))
+        ).mr(-12.0))
     } else if state.remote {
         // The form below has the only one: Connect, to that server.
         None
@@ -170,23 +121,25 @@ pub fn section<S: Host>(k: &Kit, mail: &Mail) -> El {
             true,
             !state.busy,
             Event::OpenCodeConnect,
-        ))
+        ).mr(-12.0))
     };
     // The Accounts pattern's first row: its name, and the one action.
-    let mut c = col().key("opencode-section").w_full().gap(2.0).child(
+    // Its name 12/20 at 600 and how it stands 12/20 a tone back, the action at the row's end.
+    let mut c = col().key("opencode-section").w_full().child(
         row()
             .key("opencode-row")
             .w_full()
             .min_h(52.0)
             .px(24.0)
+            .py(6.0)
             .gap(16.0)
             .center_y()
             .justify_between()
-            .child(col().grow(1.0).min_w(0.0).gap(1.0).child(text(w::OPENCODE).font(ty::CONTROL).color(i.text)).child(text(match (status.on, status.address.as_deref()) {
+            .child(col().grow(1.0).min_w(0.0).child(text(w::OPENCODE).font(weight(ty::DIALOG_ROW, 600.0)).color(i.strong)).child(text(match (status.on, status.address.as_deref()) {
                 (true, Some(a)) => w::fill("Connected to {server}", &[("server", a)]),
                 (true, None) => "Connected".to_owned(),
                 (false, _) => "Not connected".to_owned(),
-            }).key("opencode-state-line").font(ty::META).color(i.muted).truncate()))
+            }).key("opencode-state-line").font(ty::DIALOG_ROW).color(i.muted).truncate()))
             .children(action),
     );
     // What leaves this Mac while it's connected, in one sentence, on or off.
@@ -227,7 +180,7 @@ pub fn section<S: Host>(k: &Kit, mail: &Mail) -> El {
     }
     if !state.remote {
         return c.child(
-            row().key("opencode-other").w_full().px(24.0).pb(8.0).child(
+            row().key("opencode-other").w_full().px(24.0).pt(4.0).pb(8.0).child(
                 button::<S>(
                     k,
                     "opencode-other-button",
@@ -242,34 +195,34 @@ pub fn section<S: Host>(k: &Kit, mail: &Mail) -> El {
         );
     }
     // Another server: its address and password, then Connect.
-    let address = rune::text_input(&state.address, ty::ROW)
+    let address = rune::text_input(&state.address, field_type())
         .key("opencode-address")
         .single_line()
         .w_full()
-        .color(i.text)
-        .caret(i.text, k.selection())
+        .color(i.strong)
+        .caret(i.strong, k.selection())
         .label("Address")
         .on_edit(|s: &mut S| &mut s.opencode_edit().address);
-    let password = rune::text_input(&state.password, ty::ROW)
+    let password = rune::text_input(&state.password, field_type())
         .key("opencode-password")
         .single_line()
         .secure()
         .w_full()
-        .color(i.text)
-        .caret(i.text, k.selection())
+        .color(i.strong)
+        .caret(i.strong, k.selection())
         .label("Password")
         .on_edit(|s: &mut S| &mut s.opencode_edit().password);
     c.child(setting(
         k,
         "opencode-address-row",
         "Address",
-        boxed(k, address),
+        field(underlined(k, address, state.address.focused, false)),
     ))
     .child(setting(
         k,
         "opencode-password-row",
         "Password",
-        boxed(k, password),
+        field(underlined(k, password, state.password.focused, false)),
     ))
     .child(setting(
         k,
@@ -282,6 +235,12 @@ pub fn section<S: Host>(k: &Kit, mail: &Mail) -> El {
             true,
             !state.busy,
             Event::OpenCodeConnect,
-        ),
+        )
+        .mr(-12.0),
     ))
+}
+
+/// A field at a setting row's end: as wide as the row leaves it, never under 140.
+fn field(f: El) -> El {
+    col().grow(1.0).min_w(140.0).child(f)
 }

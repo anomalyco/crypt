@@ -153,6 +153,9 @@ pub struct Message {
     pub invite: Option<Invite>,
     /// One line of plain text for list rows, computed once.
     pub preview: String,
+    /// Marked Auto-Submitted by the software that sent it on someone's behalf (a help desk's
+    /// replies are): the demo's source says so in its headers.
+    pub auto: bool,
 }
 
 /// What kind of mail a conversation is. The core classifies it; views only query it.
@@ -180,6 +183,9 @@ pub struct Thread {
     /// A colleague at the account's own organisation wrote in it.
     pub team: bool,
     pub unread: bool,
+    /// When it's unread, how many of its newest messages are (one, unless a demo script says
+    /// more: a "New" over two replies).
+    pub unread_tail: usize,
     pub starred: bool,
     pub last_ms: i64,
     pub has_attachments: bool,

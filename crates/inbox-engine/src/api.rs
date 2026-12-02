@@ -20,7 +20,7 @@ pub struct RequestKey {
 }
 pub struct Options {
     pub http_diagnostics: bool,
-    /// Only inboxctl delivery-check: its generated drafts never teach Sent filing.
+    /// Only crypt delivery-check: its generated drafts never teach Sent filing.
     pub delivery_diagnostic: bool,
     pub profile: PathBuf,
     pub poll_interval: Duration,
@@ -28,16 +28,16 @@ pub struct Options {
     pub network_path: NetworkPath,
     pub fixture: bool,
     /// Seed the demo's synthetic accounts into a profile with no accounts (tests, captures,
-    /// inboxctl). The app turns it off: a new person's first window has no one else's mail.
+    /// crypt). The app turns it off: a new person's first window has no one else's mail.
     pub demo: bool,
-    /// Round 11: open a copy of a profile as the profile itself (inboxctl --this-is-the-profile):
+    /// Round 11: open a copy of a profile as the profile itself (crypt --this-is-the-profile):
     /// without it, a profile recorded as last started from another folder is a copy, whose
     /// credentials and servers are left alone.
     pub this_is_the_profile: bool,
     /// The person's other servers; None: there are none, and nothing of them is looked at.
     pub peers: Option<std::sync::Arc<dyn crate::mesh::Peers>>,
     /// Fetches ahead in the background (list previews, offline copies of the newest mail): the
-    /// long-running service and the app's own engine. A one-shot process (inboxctl's commands)
+    /// long-running service and the app's own engine. A one-shot process (crypt's commands)
     /// reads what's stored and exits, so it starts none.
     pub prefetch: bool,
 }
@@ -146,7 +146,7 @@ pub fn check_profile(dir: &std::path::Path) -> ProfileCheck {
         _ => ProfileCheck::Unreadable,
     }
 }
-/// Round 10 diagnostics (inboxctl parse-check): one answer read by the engine's own parser, as
+/// Round 10 diagnostics (crypt parse-check): one answer read by the engine's own parser, as
 /// one line: "ok …" or "error <fault>", or "panic" (never expected). `kind`: "token" (status,
 /// modify, refresh apply) or "profile".
 pub fn parse_check(kind: &str, status: u16, modify: bool, refresh: bool, body: &[u8]) -> String {
@@ -174,7 +174,7 @@ pub fn parse_check(kind: &str, status: u16, modify: bool, refresh: bool, body: &
     });
     r.unwrap_or_else(|_| "panic".to_owned())
 }
-/// Round 10 diagnostics (inboxctl one-click-check): whether one-click unsubscribe may post to
+/// Round 10 diagnostics (crypt one-click-check): whether one-click unsubscribe may post to
 /// `url` under this build's rule (nothing is posted). `test`: as for a test profile.
 pub fn one_click_check(url: &str, test: bool) -> String {
     let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return "error runtime".into() };

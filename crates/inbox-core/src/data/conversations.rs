@@ -21,11 +21,13 @@ pub(crate) struct Msg {
     pub html: Option<&'static str>,
     pub files: &'static [(&'static str, u64)],
     pub invite: Option<InviteSeed>,
+    /// Sent with Auto-Submitted, as a help desk's software marks its replies.
+    pub auto: bool,
 }
 
 impl Msg {
     const fn text(from: &'static str, text: &'static str) -> Msg {
-        Msg { from, to: None, cc: &[], text, html: None, files: &[], invite: None }
+        Msg { from, to: None, cc: &[], text, html: None, files: &[], invite: None, auto: false }
     }
     const fn html(from: &'static str, html: &'static str) -> Msg {
         Msg { html: Some(html), ..Msg::text(from, "") }
@@ -42,6 +44,9 @@ impl Msg {
     const fn invite(self, invite: InviteSeed) -> Msg {
         Msg { invite: Some(invite), ..self }
     }
+    const fn auto(self) -> Msg {
+        Msg { auto: true, ..self }
+    }
 }
 
 pub(crate) struct Script {
@@ -49,7 +54,8 @@ pub(crate) struct Script {
     pub subject: &'static str,
     /// Hours ago of the newest message.
     pub at: f64,
-    pub unread: bool,
+    /// How many of its newest messages are unread (0: read).
+    pub unread: usize,
     pub starred: bool,
     /// The folder of a folder account, or "archive" to keep a label account's out of the inbox.
     pub folder: Option<&'static str>,
@@ -61,18 +67,29 @@ pub(crate) struct Script {
     /// Made after the rest of the mailbox, so adding it moves no other conversation's id,
     /// dates or place (it needs its own gaps).
     pub late: bool,
+    /// See `own_quotes`.
+    pub own_quotes: bool,
 }
 
 impl Script {
     const fn new(account: &'static str, subject: &'static str, at: f64, msgs: &'static [Msg]) -> Script {
-        Script { account, subject, at, unread: false, starred: false, folder: None, labels: &[], msgs, gaps: None, late: false }
+        Script { account, subject, at, unread: 0, starred: false, folder: None, labels: &[], msgs, gaps: None, late: false, own_quotes: false }
     }
     /// Its own gaps, made after the rest (see `late`).
     const fn late(self, gaps: &'static [f64]) -> Script {
         Script { gaps: Some(gaps), late: true, ..self }
     }
     const fn unread(self) -> Script {
-        Script { unread: true, ..self }
+        Script { unread: 1, ..self }
+    }
+    /// Its newest `n` messages unread: "New" over the first of them.
+    const fn unread_last(self, n: usize) -> Script {
+        Script { unread: n, ..self }
+    }
+    /// Its messages carry their own quoted history in their HTML (a help desk's), so none gets
+    /// the demo's quote of the one before.
+    const fn own_quotes(self) -> Script {
+        Script { own_quotes: true, ..self }
     }
     const fn starred(self) -> Script {
         Script { starred: true, ..self }
@@ -281,4 +298,13 @@ pub(crate) static SCRIPTS: &[Script] = &[
         Msg::text("me", "Got it, and that's the one. Go ahead with all six boards, matte, as test three."),
         Msg::text("oskar", "Printing tonight. They'll be ready on Thursday afternoon, and the invoice will come with them.\n\nOskar"),
     ]).folder("archive").labels(&["clients"]).late(&[5.0, 3.0, 20.0, 2.0, 16.0, 1.5, 18.0, 4.0, 2.0]),
+    // A help desk's thread (the shape of a real one the reader was hard to read on): the person
+    // asks a shop for a return, an automatic acknowledgement and an agent's reply each quote
+    // everything above them in their HTML, with the desk's bold and underlined boilerplate, and
+    // its software marks both Auto-Submitted; both replies are new. Archived, so no inbox changes.
+    Script::new("personal", "Return request: order #48213", 0.15, &[
+        Msg::text("me", "Hi Northlight team,\n\nI received order #48213 on 24 November: a mirrorless body, a 35 mm f/2 lens and two spare batteries. The shoot they were for has been cancelled, so I won't be using them. All three are new and still in their sealed boxes; only the shipping box has been opened.\n\nI know your policy is exchanges, but would you consider a refund (or store credit) for unopened items? I'm happy to pay return shipping.\n\nThanks,\nJordan"),
+        Msg::html("northlight", "<div dir=\"ltr\"><p>Thanks! We've received your request. We'll get back to you as soon as possible. Please do not reply to this email or send in a new ticket by email or social media. <b>Starting another ticket or messaging us on social media will move you to the end of the line, because all emails are answered in the order they are received.</b></p><p>We'll be happy to help you very soon! Cheers!</p></div><div>On {when:0}, Jordan Ellis &lt;<a href=\"mailto:{me}\">{me}</a>&gt; wrote:</div><blockquote style=\"margin:0 0 0 .8ex;border-left:1px solid #ccc;padding-left:1ex\">Hi Northlight team,<br><br>I received order #48213 on 24 November: a mirrorless body, a 35 mm f/2 lens and two spare batteries. The shoot they were for has been cancelled, so I won't be using them. All three are new and still in their sealed boxes; only the shipping box has been opened.<br><br>I know your policy is exchanges, but would you consider a refund (or store credit) for unopened items? I'm happy to pay return shipping.<br><br>Thanks,<br>Jordan</blockquote>").auto(),
+        Msg::html("northlight", "<div dir=\"ltr\"><p>Hello Jordan,</p><p>I'm happy to take any unopened item as a return. Just send me a photo of the items showing them still sealed and I can approve the return for you. We look forward to your response!</p><p><a href=\"https://northlightcameras.example/help\" style=\"color:#e8590c\"><u>Contact Us &amp; FAQ</u></a><br><i>If you have any questions or if there is anything else we can do for you, please let us know by responding directly to this email. <b><u>Starting a new ticket will not share your information with the agent who responds</u></b>, <u>and will delay the resolution of your issue.</u></i></p><p><b>Thank you for your support,</b></p><p>Sam Okafor<br><b>Northlight Customer Service Agent</b></p></div><div>On {when:1}, Northlight Cameras Support &lt;<a href=\"mailto:support@northlightcameras.example\">support@northlightcameras.example</a>&gt; wrote:</div><blockquote style=\"margin:0 0 0 .8ex;border-left:1px solid #ccc;padding-left:1ex\"><p>Thanks! We've received your request. We'll get back to you as soon as possible. Please do not reply to this email or send in a new ticket by email or social media. <b>Starting another ticket or messaging us on social media will move you to the end of the line, because all emails are answered in the order they are received.</b></p><p>We'll be happy to help you very soon! Cheers!</p><div>On {when:0}, Jordan Ellis &lt;<a href=\"mailto:{me}\">{me}</a>&gt; wrote:</div><blockquote style=\"margin:0 0 0 .8ex;border-left:1px solid #ccc;padding-left:1ex\">Hi Northlight team,<br><br>I received order #48213 on 24 November: a mirrorless body, a 35 mm f/2 lens and two spare batteries. The shoot they were for has been cancelled, so I won't be using them. All three are new and still in their sealed boxes; only the shipping box has been opened.<br><br>I know your policy is exchanges, but would you consider a refund (or store credit) for unopened items? I'm happy to pay return shipping.<br><br>Thanks,<br>Jordan</blockquote></blockquote>").auto(),
+    ]).folder("archive").unread_last(2).own_quotes().late(&[0.01, 0.3]),
 ];

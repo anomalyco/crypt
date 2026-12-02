@@ -29,7 +29,7 @@ pub struct UserTheme {
     pub accent: Accent,
     light: BTreeMap<Token, Color>,
     dark: BTreeMap<Token, Color>,
-    /// The pairs under WCAG AA, as a line for Settings, if any.
+    /// File compatibility and contrast warnings, as one line for Settings.
     pub warning: Option<String>,
 }
 
@@ -194,7 +194,11 @@ fn load(folder: &Path) -> Loaded {
             Ok(f) => {
                 let colours = |m: &BTreeMap<Token, Colour>| m.iter().map(|(t, c)| (*t, colour(*c))).collect::<BTreeMap<_, _>>();
                 let mut theme = UserTheme { id, name: f.name, file, extends: f.extends, accent: f.accent, light: colours(&f.light), dark: colours(&f.dark), warning: None };
-                theme.warning = warning(&theme);
+                theme.warning = match (f.note, warning(&theme)) {
+                    (Some(note), Some(contrast)) => Some(format!("{note}; {contrast}")),
+                    (Some(note), None) => Some(note.to_owned()),
+                    (None, contrast) => contrast,
+                };
                 out.themes.push(theme);
             }
             Err(why) => out.problems.push((file, why)),

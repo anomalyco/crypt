@@ -526,6 +526,10 @@ pub enum Effect {
     ScrollReader(f32),
     /// Print the open conversation: a page for the system's browser and its print dialog.
     Print,
+    /// A new message to the Crypt team, prefilled (native::feedback).
+    SendFeedback,
+    /// A new GitHub issue, prefilled, in the browser (native::report_issue).
+    ReportIssue,
     /// Make match `.1` in formatted message `.0` the current one and bring it into view.
     RevealMatch(String, usize),
     /// Ask before unsubscribing from message `.0`'s list, saying how it will be done.
@@ -637,6 +641,8 @@ pub enum Event {
     SetMorningBrief(bool),
     /// Settings › Inbox › Conversations: turns or classic.
     SetReaderStyle(inbox_core::settings::ReaderStyle),
+    /// Settings › Appearance › Side pane: what the pane beside the list shows.
+    SetSidePane(inbox_core::settings::SidePane),
     /// Settings › Pictures: from Contacts (macOS asks once), from Gravatar.
     SetContactPictures(bool),
     SetGravatar(bool),
@@ -671,9 +677,14 @@ pub enum Event {
     SetAll(bool),
     SetScope(MailScope),
     ToggleCommands,
+    /// Settings' list (in the right pane); a second press closes it.
     OpenSettings,
-    /// Settings, at one section (its heading's key).
+    /// Settings, at one section (its heading's key): that section's dialog, opened straight away
+    /// (⌘K's "Settings: …", G ;), so Escape closes Settings rather than going back to the list.
     OpenSettingsAt(&'static str),
+    /// A section's dialog over Settings' list (`parts::settings::section_of`), or back to the list
+    /// (None; closes Settings when the dialog was opened straight away).
+    SettingsAt(Option<&'static str>),
     /// Check for new mail (⌘⇧N): every account, now.
     CheckMail,
     /// "Add Cc and Bcc" for the message being written.
@@ -963,6 +974,12 @@ pub enum Event {
     Files(browse::Act),
     /// The keyboard shortcuts sheet (?), opened or closed.
     ToggleShortcuts,
+    /// A message to the Crypt team with the build, the system and the log's summary
+    /// (Help › Send Feedback…, ⌘K).
+    SendFeedback,
+    /// A new GitHub issue with the same facts, in the browser (Help, ⌘K, Settings, a message
+    /// that couldn't be shown).
+    ReportIssue,
     /// A new message with the original attached, as Save Original… would save it.
     ForwardAttachment,
     /// Open the list's unsubscribe page in the browser rather than have OpenCode finish it.
@@ -2495,6 +2512,10 @@ pub struct Mail {
     route: Route,
     selection: Selection,
     overlay: Overlay,
+    /// Settings' dialog over its list, by section (None: the list), and whether it was opened
+    /// straight away rather than from the list.
+    settings_at: Option<&'static str>,
+    settings_direct: bool,
     notice: Notice,
     reply: Reply,
     expanded: Vec<String>,
@@ -2659,6 +2680,8 @@ pub struct Mail {
     preview_rests_at: Option<f64>,
     /// The default layout collects bundled mail into rows in its inbox (off by default).
     bundles: bool,
+    /// Scenes only: how the demo's accounts are said (`dress_accounts_for_scene`).
+    scene_dress: Vec<(String, String, Option<String>)>,
     finder: Option<Finder>,
     /// Searches the person opened a result from, newest first.
     recent: Vec<String>,
@@ -2935,6 +2958,8 @@ impl Mail {
             route: Route::default(),
             selection: Selection::Empty,
             overlay: Overlay::None,
+            settings_at: None,
+            settings_direct: false,
             notice: Notice::None,
             reply: Reply::Closed,
             expanded: Vec::new(),
@@ -3018,6 +3043,7 @@ impl Mail {
             nav_hidden: false,
             preview_rests_at: None,
             bundles: false,
+            scene_dress: Vec::new(),
             finder: None,
             recent: Vec::new(),
             bulk_when_held: None,
@@ -3973,6 +3999,24 @@ impl Mail {
     pub fn directory(&self) -> &Dir {
         &self.dir
     }
+    /// Scenes only: the demo's accounts said as a person's own (kind, made-up address, IMAP
+    /// server), so Settings' account rows can be looked at; the mail stays the demo's.
+    /// Kept through the directory's refreshes (each would put the demo's back).
+    pub(crate) fn dress_accounts_for_scene(&mut self, dress: &[(&str, &str, Option<&str>)]) {
+        self.scene_dress = dress.iter().map(|(k, a, s)| ((*k).to_owned(), (*a).to_owned(), s.map(str::to_owned))).collect();
+        self.dress_dir();
+    }
+    fn dress_dir(&mut self) {
+        if self.scene_dress.is_empty() {
+            return;
+        }
+        for (a, (kind, address, server)) in self.dir.accounts.iter_mut().zip(&self.scene_dress) {
+            a.info.kind.clone_from(kind);
+            a.info.address = Some(address.clone());
+            a.server.clone_from(server);
+        }
+        self.revs.dir += 1;
+    }
     /// The last directory read failed.
     pub fn set_repair_now(&mut self, now: RepairNow) {
         if self.repair_now != now {
@@ -4012,6 +4056,15 @@ impl Mail {
     }
     pub fn overlay(&self) -> &Overlay {
         &self.overlay
+    }
+    /// Settings' dialog over its list (a section, `parts::settings::section_of`); None: the list.
+    pub fn settings_at(&self) -> Option<&'static str> {
+        self.settings_at
+    }
+    /// That dialog was opened straight away (⌘K, G ;): it shows without the list, and Escape
+    /// closes Settings.
+    pub fn settings_direct(&self) -> bool {
+        self.settings_direct
     }
     pub fn notice(&self) -> &Notice {
         &self.notice
@@ -4868,7 +4921,7 @@ impl Mail {
         let pages = self.reader.page.iter().chain(self.ahead.pages.iter());
         for p in pages {
             if let Some(m) = p.messages.iter().find(|m| m.header.id == id) {
-                if m.from_me || self.is_plain(id) {
+                if m.from_me || self.is_plain(id) || self.person_mail(&p.messages, m) {
                     return false;
                 }
                 let category = self.summary(&p.key).map(|s| s.facts.category.as_str()).unwrap_or("");
@@ -4876,6 +4929,13 @@ impl Mail {
             }
         }
         false
+    }
+
+    /// Whether message `id` in the reader or a page read ahead is a person's own words
+    /// (`person_mail`): its formatted body's unstyled text takes the primary text colour.
+    pub fn is_person(&self, id: &str) -> bool {
+        let mut pages = self.reader.page.iter().chain(self.ahead.pages.iter());
+        pages.find_map(|p| p.messages.iter().find(|m| m.header.id == id).map(|m| !self.is_plain(id) && self.person_mail(&p.messages, m))).unwrap_or(false)
     }
 
     /// The address message `id` in the reader came from, lower case.
@@ -4943,6 +5003,17 @@ impl Mail {
         let reach = self.dir.reach(account) == dir::Reach::Ok;
         let path = self.dir.account(account).map(|a| a.prefetch.path);
         reach && !matches!(path, Some(inbox_api::NetworkPath::Metered | inbox_api::NetworkPath::Constrained | inbox_api::NetworkPath::Offline))
+    }
+
+    /// Whether background read-ahead (including remote image prefetch around the cursor) is allowed
+    /// for `account`: demo accounts or reachable unmetered/unconstrained accounts.
+    pub fn is_unmetered(&self, account: &str) -> bool {
+        self.is_demo(account) || self.fetch_ahead(account)
+    }
+
+    /// Whether the person is actively stepping through conversations via held J/K keys.
+    pub fn is_stepping_keys(&self) -> bool {
+        self.stepping || self.reader.held_open
     }
 
     /// At launch, before the first list: the conversation the person left (open, or under the
@@ -5028,18 +5099,65 @@ impl Mail {
     pub fn run_shown(&self, first: &str) -> bool {
         self.runs.iter().any(|x| x == first)
     }
-    /// Whether the open conversation reads as turns (parts/thread/turns.rs): Settings ›
-    /// Conversations is Turns, it has two messages or more besides drafts, and every one is from a
-    /// person (no list, bulk or automated mail, nothing filed as a program's). Campaigns,
-    /// newsletters, notifications and single messages read as they always have.
-    pub fn turns(&self) -> bool {
-        if self.settings.reader != inbox_core::settings::ReaderStyle::Turns {
-            return false;
+    /// Who sent message `m`, as `machine` weighs a person's mail against a program's.
+    pub fn sent<'a>(&self, m: &'a ReaderMessage) -> machine::Sent<'a> {
+        machine::Sent {
+            me: m.from_me || m.header.from.address.as_deref().is_some_and(|a| self.own_account(a).is_some()),
+            address: m.header.from.address.as_deref(),
+            name: &m.header.from.name,
+            automated: m.header.automated,
+            unsubscribe: m.header.unsubscribe.is_some(),
         }
-        let Some(page) = self.reader.page.as_ref() else { return false };
-        let category = self.summary(&page.key).map(|s| s.facts.category.clone()).unwrap_or_default();
-        let msgs: Vec<&ReaderMessage> = page.messages.iter().filter(|m| !crate::parts::thread::is_draft(self, m)).collect();
-        msgs.len() >= 2 && msgs.iter().all(|m| m.header.automated.is_none() && !machine::automated(&category, m.header.from.address.as_deref()))
+    }
+    /// How the open conversation reads (`machine::reading`): as turns (parts/thread/turns.rs)
+    /// when Settings › Conversations is Turns and it has two messages or more besides drafts, and
+    /// the person wrote in it or everyone else in it writes as a person (support desks too);
+    /// campaigns, notifications and single messages as they always have. Debug builds (or
+    /// INBOX_DEBUG_READER) log the signal that decided it, once per conversation and verdict.
+    pub fn reading(&self) -> machine::Reading {
+        use std::hash::{Hash, Hasher};
+        let Some(page) = self.reader.page.as_ref() else { return machine::Reading::Single };
+        let turns = self.settings.reader == inbox_core::settings::ReaderStyle::Turns;
+        let category = self.summary(&page.key).map(|s| s.facts.category.as_str()).unwrap_or("");
+        // Weighed once per conversation as it stands (its messages, drafts, filing and the
+        // setting): the reader asks many times a frame.
+        let mut h = std::hash::DefaultHasher::new();
+        (&page.key, turns, category).hash(&mut h);
+        for m in &page.messages {
+            (&m.header.id, crate::parts::thread::is_draft(self, m)).hash(&mut h);
+        }
+        let sig = h.finish();
+        thread_local! {
+            static LAST: std::cell::Cell<Option<(u64, machine::Reading)>> = const { std::cell::Cell::new(None) };
+            static LOGS: bool = cfg!(debug_assertions) || std::env::var_os("INBOX_DEBUG_READER").is_some();
+        }
+        if let Some((s, verdict)) = LAST.get()
+            && s == sig
+        {
+            return verdict;
+        }
+        let (verdict, why) = if !turns {
+            (machine::Reading::Setting, "Settings › Conversations is Classic".to_owned())
+        } else {
+            let sent: Vec<machine::Sent> = page.messages.iter().filter(|m| !crate::parts::thread::is_draft(self, m)).map(|m| self.sent(m)).collect();
+            machine::reading(category, &sent)
+        };
+        LAST.set(Some((sig, verdict)));
+        if LOGS.with(|on| *on) {
+            eprintln!("inbox: reader: {} reads {}: {why}", key_str(&page.key), if verdict.turns() { "as turns" } else { "as it came" });
+        }
+        verdict
+    }
+    /// Whether the open conversation reads as turns (`reading`).
+    pub fn turns(&self) -> bool {
+        self.reading().turns()
+    }
+    /// A person's own words, not a program's, in a conversation on `page`: a support desk's, or
+    /// a person's in a conversation the person wrote in. The reader sets them as a person's
+    /// (never machine mail's smaller type), whatever the headers' verdict.
+    pub fn person_mail(&self, page: &[ReaderMessage], m: &ReaderMessage) -> bool {
+        let s = self.sent(m);
+        !s.me && (machine::desk(&s) || (machine::program(&s).is_none() && page.iter().any(|x| self.sent(x).me)))
     }
     /// Turns: whether a message shows as it came (O, "Show original").
     pub fn turn_original(&self, id: &str) -> bool {
@@ -6307,6 +6425,7 @@ impl Mail {
                             _ => None,
                         };
                         self.dir.replace(page);
+                        self.dress_dir();
                         self.revs.dir += 1;
                         // from:me and to:me in search are the person's own addresses (find.rs).
                         find::set_me(self.dir.accounts.iter().flat_map(|a| a.info.address.iter().cloned().chain(a.identities.iter().map(|i| i.address.clone()))).collect());
@@ -8147,8 +8266,10 @@ impl Mail {
     }
 
     fn bodies_needed(&self, page: &ReaderPage) -> Vec<String> {
+        // Turns: the messages shown as they came are drawn as the reader draws a message.
+        let turns = self.turns();
         (0..page.messages.len())
-            .filter(|&i| self.shows_in_full(page, i))
+            .filter(|&i| self.shows_in_full(page, i) || (turns && crate::parts::thread::turns::as_came(self, &page.messages[i])))
             .map(|i| &page.messages[i])
             .filter(|m| self.html_pending(m))
             .map(|m| m.header.id.clone())
@@ -8390,7 +8511,11 @@ impl Mail {
             return;
         }
         let items = self.cursor_items();
-        let Some(at) = self.reader.key.as_ref().and_then(|k| items.iter().position(|i| matches!(i, Item::Thread(t) if t == k))) else {
+        let cursor_key = match self.cursor() {
+            Some(Item::Thread(k)) => Some(k),
+            _ => None,
+        };
+        let Some(at) = self.reader.key.as_ref().or(cursor_key.as_ref()).and_then(|k| items.iter().position(|i| matches!(i, Item::Thread(t) if t == k))) else {
             self.ahead.order.clear();
             return;
         };
@@ -8423,16 +8548,20 @@ impl Mail {
     }
 
     /// HTML bodies of the conversations read ahead, nearest first, for the HTML worker to
-    /// prepare after the open conversation's.
-    pub fn html_ahead(&self) -> Vec<(String, Arc<Body>)> {
+    /// prepare after the open conversation's, along with whether remote images may be prefetched
+    /// (unmetered network only, never spam/suspicious, honoring auto-load and trusted senders).
+    pub fn html_ahead(&self, trusts: &dyn Fn(&str) -> bool) -> Vec<(String, Arc<Body>, bool)> {
         let n = std::env::var("INBOX_READ_AHEAD").ok().and_then(|v| v.parse().ok()).unwrap_or(HTML_AHEAD);
         let mut out = Vec::new();
         for key in self.ahead.order.iter().take(n) {
             let Some(page) = self.ahead.page(key) else { continue };
+            let unmetered = self.is_unmetered(&key.account);
             let ms: Vec<&ReaderMessage> = opens_in_full(page).collect();
             for m in ms.iter().rev().take(HTML_AHEAD_EACH) {
                 if let Some(Some(b)) = self.ahead.bodies.get(&m.header.id) {
-                    out.push((m.header.id.clone(), b.clone()));
+                    let trusted = m.header.from.address.as_deref().is_some_and(trusts);
+                    let prefetch_images = unmetered && self.wants_remote_images(key, m, trusted);
+                    out.push((m.header.id.clone(), b.clone(), prefetch_images));
                 }
             }
         }
@@ -9002,6 +9131,10 @@ impl Mail {
                 self.want_bodies();
                 self.look_changed(&mut fx);
             }
+            Event::SetSidePane(pane) => {
+                self.settings.side_pane = pane;
+                self.look_changed(&mut fx);
+            }
             Event::SetContactPictures(on) => {
                 self.settings.contact_pictures = on;
                 if on {
@@ -9489,12 +9622,43 @@ impl Mail {
                     self.revs.overlay += 1;
                 }
             }
-            Event::OpenSettings => self.set_overlay(Overlay::Settings),
-            // ⌘K's "Settings: Appearance" and the like: the sheet, scrolled to that section's
-            // heading (round 17).
+            // The list of settings; the gear (or ⌘,) again closes it.
+            Event::OpenSettings => {
+                if self.overlay == Overlay::Settings && self.settings_at.is_none() {
+                    self.set_overlay(Overlay::None);
+                } else {
+                    self.settings_at = None;
+                    self.settings_direct = false;
+                    self.set_overlay(Overlay::Settings);
+                    // The list takes the keys (J / K, Return) in the right pane too, where it isn't
+                    // a modal that would.
+                    fx.push(Effect::FocusKey("settings-list".to_owned()));
+                }
+            }
+            // ⌘K's "Settings: Appearance" and the like: that section's dialog, scrolled to the
+            // key asked for (round 17). Opened from the list, Escape goes back to it.
             Event::OpenSettingsAt(heading) => {
+                let open = self.overlay == Overlay::Settings;
+                self.settings_direct = if !open { true } else { self.settings_at.is_some() && self.settings_direct };
+                self.settings_at = Some(crate::parts::settings::section_of(heading));
                 self.set_overlay(Overlay::Settings);
                 fx.push(Effect::RevealKey(heading.to_owned(), 0.0));
+            }
+            Event::SettingsAt(at) => {
+                if self.overlay != Overlay::Settings {
+                    self.settings_direct = at.is_some();
+                    self.set_overlay(Overlay::Settings);
+                } else if self.settings_at.is_none() {
+                    self.settings_direct = false;
+                }
+                if at.is_none() && self.settings_direct {
+                    self.settings_at = None;
+                    self.settings_direct = false;
+                    self.set_overlay(Overlay::None);
+                } else {
+                    self.settings_at = at;
+                    self.revs.overlay += 1;
+                }
             }
             Event::CheckMail => fx.push(Effect::CheckMail),
             Event::ShowCc => fx.push(Effect::ShowCc),
@@ -9526,6 +9690,13 @@ impl Mail {
                 Overlay::Rule { .. } => self.rule_sheet_closes(&mut fx),
                 // The drawer waiting for the place picked in it: the keys go to that place's list.
                 Overlay::Switcher { .. } if self.drawer_until.is_some() => self.drawer_closes(&mut fx),
+                // Settings opens on its list next time.
+                Overlay::Settings => {
+                    self.settings_at = None;
+                    self.settings_direct = false;
+                    self.set_overlay(Overlay::None);
+                    fx.push(Effect::Focus(FocusTarget::List));
+                }
                 _ => self.set_overlay(Overlay::None),
             },
             Event::CommandQuery(text) => {
@@ -9685,10 +9856,15 @@ impl Mail {
                     self.reader.at = Some(id);
                 }
             }
-            // Turns: O shows the message the keys are on as it came, or back as its turn.
+            // Turns: O shows the message the keys are on as it came, or back as its turn; on an
+            // earlier turn folded above "New", it shows that turn.
             Event::ToggleAt if self.turns() => {
                 if let Some(id) = self.message_at().map(|m| m.header.id.clone()) {
-                    toggle(&mut self.turn_originals, id.clone());
+                    if crate::parts::thread::turns::folded(self, &id) {
+                        self.turn_more.push(id.clone());
+                    } else {
+                        toggle(&mut self.turn_originals, id.clone());
+                    }
                     self.revs.reader += 1;
                     self.want_bodies();
                     fx.push(Effect::FocusMessage(id));
@@ -10354,6 +10530,8 @@ impl Mail {
             }
             Event::Files(act) => fx = self.browse_step(act, now),
             Event::ToggleShortcuts => self.set_overlay(if self.overlay == Overlay::Shortcuts { Overlay::None } else { Overlay::Shortcuts }),
+            Event::SendFeedback => fx.push(Effect::SendFeedback),
+            Event::ReportIssue => fx.push(Effect::ReportIssue),
             Event::ForwardAttachment => fx.extend(crate::native::forward_attachment::step(self, now)),
         }
         fx
@@ -12837,6 +13015,7 @@ fn reveal_in_route(route: &mut Route, s: &Summary, view: &View) {
         category: category(&s.facts.category),
         team: s.facts.team,
         unread: s.facts.unread,
+        unread_tail: 1,
         starred: s.facts.starred,
         last_ms: s.facts.date,
         has_attachments: s.facts.attachment,

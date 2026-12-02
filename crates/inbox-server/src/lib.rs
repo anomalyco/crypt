@@ -2,6 +2,7 @@
 //! web UI, a phone) over loopback HTTP and WebSocket. Remote access goes through OpenTunnel.
 pub mod auth;
 pub mod connections;
+pub mod feedback;
 pub mod guard;
 pub mod http;
 pub mod hub;

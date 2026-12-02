@@ -1,6 +1,6 @@
 //! EXAMINE for reads; explicitly authorized fixture sessions may use targeted writes. A wire UID is meaningful only inside a folder generation.
 pub use inbox_api::provider::Tls;
-/// Round 13: how an account's servers behave (inboxctl provider-facts), read without changing anything.
+/// Round 13: how an account's servers behave (crypt provider-facts), read without changing anything.
 pub mod facts;
 mod mime;
 mod gmail;

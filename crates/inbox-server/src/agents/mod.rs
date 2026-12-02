@@ -1,12 +1,12 @@
 //! The person's own agents (OpenCode, Claude Code and the rest) on this Mac: an MCP server at
 //! `POST /mcp` on the loopback listener, for this computer's programs alone (the registration
-//! secret as a Bearer), and `inboxctl mcp`, which carries MCP over stdio to it. Everything goes
+//! secret as a Bearer), and `crypt mcp`, which carries MCP over stdio to it. Everything goes
 //! through the engine's own commands, as the app's do: a send through the hold and the send
 //! check, an action through undo.
 //!
 //! What a client may do is its tier (`Tier`): reading and organizing are always open; sending, and
 //! changing the setup (accounts, other Macs, remote access), stay off for each client until the
-//! person allows them in Settings › Agents, or with `inboxctl agents allow` on this Mac. No MCP
+//! person allows them in Settings › Agents, or with `crypt agents allow` on this Mac. No MCP
 //! client can allow itself: the routes that change it aren't tools. No tool answers a secret.
 //!
 //! Several Macs: each Mac's agents are its own (its clients and what each may do are in its
