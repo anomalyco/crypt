@@ -13,7 +13,8 @@
 - Linux arm64 (Debian / Ubuntu .deb): https://anoma.ly/release/crypt/desktop/dev/linux-arm64-deb
 - Linux install script (run with `CRYPT_CHANNEL=dev bash install-crypt.sh`): https://anoma.ly/release/crypt/desktop/dev/linux-install
 
-## Legal
+## Links
 
+- GitHub: https://github.com/anomalyco/crypt
 - Privacy: https://anoma.ly/crypt/privacy/
 - Terms: https://anoma.ly/crypt/terms/
