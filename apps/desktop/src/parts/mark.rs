@@ -272,12 +272,6 @@ pub fn provider_mark(k: &Kit, provider: Provider, size: f32) -> El {
     provider.art(k.dark).draw(k, provider.name(), size)
 }
 
-/// `mark` beside two or more lines of text, centred on the first (`line` points tall) rather
-/// than on them all.
-pub fn on_first_line(mark: El, size: f32, line: f32) -> El {
-    mark.self_start().mt(((line - size) / 2.0).round())
-}
-
 /// The account being added, its provider's logo, once Crypt knows who it's with.
 pub fn form_mark(k: &Kit, f: &crate::accounts::Form, size: f32) -> Option<El> {
     Provider::of_form(f).map(|p| provider_mark(k, p, size))

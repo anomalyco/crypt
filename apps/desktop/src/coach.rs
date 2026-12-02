@@ -25,11 +25,11 @@ impl Press {
         match self {
             Press::Down => "J",
             Press::Up => "K",
-            Press::Open => "Return",
+            Press::Open => if cfg!(target_os = "macos") { "Return" } else { "Enter" },
             Press::Back => "Esc",
             Press::Done => "E",
             Press::Undo => "Z",
-            Press::Commands => "⌘K",
+            Press::Commands => if cfg!(target_os = "macos") { "⌘K" } else { "Ctrl+K" },
         }
     }
 

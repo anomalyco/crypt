@@ -55,8 +55,8 @@ impl Worker {
     ///   reason the app can say (Account.client_adoption), and the next start tries again;
     /// - the account's own sign-in (its token item) and the file are never changed or removed.
     ///
-    /// The app runs it at start (automatic sync on); `inboxctl account adopt` runs it on demand.
-    /// Never with sync off (inboxctl's other commands, check-migration): no keychain there.
+    /// The app runs it at start (automatic sync on); `crypt account adopt` runs it on demand.
+    /// Never with sync off (crypt's other commands, check-migration): no keychain there.
     pub(super) fn adopt_file_clients(&mut self) {
         let Ok(accounts) = self.store.google_accounts() else { return };
         // The client this build carries is no file: nothing to adopt.

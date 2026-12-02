@@ -58,7 +58,7 @@ pub struct ProviderFailure {
 impl ProviderFailure {
     pub fn sentence(&self) -> &'static str {
         if self.reason == "noSecretService" {
-            return "No Secret Service is available; run inboxctl --profile PATH credentials file on the server to store passwords in private files.";
+            return "No Secret Service is available; run crypt --profile PATH credentials file on the server to store passwords in private files.";
         }
         match self.kind {
             FailureKind::RateLimited => "The provider asked Crypt to slow down.",

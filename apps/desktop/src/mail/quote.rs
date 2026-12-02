@@ -812,6 +812,19 @@ fn quote_mark(lower: &str) -> Option<(usize, bool)> {
     {
         consider(start, true);
     }
+    // A help desk's reply (and other web mailers'): a plain blockquote straight under an
+    // "On …, X wrote:" line, with no mark of its own. The first such blockquote.
+    let mut from = 0;
+    for _ in 0..8 {
+        let Some(at) = lower[from..].find("<blockquote").map(|i| from + i) else { break };
+        let head = &lower[lower.floor_char_boundary(at.saturating_sub(400))..at];
+        let said = visible_text(head);
+        if WROTE.iter().any(|w| said.trim_end().ends_with(w)) {
+            consider(at, false);
+            break;
+        }
+        from = at + 11;
+    }
     best
 }
 

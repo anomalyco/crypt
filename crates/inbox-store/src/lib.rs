@@ -220,7 +220,7 @@ pub const TABLES: &[(&str, TableKind)] = {
 };
 /// Tables older versions made that this build drops when it opens their profile (all derived):
 /// round 2's search index (entry_fts and its shadows) and the search index's text copy before it
-/// kept none (mail_fts_content). `inboxctl schema` names them with rows=gone, so a migration
+/// kept none (mail_fts_content). `crypt schema` names them with rows=gone, so a migration
 /// check can tell them from unknown tables.
 pub const RETIRED: &[&str] = &["entry_fts", "entry_fts_data", "entry_fts_idx", "entry_fts_content", "entry_fts_docsize", "entry_fts_config", "mail_fts_content"];
 /// A table's kind: listed, or an FTS shadow of a listed one, else None (unknown).
@@ -445,9 +445,9 @@ pub fn private_folder(dir: &Path) -> std::io::Result<()> {
     #[cfg(not(any(unix, target_os = "windows")))]
     fs::create_dir_all(dir)
 }
-/// Hold the profile's owner lock without opening its database (round 11: inboxctl
+/// Hold the profile's owner lock without opening its database (round 11: crypt
 /// keychain-orphans --remove, while nothing else may have the profile open). Busy when the app
-/// or another inboxctl has it.
+/// or another crypt has it.
 pub fn hold_owner(dir: &Path) -> Result<File> {
     owner(dir)
 }

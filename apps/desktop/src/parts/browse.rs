@@ -1,7 +1,9 @@
 //! The attachment browser's view (mail/browse.rs has its state): the files as tiles in the
 //! list's place, newest first under month headings, each with its picture or its kind's glyph,
 //! its name, and who sent it when; the band's title; and the right column's line for a person's
-//! files.
+//! files. Tiles in the reader's attachment-tile style (Superhuman's): the chip's fill at radius 4,
+//! the picture over a bar at the foot with the name, the kind and a download glyph; headings in
+//! the list's, all on the list's text edges.
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -9,7 +11,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use inbox_api::FileHit;
-use rune::{El, GrowthSpec, ScrollSpec, Tx, col, el, icon, row, text};
+use rune::{El, GrowthSpec, Icon, ScrollSpec, Tx, col, el, icon, row, text};
 use rune_kit::Kit;
 
 use crate::app::App;
@@ -25,10 +27,23 @@ pub const GRID_KEY: &str = "files-grid";
 /// The virtual rows' element (headings and rows of tiles).
 pub const ROWS_KEY: &str = "files-rows";
 
-/// A tile's least width, the room between tiles, and a tile's own padding.
+/// A tile's least width, the room between tiles, and its foot bar's padding.
 const TILE_MIN: f32 = 176.0;
 const GAP: f32 = 8.0;
-const PAD: f32 = 8.0;
+const PAD: f32 = 10.0;
+/// The foot bar: 8 over and under its two 12/16 lines.
+const BAR_PAD: f32 = 8.0;
+/// A heading over a month's tiles: the list's day heading (spec §1.2), 22 over its 16 pt line,
+/// 10 under.
+const HEADING_TOP: f32 = 22.0;
+const HEADING_BOTTOM: f32 = 10.0;
+
+/// A download's glyph: an arrow down to a line (Crypt's own).
+static DOWNLOAD: Icon = Icon {
+    name: "inbox-download",
+    view: 16.0,
+    body: r#"<path d="M8 2.5V10M4.75 6.75L8 10L11.25 6.75M3 13.25H13" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
 /// What the right column's rows' fills reach past its text (as aside.rs).
 const REACH: f32 = 10.0;
 
@@ -102,11 +117,11 @@ thread_local! {
     static POINTER: Cell<Option<[f32; 2]>> = const { Cell::new(None) };
 }
 
-/// The grid's width as last laid out (the list's before its first layout), less the frame's
+/// The grid's width as last laid out (the list's before its first layout), less the list's text
 /// edges either side.
 fn inner_width() -> f32 {
     let width = rune::memo::layout_size(GRID_KEY).map_or(f::width(), |[w, _]| w);
-    (width - 2.0 * f::inset()).max(TILE_MIN)
+    (width - f::text_x() - f::end()).max(TILE_MIN)
 }
 
 /// How many tiles a row holds, and how wide each is.
@@ -117,10 +132,17 @@ fn measure() -> (usize, f32) {
     (cols, w)
 }
 
-/// A tile's height at width `w`: its padding, the picture's box, and two lines under it.
+/// A tile's height at width `w`: the picture's box, and the foot bar's two lines under it.
 fn tile_height(w: f32) -> f32 {
-    let pic = (w - 2.0 * PAD) * 0.75;
-    PAD + pic + 8.0 + 19.0 + 17.0 + PAD
+    (w * PICTURE).round() + bar_height()
+}
+
+/// The picture's box: the tile's width, this much of it tall.
+const PICTURE: f32 = 0.625;
+
+/// The foot bar's height: its padding and two 12/16 lines.
+fn bar_height() -> f32 {
+    2.0 * BAR_PAD + 2.0 * ty::UI.line_height
 }
 
 /// The browser in the list's place: an absolute layer over the list on the page's colour.
@@ -162,7 +184,7 @@ pub fn layer(s: &App, k: &Kit) -> El {
     let kit = k.clone();
     let (keys, built, seen) = (model.clone(), model.clone(), model.clone());
     // The list's days have 22 pt over them, a touch less compact and more roomy.
-    let top = 22.0 + match mail.view().density {
+    let top = HEADING_TOP + match mail.view().density {
         inbox_core::Density::Compact => -4.0,
         inbox_core::Density::Default => 0.0,
         inbox_core::Density::Roomy => 4.0,
@@ -176,7 +198,7 @@ pub fn layer(s: &App, k: &Kit) -> El {
             tile_height(tile_w) + GAP,
             move |_s: &App, n| Cow::Owned(keys.rows.get(n).map(|(key, _)| key.clone()).unwrap_or_default()),
             move |s: &App, n| match built.rows.get(n) {
-                Some((key, Line::Heading { label, first })) => heading(&kit, key, label, if *first { 2.0 } else { top }),
+                Some((key, Line::Heading { label, first })) => heading(&kit, key, label, if *first { 6.0 } else { top }),
                 Some((key, Line::Tiles(r))) => tiles_row(&kit, &s.mail, key, r.clone(), tile_w),
                 None => col(),
             },
@@ -214,18 +236,20 @@ pub fn layer(s: &App, k: &Kit) -> El {
     frame.child(k.scroll_bar(grid))
 }
 
-/// A month's heading in the list's own heading type, on the tiles' left edge (their pictures').
+/// A month's heading in the list's own heading type (12/16 at 600, the quiet tone), on the rows'
+/// text edge where the tiles start.
 fn heading(k: &Kit, key: &str, label: &str, top: f32) -> El {
     let i = theme::ink(k.dark);
-    let words = row().h(28.0).pl(f::inset() + PAD).items_end().pb(6.0).role("heading").label(label.to_owned()).child(text(label.to_owned()).font(theme::weight(ty::HEADING, 450.0)).color(i.muted).a11y_hidden());
-    col().key(key.to_owned()).w_full().h(top + 28.0).pt(top).child(words)
+    let line = ty::HEADING.line_height;
+    let words = row().h(line).pl(f::text_x()).center_y().role("heading").label(label.to_owned()).child(text(label.to_owned()).font(ty::HEADING).color(i.faint).a11y_hidden());
+    col().key(key.to_owned()).w_full().h(top + line + HEADING_BOTTOM).pt(top).child(words)
 }
 
-/// A row of tiles, set in from the pane's edges as the list's rows' fills are.
+/// A row of tiles on the list's text edges.
 fn tiles_row(k: &Kit, mail: &Mail, key: &str, r: Range<usize>, w: f32) -> El {
     let Some(place) = mail.browse_place() else { return col().key(key.to_owned()) };
     let tiles = r.filter_map(|n| place.files.get(n).map(|hit| tile(k, mail, place, n, hit, w)));
-    row().key(key.to_owned()).w_full().px(f::inset()).pb(GAP).gap(GAP).items_start().children(tiles)
+    row().key(key.to_owned()).w_full().pl(f::text_x()).pr(f::end()).pb(GAP).gap(GAP).items_start().children(tiles)
 }
 
 /// Who sent a file: "Me", their name, or their address where they gave no name.
@@ -267,9 +291,9 @@ fn tile(k: &Kit, mail: &Mail, place: &Place, n: usize, hit: &FileHit, w: f32) ->
         Some(files::State::Failed { why, .. }) => (why.sentence().to_owned(), *why != files::Why::Offline),
         _ => (format!("{from} · {} · {size}", mail.clock().list_date(hit.date_ms)), false),
     };
-    // The picture's box: the tile's inner width, three quarters as tall.
-    let bw = (w - 2.0 * PAD).max(0.0);
-    let bh = (bw * 0.75).round();
+    // The picture's box: the tile's width, over its foot bar.
+    let bw = w.max(0.0);
+    let bh = (bw * PICTURE).round();
     let thumb = ready.as_ref().and_then(|(path, detected, bytes)| state.thumb(path, detected.as_deref().unwrap_or(&hit.mime), *bytes));
     let inside = match thumb {
         // Cropped to cover the box, centred.
@@ -277,31 +301,32 @@ fn tile(k: &Kit, mail: &Mail, place: &Place, n: usize, hit: &FileHit, w: f32) ->
             let s = (bw / pw).max(bh / ph);
             el().size((pw * s).round(), (ph * s).round()).pixels(&px)
         }
-        None => col().gap(6.0).items_center().child(icon(glyph, 24.0).color(i.faint)).child(text(word.clone()).font(ty::META).color(i.faint).truncate()),
+        None => icon(glyph, 24.0).color(i.name),
     };
-    let picture = el().size(bw, bh).radius(6.0).clip_rounded(6.0).fill(i.sidebar).border(1.0, i.edge).center().child(inside).a11y_hidden();
+    let picture = el().size(bw, bh).center().clip_rounded(0.0).child(inside).a11y_hidden();
+    // The foot bar: the name, then who sent it when (or how its download stands) and the kind,
+    // with the download glyph at its end. On the chip's fill only the 80 tone and up hold AA.
     let words = col()
-        .w_full()
-        .pt(8.0)
-        .child(text(name.clone()).font(ty::UI).color(i.text).truncate().w_full())
-        .child(text(meta).font(ty::META).color(if danger { k.c.danger.fg } else { i.faint }).truncate().w_full())
-        .a11y_hidden();
+        .grow(1.0)
+        .min_w(0.0)
+        .child(text(name.clone()).font(ty::UI_MEDIUM).color(i.text).truncate().w_full())
+        .child(text(format!("{word} · {meta}")).font(ty::UI).color(i.name).truncate().w_full());
+    // A failed download says why in the line; its glyph takes the danger colour (red words
+    // don't hold AA on the chip's fill, a glyph's 3:1 does).
+    let bar = row().w_full().h(bar_height()).px(PAD).gap(8.0).center_y().child(words).child(icon(&DOWNLOAD, 14.0).color(if danger { i.danger } else { i.name })).a11y_hidden();
     let label = format!("{name}, {word}, {size}, from {from}, {}, in {subject}", mail.clock().full_date(hit.date_ms));
     let rect = format!("{}/{}", hit.message, hit.part);
     let mut t = col()
         .key(tile_key(n))
         .w(w)
-        .px(PAD)
-        .py(PAD)
-        .radius(8.0)
+        .radius(theme::radius::CARD)
+        .clip_rounded(theme::radius::CARD)
+        .fill(i.chip)
         .role("option")
         .label(label)
         .help(format!("From {from} · {subject}"))
         .focus_selected(n == place.at)
         .position_in_set(n + 1, place.total.max(place.files.len()))
-        .hover(i.hover)
-        .press(i.pressed)
-        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
         .cursor(rune::Cursor::Pointer)
         // Where Quick Look zooms from.
         .on_layout_tx(move |_s: &mut App, r: [f32; 4], tx: &mut Tx| {
@@ -310,10 +335,11 @@ fn tile(k: &Kit, mail: &Mail, place: &Place, n: usize, hit: &FileHit, w: f32) ->
         })
         .on_press_tx(move |s: &mut App, tx: &mut Tx| s.send(Event::Files(Act::OpenAt(n)), tx))
         .child(picture)
-        .child(words);
-    // The cursor's tile has the row cursor's fill, its one sign.
+        .child(bar);
+    // The cursor's tile: a 2 pt ring in the cursor's `bar` colour round it, its one sign (a ring,
+    // not an edge bar).
     if n == place.at {
-        t = t.fill(i.selected);
+        t = t.border(2.0, i.bar);
     }
     // The pointer moves the cursor as a key does; only a move's new point counts, so a tile
     // that slides under a still pointer doesn't take it. Not under a finger, which has no hover.
@@ -341,15 +367,13 @@ fn quiet_button(k: &Kit, key: &str, words: &str, event: Event) -> El {
             .key(key.to_owned())
             .role("button")
             .label(words.to_owned())
-            .h(28.0)
-            .px(8.0)
+            .h(24.0)
             .center_y()
-            .radius(7.0)
+            .radius(theme::radius::ROW)
             .focusable(true)
             .focus_ring(2.0, 1.0, i.accent)
-            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
             .cursor(rune::Cursor::Pointer)
-            .child(text(words.to_owned()).font(ty::UI_MEDIUM).color(i.text).a11y_hidden())
+            .child(text(words.to_owned()).font(ty::UI_MEDIUM).color(i.link).a11y_hidden())
             .on_press_tx(move |s: &mut App, tx: &mut Tx| s.send(event.clone(), tx)),
     )
 }
@@ -369,15 +393,16 @@ pub fn title(k: &Kit, mail: &Mail) -> El {
         let n = place.total.max(place.files.len());
         let words = count_words(n, place.capped);
         let spoken = format!("{words} {}", crate::words::plural(n, "file", "files"));
-        text(words.clone()).key("files-count").font(ty::META).color(i.faint).mt(2.0).role("status").label(spoken)
+        // As a tab's count: 12/24 a point lower, 5 after the name (spec §1.1).
+        text(words.clone()).key("files-count").font(ty::COUNT).color(i.faint).offset(0.0, 1.0).role("status").label(spoken)
     });
     row()
         .key("files-heading")
-        .gap(8.0)
+        .gap(5.0)
         .center_y()
         .min_w(0.0)
         .shrink()
-        .child(text(name.clone()).key("files-title").font(ty::TAB_ON).color(i.text).truncate().shrink().role("heading").label(name))
+        .child(text(name.clone()).key("files-title").font(ty::TAB_ON).color(i.strong).truncate().shrink().role("heading").label(name))
         .children(count)
 }
 
@@ -398,7 +423,7 @@ pub fn aside_line(k: &Kit, mail: &Mail) -> Option<El> {
         .px(REACH)
         .gap(12.0)
         .center_y()
-        .radius(8.0)
+        .radius(theme::radius::CARD)
         .focusable(true)
         .focus_ring(2.0, 0.0, i.accent)
         .hover(i.hover)

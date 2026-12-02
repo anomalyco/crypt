@@ -3,7 +3,14 @@
 // its headless tooling prints.
 #![cfg_attr(all(windows, not(feature = "lab")), windows_subsystem = "windows")]
 
+#[cfg(target_os = "linux")]
+mod appimage_prompt;
+
 fn main() {
+    #[cfg(target_os = "linux")]
+    if std::env::args_os().skip(1).eq([std::ffi::OsStr::new("--ask-desktop-integration")]) {
+        return appimage_prompt::ask();
+    }
     // A GUI program has no console of its own: a run from a terminal that prints and exits
     // (--version, --help, an option it refuses) writes to that terminal. A plain launch, a link
     // and `--serve` never attach, so closing the terminal can't end them.

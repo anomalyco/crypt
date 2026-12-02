@@ -526,7 +526,8 @@ fn items(s: &App) -> (Vec<Item>, Vec<MailScope>) {
     out.push(Item::new(Menu("View"), "command-menu", w::title(COMMAND_MENU_WORDS, true), command_menu).key("mod+k").on(free));
     out.push(Item::separator(Menu("View")));
     out.push(keyed(SIDEBAR));
-    out.push(Item::new(Menu("View"), "bundles", "Bundles", toggle_bundles).checked(s.mail.bundles()).on(!sheet && s.mail.plain()));
+    // Settings › Inbox › Layout's One list (the bundles setting), ticked while on.
+    out.push(Item::new(Menu("View"), "bundles", "Inbox as One List", toggle_bundles).checked(s.mail.bundles()).on(!sheet && s.mail.plain()));
     out.push(Item::separator(Menu("View")));
     // AppKit adds this itself only to a View menu that exists as the app launches.
     let full = if full_screen(s) { "Exit Full Screen" } else { "Enter Full Screen" };
@@ -558,6 +559,9 @@ fn items(s: &App) -> (Vec<Item>, Vec<MailScope>) {
         out.push(Item::new(Menu("Mailbox"), format!("place-{}", places.len()), title, GO_PLACE[places.len()]).on(free && navigator).checked(checked));
         places.push(entry.scope);
     }
+    // Every file in the mail (the attachment browser, ⌘K's "Files"): the window has no button
+    // for it, so the menu bar is its other way in.
+    out.push(Item::new(Menu("Mailbox"), "files", "Files", files_item).on(free));
     out.push(Item::separator(Menu("Mailbox")));
     out.push(keyed(SWITCH));
     // The frame agent's Event::CheckMail, by its key (⇧⌘N), as the command menu runs it.
@@ -618,8 +622,8 @@ fn items(s: &App) -> (Vec<Item>, Vec<MailScope>) {
     // what's wrong or missing). AppKit adds its search field to a menu named Help.
     out.push(keyed(SHORTCUTS));
     out.push(Item::separator(Menu("Help")));
-    let feedback = if super::beta() { w::SEND_BETA_FEEDBACK } else { w::SEND_FEEDBACK };
-    out.push(Item::new(Menu("Help"), "send-feedback", w::title(feedback, true), send_feedback));
+    out.push(Item::new(Menu("Help"), "send-feedback", w::title(w::SEND_FEEDBACK, true), send_feedback));
+    out.push(Item::new(Menu("Help"), "report-issue", w::title(w::REPORT_ISSUE_ON_GITHUB, true), report_issue));
 
     // The Dock icon's menu.
     out.push(Item::new(Dock, "dock-new-message", "New Message", new_message_item).on(new_message));
@@ -631,6 +635,11 @@ fn items(s: &App) -> (Vec<Item>, Vec<MailScope>) {
 /// Sends an event to the mail, as a key or a click on the window would.
 fn mail(s: &mut App, tx: &mut Tx, event: Event) {
     s.send(event, tx);
+}
+
+/// Mailbox › Files: every file in the mail, as ⌘K's "Files" opens it.
+fn files_item(s: &mut App, tx: &mut Tx) {
+    mail(s, tx, Event::Files(crate::mail::browse::Act::All));
 }
 
 fn about(s: &mut App, _: &mut Tx) {
@@ -681,6 +690,15 @@ fn redo(s: &mut App, tx: &mut Tx) {
 /// When the engine couldn't keep the draft (a full disk), the person is asked first: keep
 /// writing (the next edit saves again), or quit without what was typed since the last save.
 pub(super) fn quit(s: &mut App, tx: &mut Tx) {
+    request_quit(s, tx, false);
+}
+
+#[cfg(windows)]
+pub(super) fn quit_with_service(s: &mut App, tx: &mut Tx) {
+    request_quit(s, tx, true);
+}
+
+fn request_quit(s: &mut App, tx: &mut Tx, stop_service: bool) {
     if !s.save_writing(Some(std::time::Duration::from_secs(1))) && !s.native.headless {
         // The system's alert: AppKit's on a Mac, the platform's elsewhere.
         #[cfg(target_os = "macos")]
@@ -702,6 +720,7 @@ pub(super) fn quit(s: &mut App, tx: &mut Tx) {
             return;
         }
     }
+    s.native.stop_service_on_quit = stop_service;
     tx.quit();
 }
 
@@ -730,13 +749,6 @@ fn text_smaller(s: &mut App, tx: &mut Tx) {
 
 fn text_actual(s: &mut App, tx: &mut Tx) {
     mail(s, tx, Event::SetTextSize(TextSize::Default));
-}
-
-/// "603d8f2" for a full commit, "603d8f2-dirty" for a build with changes.
-pub(super) fn short_commit(commit: &str) -> String {
-    let (hash, rest) = commit.split_once('-').unwrap_or((commit, ""));
-    let short: String = hash.chars().take(7).collect();
-    if rest.is_empty() { short } else { format!("{short}-{rest}") }
 }
 
 fn open_settings(s: &mut App, tx: &mut Tx) {
@@ -921,9 +933,14 @@ fn command_menu(s: &mut App, tx: &mut Tx) {
     }
 }
 
-/// Help › Send Beta Feedback….
+/// Help › Send Feedback….
 fn send_feedback(s: &mut App, tx: &mut Tx) {
     super::feedback(s, tx);
+}
+
+/// Help › Report an Issue on GitHub….
+fn report_issue(s: &mut App, tx: &mut Tx) {
+    super::report_issue(s, tx);
 }
 
 /// The command menu's item name (title case in the menu).

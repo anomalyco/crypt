@@ -36,7 +36,12 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     // Drops land on the drawer only where this frame's layout shows it.
     crate::parts::sidebar::begin_frame();
     let settings = mail.settings();
-    let dark = settings.appearance.dark(cx.system_dark());
+    let system_dark = cx.system_dark();
+    #[cfg(windows)]
+    let system_dark = s.native.system_dark.unwrap_or(system_dark);
+    let dark = settings.appearance.dark(system_dark);
+    #[cfg(target_os = "linux")]
+    sctk_adwaita::set_dark(dark);
     let look = theme::begin(cx, dark, &settings.theme, settings.accent, mail.clock());
     let k = theme::kit(look);
     cx.caption_color(k.c.text_base);
@@ -45,8 +50,10 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let zoom = settings.text_size.scale();
     cx.zoom(zoom);
     inbox_html_rune::set_touch(cx.touch_controls());
-    // Sender HTML is painted at the pixels the frame will show it at.
-    s.html.set_scale(cx.env().scale * zoom);
+    // Sender HTML and pre-elided list rows measure at the pixels the frame will show them at.
+    let scale = cx.env().scale * zoom;
+    s.html.set_scale(scale);
+    theme::frame::set_scale(scale);
     let (width, height) = cx.layout_with(ROOT, |r| (r[2].round(), r[3].round())).unwrap_or((1280.0, 820.0));
     let safe = cx.safe_area().map(|n| n / zoom);
     // With the keyboard up there's no home indicator under the page.
@@ -57,6 +64,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     theme::frame::set_caret(if cx.touch_controls() { cx.caret(crate::parts::compose::AREA_KEY).map(|r| r.map(|n| n / zoom)) } else { None });
     let width = width - safe[1] - safe[3];
     theme::frame::set_touch(cx.hover_none());
+    theme::frame::set_window(width);
     theme::frame::set_width(zen::arrange(s, width).main);
     // Full screen leaves no traffic lights over the content (Rune's inset is 0 then); a debug
     // build can draw it headless (INBOX_TEST_FULL_SCREEN).
@@ -80,12 +88,14 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     crate::parts::sidebar::mount::<App>(&k, mail, &s.accounts, zen::drawer_band(&k, mail, chrome), update, &mut layer);
     // With no account the add steps are the page itself (places::welcome), not a sheet over it.
     if !(matches!(mail.overlay(), crate::mail::Overlay::AddAccount { .. }) && mail.directory().none()) {
-        settings::settings_dialog::<App>(&k, mail, &s.accounts, &crate::host::Host::mac(s), &s.composer, &s.remote, &s.servers, chrome.width, chrome.height, &mut layer, &s.agents);
+        // Settings' list is the right pane's (aside::body); without one, its own pane.
+        let side = zen::arrange(s, chrome.width).side;
+        settings::settings_dialog::<App>(&k, mail, &s.accounts, &crate::host::Host::mac(s), &s.composer, &s.remote, &s.servers, chrome.width, chrome.height, side, &mut layer, &s.agents);
     }
     settings::delete_label_dialog::<App>(&k, mail, chrome.height, &mut layer);
     // Quick Look where the system has no panel (preview.rs).
     layer.extend(crate::parts::preview::layer(s, &k));
-    crate::parts::shortcuts::sheet::<App>(&k, mail, chrome.height, &mut layer);
+    crate::parts::shortcuts::sheet::<App>(&k, mail, &s.query, &mut layer);
     // A notice centres in the pane it's about, not across the rule between them (appearance
     // 62): a draft's or a sent message's over the conversation, the rest over the list.
     // Rows being dragged: their badge follows the pointer, over everything.

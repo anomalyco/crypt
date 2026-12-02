@@ -1,4 +1,4 @@
-//! inboxctl first-launch-plan (round 10): what the next start of this build does to a profile,
+//! crypt first-launch-plan (round 10): what the next start of this build does to a profile,
 //! printed without writing anything to it and without touching the keychain. The only file
 //! read besides the database is each Google account's configuration file (its client ID line;
 //! the secret is never printed). Safe on the real profile while the app is closed or open.
@@ -101,6 +101,6 @@ pub fn print(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     } else {
         println!("unfinished sign-ins: removes keychain service={SERVICE} accounts={} (prompts off; one that won't go is kept)", p.pending.join(","));
     }
-    println!("sync, as before: each account's sign-in item is read at its first refresh with prompts allowed; an item an older build or inboxctl made may ask once (Always Allow)");
+    println!("sync, as before: each account's sign-in item is read at its first refresh with prompts allowed; an item an older build or crypt made may ask once (Always Allow)");
     Ok(())
 }

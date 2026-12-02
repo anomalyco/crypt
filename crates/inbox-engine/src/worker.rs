@@ -695,7 +695,7 @@ pub(super) fn run(
     let copy=if o.this_is_the_profile{None}else{inbox_store::plan::copy_of(&o.profile)};
     if copy.is_some(){secrets::lower_policy(secrets::Policy::None);}
     *crate::api::PROFILE_COPY.lock().unwrap_or_else(|p|p.into_inner())=copy.clone();
-    // Which build opened it, for `inboxctl first-launch-plan` (round 10); a copy keeps the
+    // Which build opened it, for `crypt first-launch-plan` (round 10); a copy keeps the
     // profile's record.
     if copy.is_none(){let exe=std::env::current_exe().unwrap_or_default();let bundled=exe.to_string_lossy().contains(".app/Contents/");
      let by=format!("version={} build={} bundled={bundled} exe={}",env!("CARGO_PKG_VERSION"),if cfg!(debug_assertions){"debug"}else{"release"},exe.file_name().map(|n|n.to_string_lossy().into_owned()).unwrap_or_default());
@@ -708,7 +708,7 @@ attach::clean_partial(&o.profile);
     // Round 12: every keychain item written from now on names this profile.
     if let Ok(Some(id))=store.profile_id(){secrets::set_profile_tag(&id);}
     // Sign-ins that never finished leave an item each: removed here, by the app (automatic sync
-    // on) or a test profile, never by inboxctl on a real one (round 10: no keychain there).
+    // on) or a test profile, never by crypt on a real one (round 10: no keychain there).
     // Best effort and without prompts: an item that won't go is kept for the next start, and
     // the start goes on (it used to fail the start).
     if (o.automatic_sync||fixture)&&secrets::policy()!=secrets::Policy::None{
@@ -720,6 +720,13 @@ attach::clean_partial(&o.profile);
     // Round 12: the items this profile's tables name, written before items named their
     // profile, are tagged now (the app only, a real profile, prompts off).
     if o.automatic_sync&&!fixture&&let Ok((named,_))=inbox_store::plan::credential_handles(&o.profile){for h in named{secrets::tag(&h,true);}}
+    }
+    #[cfg(target_os = "linux")]
+    if o.automatic_sync && !fixture && secrets::policy() == secrets::Policy::Write {
+        // A locked or absent keyring never blocks opening the mail profile.
+        if label_keyring_accounts(&store).is_err() {
+            crate::log::note("keyring labels kept", "will retry on a later start");
+        }
     }
     store.init_local_journal()?;
     let(push,incoming)=mpsc::channel(4);let mut w=Worker{link:Default::default(),server_searches:0,delivery_diagnostic:o.delivery_diagnostic,out_tx:outgoing.clone(),sending:Default::default(),sendoffs:Default::default(),send_setup:Default::default(),scanning:Default::default(),compacted:false,last_command:Instant::now(),transfers:transfers.clone(),fetching:Default::default(),checks:checks.clone(),sign_in:sign_in.clone(),google_port:Default::default(),google_generation:tokio::sync::watch::channel(0).0,check_steps:Default::default(),step_id:1<<63,snippets:Default::default(),repairs:Default::default(),cleaning:Default::default(),idlers:Default::default(),foreground:false,prepared:Default::default(),diagnostics:o.http_diagnostics,demo:o.demo,#[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]monitor:None,#[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]native_network:o.automatic_sync&&o.network_path==NetworkPath::Unknown&&(!fixture||inbox_source::lab_var_os!("INBOX_TEST_NATIVE_PATH").is_some_and(|v|v=="1")),path:o.network_path,real_path:o.network_path,anyway:false,open_request:None,opened:None,scopes:Default::default(),in_view:Default::default(),skips:Default::default(),down:Default::default(),heads:Default::default(),flows:Default::default(),google_clients:Default::default(),meta:Arc::new(read::Meta::default()),open:opencode::Open::load(&store),store,dir:o.profile.clone(),fixture,clock,poll:o.poll_interval.clamp(Duration::from_millis(100),Duration::from_secs(3600)),
@@ -735,10 +742,10 @@ attach::clean_partial(&o.profile);
         w.meta.states.write().unwrap_or_else(|p|p.into_inner()).insert(c.name,SyncState::SignInNeeded);
     }}
     // Accounts on a configuration file get a named client made from it (round 9), by the app
-    // only (round 10: inboxctl runs it with `account adopt`).
+    // only (round 10: crypt runs it with `account adopt`).
     if w.auto{w.adopt_file_clients();}
     // Clients added before round 9 get their whole ID from the credential store: the app's
-    // start only (round 11: inboxctl's read-only commands make no credential-store call).
+    // start only (round 11: crypt's read-only commands make no credential-store call).
     if w.auto{w.fill_client_ids();}
     for c in w.store.google_accounts()?{
        w.track(c.id.clone());let delay=c.not_before.saturating_sub(google::now_s());
@@ -2178,6 +2185,13 @@ impl Worker {
             }
             Command::Remove(a) => {
                 let key = self.account_id(&a)?;
+                // Images are keyed by URL, not account. Purge before deleting the account
+                // or its credentials so a filesystem failure leaves the removal retryable.
+                match std::fs::remove_dir_all(self.dir.join(inbox_api::IMAGE_CACHE_DIR)) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => return Err(Fault::Storage),
+                }
                 self.cancel_account_reads(&key);
                 if let Some(j) = self.idlers.remove(&key) {
                     j.abort();
@@ -2463,10 +2477,14 @@ impl Worker {
                     };
                     let inv = match r {
                         Ok(Some(inv)) => {
+                            self.snooze_undone(&jobs, Some(inv));
                             self.schedule_mail(&a)?;
                             Some(inv)
                         }
-                        Ok(None) => self.store.undo_recorded(o, now, None)?,
+                        Ok(None) => {
+                            self.snooze_undone(&jobs, None);
+                            self.store.undo_recorded(o, now, None)?
+                        }
                         Err((e, reason)) => {
                             first_err.get_or_insert(e);
                             self.store.undo_recorded(o, now, Some(reason))?
@@ -2492,6 +2510,7 @@ impl Worker {
                 let inv = self
                     .store
                     .undo_mail(op, jiff::Timestamp::now().as_millisecond())?;
+                self.snooze_undone(&jobs, inv);
                 self.changed(
                     vec![jobs[0].a.clone()],
                     vec![Key::new(&jobs[0].a, &jobs[0].thread)],
@@ -2859,7 +2878,7 @@ impl Worker {
             imap_public: public,
             smtp_public: false,
         };
-        let vault = secrets::open(&self.dir, &c.credential, &c.host, self.fixture, c.file)
+        let vault = secrets::open_account(&self.dir, &c.credential, &c.host, self.fixture, c.file, d.identity.endpoint.as_deref().unwrap_or(&c.user))
             .map_err(secrets::account_fault)?;
         self.store.reserve_credential(&c)?;
         if vault.put(&i.password).is_err() {
@@ -4475,6 +4494,20 @@ async fn connect(
     } else {
         Imap::connect(&config, &pw, known).await?
     })
+}
+
+#[cfg(target_os = "linux")]
+fn label_keyring_accounts(store: &Store) -> secrets::Result<()> {
+    let mut labels = Vec::new();
+    for c in store.imap_accounts()? {
+        let address = store.identity(&c.name).map(|(_, address)| address).unwrap_or(c.user);
+        if let Some(handle) = store.smtp(&c.name)?.and_then(|smtp| smtp.credential) {
+            labels.push((handle, address.clone()));
+        }
+        labels.push((c.credential, address));
+    }
+    labels.extend(store.google_accounts()?.into_iter().map(|c| (c.credential, c.email)));
+    secrets::label_accounts(&labels)
 }
 
 /// What Discover knows without the network (a known provider, or nothing).

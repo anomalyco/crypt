@@ -243,10 +243,10 @@ pub enum Command {
         paste: bool,
     },
     /// Round 10: adopt every configuration file's client now, as the app's start does
-    /// (inboxctl account adopt). Answers Configured at once; each account's
+    /// (crypt account adopt). Answers Configured at once; each account's
     /// `client_adoption` then says how it went (None once done).
     AdoptClients,
-    /// Round 12: an identities check's result for one address (inboxctl delivery-check):
+    /// Round 12: an identities check's result for one address (crypt delivery-check):
     /// passed, or what differed (no message content). Answers Configured.
     NoteIdentityCheck { account: String, address: String, passed: bool, why: Option<String> },
     /// Round 12: Gmail's send-as list read now (as a sync does when it is 15 minutes old).
@@ -269,7 +269,7 @@ pub enum Command {
     /// Round 13: check the account against the provider's own counts now (its Inbox).
     /// Answers StepChecked; refused (Stale) while changes are still to reach the provider.
     CheckStep { account: String },
-    /// Round 13 tooling (inboxctl provider-facts): how an IMAP or Microsoft account's servers
+    /// Round 13 tooling (crypt provider-facts): how an IMAP or Microsoft account's servers
     /// behave, read without changing anything: capabilities, folders and their attributes,
     /// APPENDLIMIT, MOVE and UIDPLUS on a UID that doesn't exist, the exact words of a refused
     /// sign-in (one wrong attempt each, IMAP and SMTP), the token endpoint's refusal codes

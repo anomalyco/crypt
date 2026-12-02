@@ -65,7 +65,6 @@ pub enum Token {
     Tray,
     Avatar,
     AvatarText,
-    TurnTint,
     Track,
     Chosen,
     ChosenEdge,
@@ -75,7 +74,7 @@ pub enum Token {
 }
 
 impl Token {
-    pub const ALL: [Token; 27] = [
+    pub const ALL: [Token; 26] = [
         Token::Page,
         Token::Sidebar,
         Token::Raised,
@@ -96,7 +95,6 @@ impl Token {
         Token::Tray,
         Token::Avatar,
         Token::AvatarText,
-        Token::TurnTint,
         Token::Track,
         Token::Chosen,
         Token::ChosenEdge,
@@ -128,7 +126,6 @@ impl Token {
             Token::Tray => "tray",
             Token::Avatar => "avatar",
             Token::AvatarText => "avatar_text",
-            Token::TurnTint => "turn_tint",
             Token::Track => "track",
             Token::Chosen => "chosen",
             Token::ChosenEdge => "chosen_edge",
@@ -161,7 +158,6 @@ impl Token {
             Token::Tray => "An open bundle's tray.",
             Token::Avatar => "Initials avatars (including conversation turns) and bundle marks.",
             Token::AvatarText => "Their letters.",
-            Token::TurnTint => "The fill behind your own conversation turns. Defaults to a translucent shade of your hue.",
             Token::Track => "A segmented control's track.",
             Token::Chosen => "Its chosen segment.",
             Token::ChosenEdge => "The chosen segment's edge.",
@@ -248,6 +244,8 @@ pub struct Raw {
 /// A checked theme file.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ThemeFile {
+    /// A compatibility note for a file written against an older token set.
+    pub note: Option<&'static str>,
     pub name: String,
     pub extends: Theme,
     /// The accent it comes with (the built-in's unless named).
@@ -284,7 +282,7 @@ pub fn check(raw: Raw) -> Result<ThemeFile, String> {
         }
         Ok(out)
     };
-    Ok(ThemeFile { name, extends, accent, light: tokens("light", raw.light)?, dark: tokens("dark", raw.dark)? })
+    Ok(ThemeFile { note: None, name, extends, accent, light: tokens("light", raw.light)?, dark: tokens("dark", raw.dark)? })
 }
 
 /// Reads a file's text: comments out, JSON parsed by `json` (which reports line and column), then
@@ -293,7 +291,19 @@ pub fn read(text: &str, json: impl FnOnce(&str) -> Result<Raw, String>) -> Resul
     if text.len() as u64 > FILE_LIMIT {
         return Err(format!("larger than {} KB.", FILE_LIMIT / 1024));
     }
-    check(json(&strip_comments(text))?)
+    let mut raw = json(&strip_comments(text))?;
+    // New themes are checked strictly. An installed theme may still name a retired token.
+    let mut retired = false;
+    for mode in [&mut raw.light, &mut raw.dark] {
+        mode.retain(|key, _| {
+            let keep = key.trim() != "turn_tint";
+            retired |= !keep;
+            keep
+        });
+    }
+    let mut theme = check(raw)?;
+    theme.note = retired.then_some("turn_tint: unknown token, ignored");
+    Ok(theme)
 }
 
 /// The text with `//` and `/* */` comments blanked out (strings kept; line breaks kept, so the JSON

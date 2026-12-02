@@ -32,7 +32,8 @@ pub fn line<S: Host>(k: &Kit, mail: &Mail) -> Option<El> {
             .pr(8.0)
             .gap(10.0)
             .center_y()
-            .radius(8.0)
+            // Option tiles take radius 2 (contract.md, "Radii, corrected").
+            .radius(theme::radius::ROW)
             .border(1.0, i.rule)
             .focusable(true)
             .focus_ring(2.0, 1.0, i.accent)

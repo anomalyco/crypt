@@ -340,6 +340,15 @@ impl Mail {
         self.know.left.is_some_and(|t| self.last_now - t < BRIEF_LEAVES) && self.morning().is_none()
     }
 
+    /// What the side pane's Needs you lists of the brief's reading, whether or not the brief is
+    /// on: conversations still waiting on the person's answer (at most five, newest first) and
+    /// reminders that come back today, less any done here since it was read.
+    pub fn needs_reading(&self) -> (Vec<Named>, Vec<Named>) {
+        let Some(m) = self.know.morning.as_ref() else { return (Vec::new(), Vec::new()) };
+        let taken = |n: &Named| self.list.removed.contains(&n.key) || (self.know.done.iter().any(|(k, _)| *k == n.key) && self.list.position(&Item::Thread(n.key.clone())).is_none());
+        (m.waiting.iter().filter(|n| !taken(n)).take(5).cloned().collect(), m.back.iter().filter(|n| !taken(n)).cloned().collect())
+    }
+
     /// Whether the brief belongs on screen now.
     fn morning_now(&self) -> bool {
         let clock = self.clock();
@@ -360,7 +369,9 @@ impl Mail {
         let day = clock.start_of_day(clock.now_ms);
         // The mail's own revision, not the view's: read again only when mail changed.
         let at = (day, self.list.revision);
-        if self.morning_now() && self.know.morning_at != Some(at) {
+        // The side pane's Needs you reads it too (`needs_reading`), brief or not.
+        let wanted = self.morning_now() || (self.settings.side_pane == inbox_core::settings::SidePane::Needs && self.ready());
+        if wanted && self.know.morning_at != Some(at) {
             if self.know.morning_at.is_some_and(|(d, _)| d != day) {
                 self.know.named_done.clear();
             }

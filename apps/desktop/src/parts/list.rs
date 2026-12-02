@@ -23,6 +23,8 @@ use crate::theme::{self, frame};
 pub const KEY: &str = "message-list";
 /// The rows' stack; each row is keyed by its item under it (`message-rows/work:t0042`).
 pub const ROWS_KEY: &str = "message-rows";
+/// The column in the list's scroll that holds the rows and the cursor's layer under them.
+pub const COLUMN_KEY: &str = "list-column";
 
 /// The rows' element key: one per density and text size. Rune keeps a row's measured height by
 /// its key until the row is in view again, so rows measured at one density stayed that tall
@@ -80,8 +82,8 @@ fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
     let pressed = item.clone();
     column::set_keys_driving(mail.keys_driving());
     // Sent sets its rows differently ("To …", no unread): its rows aren't the inbox's.
-    // The frame's own measures change with the width (a narrow window's edges and columns).
-    let style = (theme::look(), mail.keys_driving(), mail.in_sent(), frame::text_x().to_bits(), frame::sender().to_bits());
+    // The frame's own measures change with the width and pixel scale (edges, columns, pre-elision).
+    let style = (theme::look(), mail.keys_driving(), mail.in_sent(), frame::text_x().to_bits(), frame::sender().to_bits(), frame::width().to_bits(), frame::scale().to_bits());
     let row = match entry {
         Row::Heading { .. } if list.bare_heading(i) => return col().h(0.0).a11y_hidden(),
         Row::Heading { label, count, .. } => {
@@ -97,26 +99,20 @@ fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
             let inside = matches!(entry, Row::Member { stack, .. } if *stack != "newsletters");
             // The one-line row's room, in steps (whether its preview fits: appearance 61).
             let room = (column::one_line_room(column::arrival_column(mail)) / 24.0).round() as i32;
-            // While picking, filled rows beside each other (picked, or the cursor's) are one band
-            // (column::set_joined). Not without picks: the cursor's row alone stays a pill.
-            let joined = if mail.picking() {
-                let cursor = mail.cursor();
-                let filled = |k: &inbox_api::Key| mail.is_picked(k) || matches!(&cursor, Some(Item::Thread(c)) if c == k);
-                if filled(&t.key) {
-                    let joins = |j: Option<usize>| {
-                        j.and_then(|j| list.row(j)).is_some_and(|r| matches!(r, Row::Thread(n) | Row::Member { row: n, .. } if filled(&n.key) && (mail.is_picked(&n.key) || mail.is_picked(&t.key))))
-                    };
-                    (joins(i.checked_sub(1)), joins(Some(i + 1)))
-                } else {
-                    (false, false)
-                }
+            // Picked rows beside each other are one band, square where they meet
+            // (column::set_joined); the cursor's fill is the list's layer, never part of it.
+            let joined = if mail.is_picked(&t.key) {
+                let joins = |j: Option<usize>| j.and_then(|j| list.row(j)).is_some_and(|r| matches!(r, Row::Thread(n) | Row::Member { row: n, .. } if mail.is_picked(&n.key)));
+                (joins(i.checked_sub(1)), joins(Some(i + 1)))
             } else {
                 (false, false)
             };
             column::set_joined(joined.0, joined.1);
+            column::set_inside(inside);
             // A fresh sign-in's action on the row, and its spoken words (parts/signin.rs).
             let signin = mail.signin_row_state(&t.key);
-            let r = memo(key, (facts, state, look, style, draft, mail.directory().revision, room, (mail.picking(), joined), signin), || column::thread_row::<S>(k, mail, t, look, state));
+            let r = memo(key, (facts, state, look, style, draft, mail.directory().revision, room, (mail.picking(), joined, inside), signin), || column::thread_row::<S>(k, mail, t, look, state));
+            column::set_inside(false);
             column::set_joined(false, false);
             if inside { col().w_full().pl(24.0).child(r) } else { r }
         }
@@ -362,7 +358,7 @@ pub fn drag_badge(k: &Kit, mail: &Mail) -> Option<El> {
         .h(26.0)
         .px(10.0)
         .center_y()
-        .radius(8.0)
+        .radius(theme::radius::CARD)
         // Raised, in the page's own text, with the overlays' edge.
         .fill(i.raised)
         .border(1.0, i.edge)
@@ -538,8 +534,8 @@ fn zero(k: &Kit, mail: &Mail) -> El {
 /// How long a first inbox's syncing line waits before it shows (seconds).
 const FIRST_LINE_WAIT: f32 = 0.12;
 
-/// Inbox zero's words: the reader's title size, a touch lighter.
-const ZERO_TYPE: rune::TextStyle = rune::TextStyle::new(24.0, 600.0).lh(30.0).tracking(-0.3);
+/// Inbox zero's words: Superhuman's zero header, 16/20 (spec-gaps §8), the day under it 12/16.
+const ZERO_TYPE: rune::TextStyle = crate::theme::ty::DIALOG_TITLE;
 
 /// The list, filling the height it's given.
 pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
@@ -589,7 +585,7 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
             .transition(rune::Transition::none())
             .child(said)
             .on_key(step_tabs::<S>);
-        return col().key("list-frame").transition(rune::Transition::none()).w_full().h_full().min_h(0.0).child(k.scroll_bar(emptied));
+        return col().key("list-frame").transition(rune::Transition::none()).w_full().h_full().min_h(0.0).child(emptied);
     }
     let rows = col()
         .key(rows_key(mail))
@@ -612,11 +608,16 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
                 if s.mail().list().is_empty() {
                     return empty_row(&kit, layout, note.as_deref());
                 }
-                build_row(&kit, s, i, look)
+                // The rows sit on the cursor's layer: they fill nothing of their own for it.
+                column::set_layered(true);
+                let row = build_row(&kit, s, i, look);
+                column::set_layered(false);
+                row
             },
         )
-        .virtual_rows_version((mail.list().version, look, (theme::look(), frame::text_x().to_bits(), frame::sender().to_bits()), mail.directory().revision, mail.revisions().dir, mail.pick_rev(), mail.snooze_rev(), mail.signins_rev()))
+        .virtual_rows_version((mail.list().version, look, (theme::look(), frame::text_x().to_bits(), frame::sender().to_bits(), frame::width().to_bits(), frame::scale().to_bits()), mail.directory().revision, mail.revisions().dir, mail.pick_rev(), mail.snooze_rev(), mail.signins_rev()))
         .on_visible_rows(move |s: &mut S, r: std::ops::Range<usize>| {
+            note_visible_rows(s.mail().list(), r.clone());
             let before = s.mail().list().version;
             s.visible_rows(r);
             s.mail().list().version != before
@@ -624,7 +625,8 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
     // Room for a notice under the last row, always, not on the list's frame and not only while one
     // is up: a notice floats over the list and nothing it does moves or resizes it, and the last
     // row still scrolls clear of it.
-    let content = col().key("list-column").w_full().pt(4.0).pb(notice::LIST_ROOM).child(rows);
+    // 2 over the first row (Superhuman's list), the cursor's layer under the rows.
+    let content = col().key(COLUMN_KEY).w_full().pt(2.0).pb(notice::LIST_ROOM).children(cursor_layer(k, mail)).child(rows);
     let page = mail.page();
     let viewport = col()
         .key(KEY)
@@ -638,7 +640,6 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
         .h_full()
         .min_h(0.0)
         .scroll(ScrollSpec { stick_bottom: false })
-        .scroll_edge_fade(24.0)
         // Where the list is scrolled to, for the person's place, and its tab's page's own
         // (shell/turn.rs keeps each tab's scroll).
         .on_scroll_offset(move |at: rune::ScrollPos| {
@@ -662,7 +663,7 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
             .h(28.0)
             .px(12.0)
             .center_y()
-            .radius(14.0)
+            .radius(theme::radius::CARD)
             .fill(i.raised)
             .border(1.0, i.edge)
             .child(rune::text(words.clone()).font(crate::theme::weight(crate::theme::ty::UI, 600.0)).color(i.text))
@@ -670,5 +671,166 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
             .label(words);
         k.elevate(b, &k.elevation.overlay).pin(None, Some(y), Some(18.0), None)
     });
-    col().key("list-frame").transition(rune::Transition::none()).w_full().h_full().min_h(0.0).child(k.scroll_bar(viewport)).children(bubble)
+    // No scroll bar on the list (Superhuman's has none): the wheel, the keys and End move it.
+    col().key("list-frame").transition(rune::Transition::none()).w_full().h_full().min_h(0.0).child(viewport).children(bubble)
+}
+
+/// Last measured cursor row inside `COLUMN_KEY`, so single-row cursor moves (`j`/`k`, nearby
+/// hover) derive the next row's exact offset from deterministic row heights without querying a
+/// newly-keyed `rune::memo::layout` and forcing a second full measure pass (`settle_layout_reads`).
+struct CursorAnchor {
+    rows_key: String,
+    page: String,
+    list_version: u64,
+    density: inbox_core::Density,
+    narrow: bool,
+    col_w_bits: u32,
+    index: usize,
+    item_key: String,
+    y_in_col: f32,
+    min_mounted: usize,
+}
+
+thread_local! {
+    static CURSOR_ANCHOR: std::cell::RefCell<Option<CursorAnchor>> = const { std::cell::RefCell::new(None) };
+    static LAST_VISIBLE_START: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Exact laid-out height of row `i` in the virtual list when it is published and held.
+fn exact_row_height(list: &crate::mail::List, i: usize, look: RowLook) -> Option<f32> {
+    if i >= list.published_end() {
+        return None;
+    }
+    let entry = list.row(i)?;
+    Some(match entry {
+        Row::Heading { .. } if list.bare_heading(i) => 0.0,
+        Row::Heading { .. } => {
+            let first = i == 0 && !list.keeps_air(list.vkey(i));
+            column::header_height(first, look.density)
+        }
+        Row::Thread(_) | Row::Member { .. } => column::row_height(look.density, look.narrow),
+        Row::Stack(st) if st.id == "newsletters" => 0.0,
+        Row::Stack(_) | Row::More { .. } => column::row_height(look.density, false),
+    })
+}
+
+/// Invalidates `CURSOR_ANCHOR` if scrolling upward mounts a non-estimate-height row above it for
+/// the first time (which shifts laid-out Y coordinates below that row).
+fn note_visible_rows(list: &crate::mail::List, r: std::ops::Range<usize>) {
+    LAST_VISIBLE_START.with(|s| s.set(r.start));
+    CURSOR_ANCHOR.with_borrow_mut(|slot| {
+        let Some(a) = slot.as_mut() else { return };
+        if r.start < a.min_mounted {
+            let end = a.min_mounted.min(a.index);
+            let shifted = (r.start..end).any(|i| !matches!(list.row(i), Some(Row::Thread(_) | Row::Member { .. })));
+            if shifted {
+                *slot = None;
+            } else {
+                a.min_mounted = r.start;
+            }
+        }
+    });
+}
+
+fn cursor_geometry(mail: &Mail, item: &Item) -> Option<(f32, f32, f32)> {
+    let (top, col_w) = rune::memo::layout_with(COLUMN_KEY, |r| (r[1], r[2]))?;
+    let rk = rows_key(mail);
+    let item_key = crate::mail::item_key(item);
+    let list = mail.list();
+    let row_look = look(mail);
+    let page = mail.page();
+    let target_idx = list.position(item).filter(|&i| i < list.published_end() && list.vkey(i) == item_key);
+    if let Some(target) = target_idx {
+        let fast = CURSOR_ANCHOR.with_borrow_mut(|slot| {
+            let a = slot.as_mut()?;
+            if a.rows_key != rk
+                || a.page != page
+                || a.list_version != list.version
+                || a.density != row_look.density
+                || a.narrow != row_look.narrow
+                || a.col_w_bits != col_w.to_bits()
+                || a.index >= list.published_end()
+                || list.vkey(a.index) != a.item_key
+                || target.abs_diff(a.index) > 20
+            {
+                return None;
+            }
+            let mut y = a.y_in_col;
+            if target > a.index {
+                for j in a.index..target {
+                    y += exact_row_height(list, j, row_look)?;
+                }
+            } else if target < a.index {
+                for j in target..a.index {
+                    y -= exact_row_height(list, j, row_look)?;
+                }
+            }
+            let h = exact_row_height(list, target, row_look)?;
+            a.index = target;
+            a.item_key.clone_from(&item_key);
+            a.y_in_col = y;
+            Some((col_w, y, h))
+        });
+        if let Some(geom) = fast {
+            return Some(geom);
+        }
+    }
+    let at = rune::memo::layout(&format!("{rk}/{item_key}"))?;
+    let y = at[1] - top;
+    let (w, h) = (at[2], at[3]);
+    if let Some(target) = target_idx {
+        let min_mounted = LAST_VISIBLE_START.with(std::cell::Cell::get).min(target);
+        CURSOR_ANCHOR.with_borrow_mut(|slot| {
+            *slot = Some(CursorAnchor {
+                rows_key: rk,
+                page,
+                list_version: list.version,
+                density: row_look.density,
+                narrow: row_look.narrow,
+                col_w_bits: col_w.to_bits(),
+                index: target,
+                item_key,
+                y_in_col: y,
+                min_mounted,
+            });
+        });
+    } else {
+        CURSOR_ANCHOR.with_borrow_mut(|slot| *slot = None);
+    }
+    Some((w, y, h))
+}
+
+/// The cursor (Superhuman's highlight): one fill under the rows, as wide as a row's and as tall,
+/// radius 2, moved to the cursor's row by a translate on the cursor's curve (256 ms expo-out,
+/// retargeting from where it is) while the rows' own state changes in the frame it moves. The
+/// pointer moves it as the keys do; there's no other hover fill. `list_cursor` while the list
+/// has the keys, the quieter `selected` while they're elsewhere (search, the reader, a composer),
+/// in the same frame; it fades out over a picked row. No bar on any edge (Ryan's standing rule).
+/// It reads where layout put the cursor's row: one element, nothing per row, and the view runs
+/// again only when that row moves. A row not laid out yet (far off, just reached by End) has no
+/// layer until it is, so it lands there rather than sliding across the whole list.
+fn cursor_layer(k: &Kit, mail: &Mail) -> Option<El> {
+    let item = mail.cursor()?;
+    let (w, y, h) = cursor_geometry(mail, &item)?;
+    let i = theme::ink(k.dark);
+    let keys = state_of(mail, Some(&item)) == RowState::Focused;
+    let picked = matches!(&item, Item::Thread(key) if mail.is_picked(key));
+    let inset = frame::inset();
+    Some(
+        rune::el()
+            .key("list-cursor")
+            .absolute(inset, 0.0)
+            .w((w - 2.0 * inset).max(0.0))
+            .h(h)
+            .radius(theme::radius::ROW)
+            .fill(if keys { i.list_cursor } else { i.selected })
+            // Its size and colour land at once; only the move travels.
+            .motion(rune::Spring::NONE)
+            .offset(0.0, y)
+            .offset_motion(theme::motion::CURSOR)
+            .opacity(if picked { 0.0 } else { 1.0 })
+            .opacity_motion(theme::motion::FADE)
+            .transition(rune::Transition::none())
+            .a11y_hidden(),
+    )
 }

@@ -103,7 +103,7 @@ pub fn check() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--version") {
         let (may, why) = real_profile_allowed();
-        println!("Inbox {}", crate::native::version());
+        println!("Crypt {}", crate::native::version());
         println!("profile schema {} (oldest readable profile: whatever its own oldest reader says)", crate::mailer::SCHEMA);
         let refused = if unsigned(why) { "won't open it" } else { "won't open it without INBOX_PROFILE, RUNE_DIRS_ROOT or a headless option" };
         println!("real profile: {} ({why})", if may { "may open it" } else { refused });

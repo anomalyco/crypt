@@ -341,5 +341,5 @@ fn capabilities() -> Value {
 
 /// What this server calls itself.
 fn server_info(served: &Served) -> Value {
-    serde_json::json!({"name": "inbox", "title": "Crypt", "version": &served.version})
+    serde_json::json!({"name": "crypt", "title": "Crypt", "version": &served.version})
 }

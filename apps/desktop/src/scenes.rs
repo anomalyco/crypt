@@ -339,6 +339,33 @@ pub const SCENES: &[Scene] = &[
         preset(s, PresetId::Column);
         s.step(Event::OpenSettings);
     }),
+    // Settings › General when the person has turned Crypt's notifications off in System
+    // Settings: the line that says so, and the way there.
+    ("settings-notify-off", |s| {
+        preset(s, PresetId::Column);
+        s.native.scene_permission = Some(inbox_mac::Permission::Refused);
+        s.step(Event::OpenSettingsAt("mac-heading"));
+    }),
+    // Settings' sections as their dialogs, opened straight away (as ⌘K's "Settings: …").
+    ("settings-appearance", |s| {
+        preset(s, PresetId::Column);
+        s.step(Event::OpenSettingsAt("appearance-heading"));
+    }),
+    ("settings-inbox", |s| {
+        preset(s, PresetId::Column);
+        s.step(Event::OpenSettingsAt("inbox-heading"));
+    }),
+    ("settings-images", |s| {
+        preset(s, PresetId::Column);
+        s.step(Event::OpenSettingsAt("images"));
+    }),
+    // Settings' Accounts as a person's: the demo's accounts as a Google, an iCloud and a
+    // Fastmail account (made-up addresses), each row its logo, address and state.
+    ("settings-accounts", |s| {
+        preset(s, PresetId::Column);
+        s.mail.dress_accounts_for_scene(&[("google", "jordan@example.com", None), ("imap", "jordan.ellis@icloud.example", Some("imap.mail.me.com")), ("imap", "jordan@fastmail.example", Some("imap.fastmail.com"))]);
+        s.step(Event::OpenSettingsAt("accounts-heading"));
+    }),
     // Settings › Remote access, on, and with a link to connect a device.
     ("settings-remote", |s| {
         preset(s, PresetId::Column);

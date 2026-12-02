@@ -3,7 +3,7 @@
 //! the mail's own sentence shows in quotes, as the mail's. While the model writes, quiet lines
 //! hold the sentence's place, so the rows under it barely move when it lands.
 
-use rune::{El, col, el, row, text};
+use rune::{Color, El, col, el, row, text};
 use rune_kit::Kit;
 
 use crate::mail::Mail;
@@ -12,37 +12,41 @@ use crate::theme::{self, ty};
 
 /// Nothing found answers the question.
 const NOTHING: &str = "Nothing in your mail answers that.";
-/// The answer's line height (the rows' type, 14.5/20): the quiet lines are two of them.
+/// The answer's line height (the menu's description type, 14/20 mono): the quiet lines are two
+/// of them.
 const LINE: f32 = 20.0;
+/// The menu's side padding (Superhuman's rows: 36), so the answer starts where the rows' words do.
+const SIDE: f32 = 36.0;
 /// The mail couldn't be read for it.
 const FAILED: &str = "Crypt couldn't look through your mail just now. Try again in a moment.";
 
-/// The answer to the menu's words, when they were asked.
-pub fn block(k: &Kit, mail: &Mail) -> Option<El> {
+/// The answer to the menu's words, when they were asked: in the menu's `ink` (its rows' text)
+/// and `quiet` tone (its rows at rest), which hold 4.5:1 on its panel.
+pub fn block(k: &Kit, mail: &Mail, ink: Color, quiet: Color) -> Option<El> {
     let shown = mail.answer_shown()?;
     let i = theme::ink(k.dark);
-    let words = |s: String, color| text(s).key("answer-text").font(ty::ROW).color(color).w_full().min_w(0.0).wrap().max_lines(5);
+    let words = |s: String, color| text(s).key("answer-text").font(ty::COMMAND_DETAIL).color(color).w_full().min_w(0.0).wrap().max_lines(5);
     let (body, label) = match shown {
-        Shown::Failed => (words(FAILED.to_owned(), i.muted), FAILED.to_owned()),
+        Shown::Failed => (words(FAILED.to_owned(), quiet), FAILED.to_owned()),
         Shown::Answer(_, true) => {
-            let bar = |w: f32| row().w_full().h(LINE).center_y().child(el().w_frac(w).h((LINE * 0.36_f32).round()).radius(4.0).fill(i.tray));
+            let bar = |w: f32| row().w_full().h(LINE).center_y().child(el().w_frac(w).h((LINE * 0.36_f32).round()).radius(theme::radius::CARD).fill(i.tray));
             (col().key("answer-writing").w_full().child(bar(1.0)).child(bar(0.62)), "Writing the answer".to_owned())
         }
         Shown::Answer(a, false) => {
             let (body, label) = match &a.answer {
-                Some(t) if a.written => (words(t.clone(), i.text), t.clone()),
+                Some(t) if a.written => (words(t.clone(), ink), t.clone()),
                 Some(t) => {
                     let quoted = format!("“{t}”");
-                    (words(quoted.clone(), i.text), quoted)
+                    (words(quoted.clone(), ink), quoted)
                 }
-                None => (words(NOTHING.to_owned(), i.muted), NOTHING.to_owned()),
+                None => (words(NOTHING.to_owned(), quiet), NOTHING.to_owned()),
             };
             // Where quiet lines held its place, it keeps at least their room: the rows under it
             // don't move up when a short sentence lands.
             (if a.can_write { body.min_h(2.0 * LINE) } else { body }, label)
         }
     };
-    Some(col().key("answer").role("status").label(label).w_full().px(12.0).pt(2.0).pb(10.0).child(body.a11y_hidden()))
+    Some(col().key("answer").role("status").label(label).w_full().px(SIDE).pt(2.0).pb(10.0).child(body.a11y_hidden()))
 }
 
 /// While the model reads a search that found nothing: one quiet line where its reading will be
@@ -62,6 +66,6 @@ pub fn reading_search(k: &Kit, mail: &Mail) -> Option<El> {
             .pl(crate::theme::frame::text_x())
             .pr(f32::max(crate::theme::frame::end(), 12.0))
             .center_y()
-            .child(el().w_frac(0.42).h(7.0).radius(4.0).fill(i.tray).a11y_hidden()),
+            .child(el().w_frac(0.42).h(7.0).radius(theme::radius::CARD).fill(i.tray).a11y_hidden()),
     )
 }

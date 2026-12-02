@@ -22,7 +22,7 @@ fn button<S: Host>(k: &Kit, key: &str, label: &str, event: Event) -> El {
         .h(28.0)
         .px(10.0)
         .center()
-        .radius(7.0)
+        .radius(theme::radius::CARD)
         .focusable(true)
         .focus_ring(2.0, 1.0, i.accent)
         .hover_motion(Anim::INSTANT, Anim::INSTANT)
@@ -82,7 +82,7 @@ pub fn line<S: Host>(k: &Kit, mail: &Mail, c: &Composer) -> Option<El> {
         });
     // "Writing…" at the box's end, in a slot of its own width: the field keeps its size when it goes.
     let status = row().w(76.0).h(28.0).pr(8.0).center_y().justify_end().children(writing.then(|| text(w::WRITING).key("compose-write-status").font(ty::META).color(i.muted).role("status").label(w::WRITING)));
-    let boxed = row().grow(1.0).min_w(0.0).max_w(480.0).h(28.0).ml(-6.0).radius(7.0).border(1.0, i.rule).center_y().child(col().grow(1.0).min_w(0.0).child(field)).child(status);
+    let boxed = row().grow(1.0).min_w(0.0).max_w(480.0).h(28.0).ml(-6.0).radius(theme::radius::CARD).border(1.0, i.rule).center_y().child(col().grow(1.0).min_w(0.0).child(field)).child(status);
     let mut out = col().key(ROW_KEY).role("group").label(w::WRITE_DRAFT).w_full().gap(4.0).child(row().w_full().h(32.0).center_y().child(boxed));
     if let Some((problem, until)) = c.writer.problem {
         let words = w::write_problem(problem, until.map(|t| mail.clock().time(t)).as_deref());

@@ -80,10 +80,12 @@ impl Location {
     pub(super) fn running() -> Result<Self> {
         let exe = env::current_exe()?.canonicalize()?;
         let root = exe.parent().ok_or("no install directory")?.to_owned();
-        let default = PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("no local app data")?).join("Programs/Inbox");
-        let direct = default.canonicalize().is_ok_and(|p| p == root) && root.join("uninstall.exe").is_file();
+        let programs = PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("no local app data")?).join("Programs");
+        let installed = ["Crypt", "Inbox"].into_iter().map(|name| programs.join(name))
+            .find(|dir| dir.canonicalize().is_ok_and(|p| p == root) && dir.join("uninstall.exe").is_file());
+        let direct = installed.is_some();
         Ok(Self {
-            root: if direct { default } else { root },
+            root: installed.unwrap_or(root),
             direct,
             kind: if direct { "-setup" } else { "" },
         })
@@ -266,16 +268,23 @@ if ($p) { $p.WaitForExit() }
 if ((Get-FileHash -LiteralPath $env:INBOX_SETUP -Algorithm SHA256).Hash -ne $env:INBOX_SETUP_HASH) { throw 'staged setup changed' }
 $root=$env:INBOX_INSTALL
 $work=Split-Path -LiteralPath $env:INBOX_SETUP
-$names='inbox.exe','inboxctl.exe','Inbox.ico','README.txt','uninstall.exe'
-foreach ($n in $names) { Copy-Item -LiteralPath (Join-Path $root $n) -Destination (Join-Path $work $n) }
+$names='crypt.exe','inbox.exe','inboxctl.exe','Inbox.ico','README.txt','uninstall.exe'
+$backedUp = @($names | Where-Object { Test-Path -LiteralPath (Join-Path $root $_) })
+foreach ($n in $backedUp) { Copy-Item -LiteralPath (Join-Path $root $n) -Destination (Join-Path $work $n) }
+$restart = $env:INBOX_RESTART -eq 'yes'
+# This helper knows the new location. Only older callers need setup to reopen a moved app.
+$env:INBOX_RESTART = 'no'
 try {
-  & $env:INBOX_SETUP
+  & $env:INBOX_SETUP | Out-Host
   if ($LASTEXITCODE -ne 0) { throw 'setup failed' }
 } catch {
-  foreach ($n in $names) { Copy-Item -Force -LiteralPath (Join-Path $work $n) -Destination (Join-Path $root $n) }
+  foreach ($n in $backedUp) { Copy-Item -Force -LiteralPath (Join-Path $work $n) -Destination (Join-Path $root $n) }
   throw
 }
-if ($env:INBOX_RESTART -eq 'yes') { Start-Process -FilePath (Join-Path $root 'inbox.exe') }
+if ($restart) {
+  $new = Join-Path $env:LOCALAPPDATA 'Programs\Crypt\inbox.exe'
+  Start-Process -FilePath $(if (Test-Path -LiteralPath $new) { $new } else { Join-Path $root 'inbox.exe' })
+}
 Remove-Item -LiteralPath $work -Recurse -Force
 "#;
         Command::new(system_powershell()?)

@@ -1,4 +1,4 @@
-//! inboxctl keychain-orphans [--remove [ACCOUNT ...]] (round 11, round 12): the keychain items of
+//! crypt keychain-orphans [--remove [ACCOUNT ...]] (round 11, round 12): the keychain items of
 //! this app's service (ly.anoma.inbox.imap) and what each is for this profile: attributes only
 //! (account, created, the profile it names), never a secret.
 //! - in-use: a table of this profile names it;
@@ -19,7 +19,7 @@ pub fn orphans(path: &Path, args: &[&str]) -> Result<(), Box<dyn std::error::Err
         return Err("keychain-orphans [--remove [ACCOUNT ...]]".into());
     }
     if !inbox_engine::signed_release_helper() {
-        return Err("keychain-orphans: only the released, signed inboxctl (Crypt.app/Contents/Helpers/inboxctl) runs this".into());
+        return Err("keychain-orphans: only the released, signed CLI (Crypt.app/Contents/Helpers/inboxctl) runs this".into());
     }
     if inbox_store::plan::is_test_profile(path)? {
         return Err("keychain-orphans: a test profile has no keychain items".into());
@@ -35,7 +35,7 @@ pub fn orphans(path: &Path, args: &[&str]) -> Result<(), Box<dyn std::error::Err
         return Err(format!("keychain-orphans: this is a copy of a profile last started from {}", was.display()).into());
     }
     // --remove: nothing else may have the profile (the app could be writing an item it names).
-    let _held = if remove { Some(inbox_store::hold_owner(path).map_err(|_| "keychain-orphans --remove: quit Crypt (and any inboxctl) first")?) } else { None };
+    let _held = if remove { Some(inbox_store::hold_owner(path).map_err(|_| "keychain-orphans --remove: quit Crypt (and any crypt) first")?) } else { None };
     let (named, unfinished) = inbox_store::plan::credential_handles(path)?;
     let me = inbox_store::plan::profile_id(path)?;
     let items = inbox_engine::keychain_items()?;
@@ -98,7 +98,7 @@ pub fn transition(path: &Path, allow: bool) -> crate::Result<()> {
     use inbox_engine::MailItemAccess;
     use std::io::IsTerminal as _;
     if !inbox_engine::signed_transition_helper() {
-        return Err("Run the Anomaly-signed Crypt.app's bundled inboxctl.".into());
+        return Err("Run the Anomaly-signed Crypt.app's bundled crypt.".into());
     }
     let home = std::env::home_dir().ok_or("No home directory.")?;
     let real = home.join("Library/Application Support/ly.anoma.inbox/profile").canonicalize()?;

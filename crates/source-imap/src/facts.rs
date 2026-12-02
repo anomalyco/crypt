@@ -1,4 +1,4 @@
-//! Round 13 (inboxctl provider-facts): how an account's servers actually behave, read without
+//! Round 13 (crypt provider-facts): how an account's servers actually behave, read without
 //! changing anything: capabilities before and after signing in, the folders and their attributes,
 //! APPENDLIMIT, whether MOVE and UIDPLUS answer as documented (on a UID that doesn't exist), and
 //! the exact words of a refused sign-in (IMAP and SMTP). Raw IMAP lines, so a server's text is

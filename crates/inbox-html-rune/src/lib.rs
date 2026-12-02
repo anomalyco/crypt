@@ -8,8 +8,8 @@
 
 use inbox_html::{A11yNode, A11yRole, PreparedHtml, SurfaceMode};
 use rune::{
-    Color, Cursor, Drag, El, GrowthSpec, Key, KeyEvent, Phase, Pixels, PointerEvent, Spring,
-    SpringPair, SurfaceFit, Transition, Tx, col, el,
+    Color, Cursor, Drag, El, GrowthSpec, Key, KeyEvent, Phase, Pixels, PointerEvent,
+    SurfaceFit, Tx, col, el,
 };
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -124,12 +124,6 @@ struct TileState {
     /// What assistive technology reads, on its way from the worker after a relayout (until then
     /// `a11y` is the old layout's).
     a11y_rx: Option<std::sync::mpsc::Receiver<Vec<A11yNode>>>,
-    /// Previous tile pixels kept briefly while newly arrived images fade in over their reserved
-    /// placeholders (only when document height stayed steady so text pixels align 1:1).
-    prev_tiles: Option<(HashMap<usize, Pixels>, rune::time::Instant)>,
-    /// Incremented each time a new batch of images lands on an already-shown message, keying the
-    /// fading tile layer so Rune's opacity transition plays smoothly without animating first paint.
-    reveal_gen: u64,
 }
 
 impl TileState {
@@ -159,8 +153,6 @@ impl TileState {
             window_y: None,
             next: None,
             a11y_rx: None,
-            prev_tiles: None,
-            reveal_gen: 0,
         }
     }
 
@@ -287,7 +279,6 @@ impl TileState {
 
     fn clear_tiles(&mut self) {
         self.tiles.clear();
-        self.prev_tiles = None;
     }
 
     fn cached_bytes(&self) -> usize {
@@ -398,46 +389,14 @@ impl HtmlViewState {
         self.wake = Some(wake);
     }
 
-    /// Carry over the previous view's painted tiles so newly arrived images crossfade smoothly
-    /// from their reserved placeholders instead of popping. Only keeps the old tiles when document
-    /// height did not shift (so unchanged text stays 100% crisp with zero ghosting).
-    pub fn inherit_fade(&mut self, prev: &HtmlViewState) {
-        let prev_inner = prev.inner.borrow();
-        let mut inner = self.inner.borrow_mut();
-        let same_height = (inner.doc.height_pt() - prev_inner.doc.height_pt()).abs() <= 2.0;
-        let same_width = (inner.doc.width_pt() - prev_inner.doc.width_pt()).abs() <= 1.0;
-        if !same_height || !same_width || prev_inner.tiles.is_empty() {
-            return;
-        }
-        let text_aligned = match (&prev_inner.a11y, &inner.a11y) {
-            (Some(old), Some(new)) => {
-                // O(N) lookup table instead of O(N^2) scan over all a11y nodes on the UI thread.
-                let mut by_text: HashMap<&str, Vec<(A11yRole, [f32; 2])>> = HashMap::with_capacity(new.len());
-                for n in new.iter() {
-                    if !matches!(n.role, A11yRole::Image) && !n.text.trim().is_empty() {
-                        by_text.entry(n.text.as_str()).or_default().push((n.role, [n.rect[0], n.rect[1]]));
-                    }
-                }
-                old.iter()
-                    .filter(|n| !matches!(n.role, A11yRole::Image) && !n.text.trim().is_empty())
-                    .all(|o| {
-                        by_text
-                            .get(o.text.as_str())
-                            .and_then(|v| v.iter().find(|&&(r, xy)| r == o.role && (xy[0] - o.rect[0]).abs() <= 2.0))
-                            .is_none_or(|&(_, xy)| (xy[1] - o.rect[1]).abs() <= 3.0)
-                    })
-            }
-            _ => true,
-        };
-        if text_aligned {
-            let snap: HashMap<usize, Pixels> = prev_inner
-                .tiles
-                .iter()
-                .map(|(&k, v)| (k, v.pixels.clone()))
-                .collect();
-            inner.prev_tiles = Some((snap, rune::time::Instant::now()));
-            inner.reveal_gen = prev_inner.reveal_gen.wrapping_add(1).max(1);
-        }
+    /// Pending non-tracker remote image URLs inside the first screenful.
+    pub fn viewport_pending_urls(&self) -> Vec<String> {
+        self.inner.borrow().doc.viewport_pending_urls().to_vec()
+    }
+
+    /// Whether any pending first-screen remote image lacks known intrinsic or declared height.
+    pub fn has_viewport_unsized_pending(&self) -> bool {
+        self.inner.borrow().doc.has_viewport_unsized_pending()
     }
 
     /// Takes what the worker finished since the last frame: a relayout (its tiles then paint
@@ -449,9 +408,6 @@ impl HtmlViewState {
         }
         let mut st = self.inner.borrow_mut();
         let mut changed = false;
-        if st.prev_tiles.as_ref().is_some_and(|(_, at)| at.elapsed().as_secs_f32() > 0.6) {
-            st.prev_tiles = None;
-        }
         if let Some((_, painted)) = st.doc.relayout_landed() {
             st.mark_all_dirty();
             let n = st.tile_count();
@@ -757,9 +713,16 @@ impl HtmlViewState {
     /// Frees every painted tile but the first (what arriving at the message's top shows at once);
     /// the rest paint again as they come into view. Returns the bytes freed.
     pub fn keep_first_tile(&mut self) -> usize {
+        self.keep_screen_tiles(TILE_HEIGHT_PT)
+    }
+
+    /// Keeps painted tiles covering `screen_pt` from the top of the message (at least tile 0),
+    /// freeing off-screen tiles so reopening paints the entire first screen in frame 0.
+    pub fn keep_screen_tiles(&mut self, screen_pt: f32) -> usize {
         let mut st = self.inner.borrow_mut();
+        let keep_n = (screen_pt / TILE_HEIGHT_PT).ceil().max(1.0) as usize;
         let before = st.cached_bytes();
-        st.tiles.retain(|&i, _| i == 0);
+        st.tiles.retain(|&i, _| i < keep_n);
         let freed = before - st.cached_bytes();
         if freed > 0 {
             self.revision = self.revision.wrapping_add(1);
@@ -1040,55 +1003,12 @@ pub fn html_body_view<S: 'static>(
                         .tiles
                         .get(&idx)
                         .map_or((doc_w_pt, doc_h_pt), |t| (t.w_pt, t.h_pt));
-                    let prev = inner.prev_tiles.as_ref().and_then(|(m, _)| m.get(&idx).cloned());
-                    let rev = inner.reveal_gen;
-                    (h_pt, w_pt, pixels, prev, rev)
+                    (h_pt, w_pt, pixels)
                 });
-                let Some((h_pt, w_pt, pixels, prev, rev)) = painted else {
+                let Some((h_pt, w_pt, pixels)) = painted else {
                     return el().w(width_pt).h(TILE_HEIGHT_PT);
                 };
-                if let Some(prev_px) = prev.filter(|_| rev > 0) {
-                    // Crossfade newly loaded images smoothly over the previous placeholder tile
-                    // using a no-bounce 240 ms opacity spring (Reduce Motion keeps opacity fade).
-                    let fade = Transition::opacity()
-                        .springs(SpringPair::new(Spring::new(0.24, 0.0), Spring::new(0.18, 0.0)));
-                    return el()
-                        .w(w_pt)
-                        .h(h_pt)
-                        .animated_changes()
-                        .transition(Transition::none())
-                        .child(
-                            el().key(format!("t{idx}-prev"))
-                                .w(w_pt)
-                                .h(h_pt)
-                                .pixels_fit(&prev_px, SurfaceFit::Fill)
-                                .a11y_hidden(),
-                        )
-                        .child(
-                            el().key(format!("t{idx}-img-{rev}"))
-                                .absolute(0.0, 0.0)
-                                .w(w_pt)
-                                .h(h_pt)
-                                .pixels_fit(&pixels, SurfaceFit::Fill)
-                                .transition(fade)
-                                .a11y_hidden(),
-                        )
-                        .a11y_hidden();
-                }
-                if rev > 0 {
-                    return el()
-                        .w(w_pt)
-                        .h(h_pt)
-                        .child(
-                            el().key(format!("t{idx}-img-{rev}"))
-                                .w(w_pt)
-                                .h(h_pt)
-                                .pixels_fit(&pixels, SurfaceFit::Fill)
-                                .a11y_hidden(),
-                        )
-                        .a11y_hidden();
-                }
-                // The picture of the text; what it says is published by the layer over it.
+                // The picture of the text and images; rendered immediately without arrival fade.
                 el().w(w_pt)
                     .h(h_pt)
                     .pixels_fit(&pixels, SurfaceFit::Fill)

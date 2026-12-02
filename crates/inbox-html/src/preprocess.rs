@@ -30,6 +30,9 @@ pub(crate) struct PreprocessedHtml {
     /// The addresses the message's `<a>` tags name, entities decoded once: what the byline counts
     /// a redirector's service from.
     pub link_hrefs: Vec<String>,
+    /// Visible (non-tracker, non-hidden-parent) pending remote `<img>` placeholders:
+    /// `(decoded_src_url, unsized)`, indexed by `data-inbox-pending-idx`.
+    pub pending_imgs: Vec<(String, bool)>,
 }
 
 /// The `>` that ends the tag starting at `start`, as the HTML tokenizer finds it: a quote opens a
@@ -779,8 +782,14 @@ pub(crate) fn ink_only(html: &str) -> bool {
 /// and in style blocks; `color`, `text`, `link`, `face`, `size` attributes), so the base style
 /// applies, with `ink` and `link` set by a sheet.
 pub(crate) fn with_theme_ink(html: &str, ink: [u8; 4], link: [u8; 4]) -> String {
-    let hex = |c: [u8; 4]| format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]);
-    let sheet = format!("<style>html{{color:{}}}a{{color:{}}}</style>\n", hex(ink), hex(link));
+    let css = |c: [u8; 4]| {
+        if c[3] == 255 {
+            format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2])
+        } else {
+            format!("rgba({},{},{},{:.3})", c[0], c[1], c[2], f32::from(c[3]) / 255.0)
+        }
+    };
+    let sheet = format!("<style>html{{color:{}}}a{{color:{}}}</style>\n", css(ink), css(link));
     let stripped = strip_ink(html);
     let split = stripped.find('\n').map_or(0, |n| n + 1);
     let mut out = String::with_capacity(stripped.len() + sheet.len());
@@ -1302,12 +1311,19 @@ fn own_markers_renamed(raw: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
+fn tag_pending(html: String, idx: Option<usize>) -> String {
+    let Some(idx) = idx else { return html };
+    let Some(rest) = html.strip_prefix("<span") else { return html };
+    format!("<span data-inbox-pending-idx=\"{idx}\"{rest}")
+}
+
 pub(crate) fn preprocess_for_blitz(
     raw: &str,
     block_remote: &dyn Fn(&str) -> bool,
     images_allowed: bool,
     verdict: Option<&crate::PictureVerdict>,
     dark_chip: bool,
+    known_size: &dyn Fn(&str) -> Option<(u32, u32)>,
 ) -> PreprocessedHtml {
     // The reader's own markers (`data-inbox-…`: a blocked picture's stand-in, a rule) are only
     // ever the reader's: a sender's are renamed before any are added, so none can pass for one
@@ -1320,6 +1336,7 @@ pub(crate) fn preprocess_for_blitz(
     out.push_str("<!DOCTYPE html>\n");
 
     let mut blocked_img_urls = Vec::new();
+    let mut pending_imgs: Vec<(String, bool)> = Vec::new();
     let mut tracker_urls: Vec<String> = Vec::new();
     let mut tracker_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut tracker_services: Vec<String> = Vec::new();
@@ -1516,23 +1533,27 @@ pub(crate) fn preprocess_for_blitz(
                 let css_w = parse_css_px_decl(&style_lower, "width");
                 let css_h = parse_css_px_decl(&style_lower, "height");
                 let css_max_w = parse_css_px_decl(&style_lower, "max-width");
-                let w = css_w.or(attr_w).or(css_max_w);
-                let h = css_h.or(attr_h);
+                let mut w = css_w.or(attr_w).or(css_max_w);
+                let mut h = css_h.or(attr_h);
+                let cached_dims = known_size(src).filter(|&(nw, nh)| nw > 0 && nh > 0);
                 // A picture 100 px or more long and at most 2 thin is a rule (a divider's line), not
                 // a pixel: it holds its place and Show brings it.
                 let attr_tracker = attr_w.is_some_and(|v| v <= 2) && attr_h.is_some_and(|v| v <= 2);
                 let attr_rule = matches!((attr_w, attr_h), (Some(a), Some(b)) if a.max(b) >= 100 && a.min(b) <= 2);
                 let css_rule = matches!((css_w, css_h), (Some(a), Some(b)) if a.max(b) >= 100 && a.min(b) <= 2);
-                let rule = !attr_tracker && (attr_rule || css_rule);
+                let cached_rule = cached_dims.is_some_and(|(a, b)| a.max(b) >= 100 && a.min(b) <= 2);
+                let rule = !attr_tracker && (attr_rule || css_rule || (w.is_none() && h.is_none() && cached_rule));
                 // A tracking pixel declared 2 px or less in HTML attributes OR CSS stays a tracker
                 // even if styled to stretch over the message (hostile h15-pictures.html).
                 let style_compact = style_lower.replace(' ', "");
                 let css_px = |name: &str| style_compact.split(';').find_map(|d| d.strip_prefix(name)).and_then(|v| v.trim_end_matches("!important").trim_end_matches("px").parse::<f32>().ok());
+                let cached_tracker = cached_dims.is_some_and(|(nw, nh)| nw <= 2 && nh <= 2);
                 let is_tiny_tracker = !rule
                     && (attr_w.is_some_and(|v| v <= 2)
                         || attr_h.is_some_and(|v| v <= 2)
                         || css_px("width:").is_some_and(|v| v <= 2.0)
-                        || css_px("height:").is_some_and(|v| v <= 2.0));
+                        || css_px("height:").is_some_and(|v| v <= 2.0)
+                        || cached_tracker);
                 // The mark is the pass's own rule as it always was, or the app's verdict. A
                 // marked picture is not put in the list at all, whatever key its address makes;
                 // one with no key is still marked, just not counted (it has no service).
@@ -1541,6 +1562,27 @@ pub(crate) fn preprocess_for_blitz(
                 let style_attr = decode_attribute(attr_val(&attrs, "style").unwrap_or(""));
                 let app = verdict.map(|verdict| verdict(src, &width, &height, &style_attr));
                 let marked = is_tiny_tracker || style_compact.contains("display:none") || app.as_ref().is_some_and(|v| v.tracker);
+                // Fill missing width or height from cached intrinsic dimensions so the reserved box
+                // holds the exact aspect ratio on first layout (zero shift when bytes land).
+                if !marked
+                    && !rule
+                    && let Some((nw, nh)) = cached_dims
+                {
+                    match (w, h) {
+                        (Some(dw), None) => {
+                            h = Some(((f64::from(dw) * f64::from(nh)) / f64::from(nw)).round().max(1.0) as u32);
+                        }
+                        (None, Some(dh)) => {
+                            w = Some(((f64::from(dh) * f64::from(nw)) / f64::from(nh)).round().max(1.0) as u32);
+                        }
+                        (None, None) => {
+                            w = Some(nw);
+                            h = Some(nh);
+                        }
+                        (Some(_), Some(_)) => {}
+                    }
+                }
+                let mut pending_idx = None;
                 if marked {
                     if let Some(key) = inbox_domain::url_key(src)
                         && tracker_keys.insert(key.clone())
@@ -1556,6 +1598,11 @@ pub(crate) fn preprocess_for_blitz(
                     blocked_img_urls.push(src.to_owned());
                     if hidden_stack.is_empty() && !rule && !style_compact.contains("visibility:hidden") {
                         missing_visible_picture = true;
+                        if !images_allowed {
+                            let no_size = w.is_none() || h.is_none();
+                            pending_idx = Some(pending_imgs.len());
+                            pending_imgs.push((src.to_owned(), no_size));
+                        }
                     }
                 }
                 // When images are allowed (Show was pressed) and this image still could not be
@@ -1579,10 +1626,10 @@ pub(crate) fn preprocess_for_blitz(
                     i = tag_end + 1;
                     continue;
                 }
-                // The sender gave the picture's size (via HTML attributes or CSS): hold that exact
-                // space so showing the images later moves nothing.
+                // The sender (or our intrinsic-size cache) gave the picture's size: hold that exact
+                // aspect-ratio space so showing the images later moves nothing.
                 if let (Some(w), Some(h), false) = (w, h, is_tiny_tracker) {
-                    out.push_str(&with_sender_hooks(&attrs, reserved_box(&attrs, w, h, css_h, &alt_clean)));
+                    out.push_str(&tag_pending(with_sender_hooks(&attrs, reserved_box(&attrs, w, h, css_h, &alt_clean)), pending_idx));
                     i = tag_end + 1;
                     continue;
                 }
@@ -1591,15 +1638,15 @@ pub(crate) fn preprocess_for_blitz(
                 if let (Some(w), None, false) = (w, h, is_tiny_tracker)
                     && w >= WIDE_PICTURE
                 {
-                    out.push_str(&with_sender_hooks(&attrs, reserved_box(&attrs, w, UNSPEC_HEIGHT, None, &alt_clean)));
+                    out.push_str(&tag_pending(with_sender_hooks(&attrs, reserved_box(&attrs, w, UNSPEC_HEIGHT, None, &alt_clean)), pending_idx));
                     i = tag_end + 1;
                     continue;
                 }
                 if is_tiny_tracker || alt_clean.is_empty() || is_small_icon {
-                    out.push_str(HIDDEN_PICTURE);
+                    out.push_str(&tag_pending(HIDDEN_PICTURE.to_owned(), pending_idx));
                 } else {
                     let chip = format!("<span data-inbox-blocked-img=\"1\" style=\"{chip_style}\">{}</span>", escape_html_text(&alt_clean));
-                    out.push_str(&with_sender_hooks(&attrs, chip));
+                    out.push_str(&tag_pending(with_sender_hooks(&attrs, chip), pending_idx));
                 }
                 i = tag_end + 1;
                 continue;
@@ -1670,6 +1717,7 @@ pub(crate) fn preprocess_for_blitz(
         missing_picture_only: missing_visible_picture && expected_text_chars == 0 && expected_alt_count == 0,
         tracker_services,
         link_hrefs,
+        pending_imgs,
     }
 }
 

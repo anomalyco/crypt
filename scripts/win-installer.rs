@@ -15,8 +15,8 @@
 //! now and at every sign-in (the Run key's "Inbox service" value). Running it again upgrades: the
 //! service is stopped as the app stops it (`inboxctl service stop` for the default profile,
 //! %APPDATA%\ly.anoma.inbox\profile), the files replaced, the service started again. --no-start
-//! registers it without starting it (a check that must not open a profile). The app window is the
-//! person's to quit: while it is open, nothing is changed.
+//! registers it without starting it (a check that must not open a profile). The app window is
+//! closed gracefully before its executable is replaced or removed.
 
 use std::{
     env, fs, io,
@@ -33,12 +33,11 @@ const TITLE: &str = "Crypt";
 /// The Run key's value that starts the background service at sign-in (the app's own "open at
 /// login" is the value `Inbox`).
 const SERVICE: &str = "Inbox service";
-/// What a person is told when the app holds the files an install or uninstall must change.
-const QUIT: &str = "Quit Crypt, then run this again.";
-/// The same, when no app was seen open: the background service didn't stop.
+/// The installed program still holds its executable after the shutdown request.
 const STILL_RUNNING: &str = "Crypt's background service didn't stop, so nothing was changed. Restart this computer, then run this again.";
 /// Windows' error for a file another process holds open: a running program, for writing.
 const SHARING_VIOLATION: i32 = 32;
+const ACCESS_DENIED: i32 = 5;
 const USAGE: &str = "usage: setup.exe [--install-dir DIR] [--reg-root HKCU-SUBKEY] [--no-start-menu] [--no-start]
        setup.exe --uninstall [--install-dir DIR] [--reg-root HKCU-SUBKEY] [--no-start-menu]
        setup.exe --help";
@@ -225,18 +224,16 @@ fn default_profile() -> Result<PathBuf> {
     Ok(roaming_app_data()?.join(APP_ID).join("profile"))
 }
 
-/// Before the files in `dir` are replaced or removed. The app must not be open from it: it is the
-/// person's to quit, and it would start the service again. The background service running from it
-/// is stopped the way the app stops it. Nothing has been changed when this fails.
+/// Close the installed GUI through Restart Manager (runs its draft-saving quit
+/// hook even when hidden to the tray), then stop the service through its own CLI.
 fn make_way(dir: &Path) -> Result<()> {
     let exe = dir.join("inbox.exe");
     if !exe.exists() {
         return Ok(());
     }
-    if app_running(&exe) {
-        return Err(QUIT.to_owned());
+    if in_use(&exe) {
+        if stop_app(&exe)? { stop_service(dir); }
     }
-    stop_service(dir);
     // Its port closes a moment before its process (and the program file) is let go.
     for _ in 0..100 {
         if !in_use(&exe) {
@@ -245,7 +242,7 @@ fn make_way(dir: &Path) -> Result<()> {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     if in_use(&exe) {
-        return Err(if app_running(&exe) { QUIT } else { STILL_RUNNING }.to_owned());
+        return Err(STILL_RUNNING.to_owned());
     }
     if in_use(&dir.join("inboxctl.exe")) {
         return Err("Close what is using inboxctl.exe (an agent's Crypt tools), then run this again.".to_owned());
@@ -253,18 +250,62 @@ fn make_way(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Whether the app (`exe` run without --serve) is open, as Windows lists its processes. False when
-/// that can't be told: the in-use check after the service stops still catches it.
-fn app_running(exe: &Path) -> bool {
-    let script = format!(
-        "$p = [IO.Path]::GetFullPath({}); @(Get-CimInstance Win32_Process -Filter 'Name=''inbox.exe''' | Where-Object {{ $_.ExecutablePath -eq $p -and $_.CommandLine -notmatch '--serve' }}).Count",
-        ps_path(exe),
-    );
-    let output = quiet("powershell.exe").args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script]).output();
-    output.is_ok_and(|output| {
-        output.status.success() && String::from_utf8_lossy(&output.stdout).trim().parse::<u32>().is_ok_and(|count| count > 0)
-    })
+fn powershell(script: &str) -> Result<String> {
+    let script = format!("$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); {script}");
+    let output = quiet("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .stdin(Stdio::null()).output().map_err(|e| format!("cannot start PowerShell: {e}"))?;
+    if !output.status.success() { return Err(message(&output)); }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
+
+#[cfg(windows)]
+fn stop_app(exe: &Path) -> Result<bool> {
+    // Only stop the profile service if this installation is actually running it.
+    // Restart Manager identifies each process by PID *and creation time*. Register
+    // just these GUI instances, never other applications or a different install.
+    let script = format!(r#"$exe=[IO.Path]::GetFullPath({})
+Get-CimInstance Win32_Process -Filter "Name='inbox.exe'" | Where-Object {{ $_.ExecutablePath -eq $exe }} | ForEach-Object {{
+    if ($_.CommandLine -match '(?:^|\s)--serve(?:\s|$)') {{ 'service' }}
+    else {{
+        $p=Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue
+        if ($p -and $p.Path -eq $exe) {{ '{{0}} {{1}}' -f $p.Id,$p.StartTime.ToFileTimeUtc() }}
+    }}
+}}"#, ps_path(exe));
+    #[repr(C)]
+    struct Process { pid: u32, time_low: u32, time_high: u32 }
+    let mut processes = Vec::new();
+    let mut service = false;
+    for line in powershell(&script)?.lines() {
+        if line == "service" { service = true; continue; }
+        let (pid, time) = line.split_once(' ').ok_or("missing process identity")?;
+        let time: u64 = time.trim().parse().map_err(|_| "invalid process start time")?;
+        processes.push(Process { pid: pid.parse().map_err(|_| "invalid process ID")?, time_low: time as u32, time_high: (time >> 32) as u32 });
+    }
+    if processes.is_empty() { return Ok(service); }
+    #[link(name = "rstrtmgr")]
+    unsafe extern "system" {
+        fn RmStartSession(handle: *mut u32, flags: u32, key: *mut u16) -> u32;
+        fn RmRegisterResources(handle: u32, nfiles: u32, files: usize, nprocs: u32, procs: *const Process, nsvc: u32, services: usize) -> u32;
+        fn RmShutdown(handle: u32, flags: u32, callback: usize) -> u32;
+        fn RmEndSession(handle: u32) -> u32;
+    }
+    let mut session = 0;
+    let mut key = [0u16; 33]; // CCH_RM_SESSION_KEY + terminating NUL
+    // SAFETY: buffers have the documented layout and length. No forced shutdown
+    // and no automatic restart; setup restarts the background service itself.
+    unsafe {
+        let result = RmStartSession(&mut session, 0, key.as_mut_ptr());
+        if result != 0 { return Err(format!("cannot start Restart Manager: {result}")); }
+        let mut result = RmRegisterResources(session, 0, 0, processes.len() as u32, processes.as_ptr(), 0, 0);
+        if result == 0 { result = RmShutdown(session, 0, 0); }
+        RmEndSession(session);
+        if result != 0 { return Err(format!("could not close Crypt: Restart Manager error {result}")); }
+    }
+    Ok(service)
+}
+
+#[cfg(not(windows))]
+fn stop_app(_: &Path) -> Result<bool> { Ok(false) }
 
 /// Stops the background service the way the app does: `inboxctl service stop` for the default
 /// profile, which waits until it has let the profile go. One that isn't running is already stopped.
@@ -286,7 +327,7 @@ fn stop_service(dir: &Path) {
 
 /// Whether a program file is held by a running process (Windows won't open one for writing).
 fn in_use(path: &Path) -> bool {
-    fs::OpenOptions::new().write(true).open(path).is_err_and(|error| error.raw_os_error() == Some(SHARING_VIOLATION))
+    fs::OpenOptions::new().write(true).open(path).is_err_and(|error| matches!(error.raw_os_error(), Some(SHARING_VIOLATION | ACCESS_DENIED)))
 }
 
 /// Starts the background service now, as the Run key does at sign-in: `inbox.exe --serve`, hidden
