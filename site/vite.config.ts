@@ -26,7 +26,7 @@ function crawlFiles(site: string, base: string): Plugin {
       `- [Homepage as Markdown](${site}/index.md): what Crypt is and the downloads`,
       `- [Privacy policy](${site}/privacy/): data handled, local storage, when data leaves your computer, Limited Use`,
       `- [Terms](${site}/terms/): terms for using Crypt`,
-      "- [Source](https://github.com/anomalyco/crypt): the code",
+      "- [GitHub](https://github.com/anomalyco/crypt): source code and releases",
       "",
       "## Optional",
       "",
