@@ -596,7 +596,20 @@ fn list_pane(s: &App, k: &Kit, a: Arrangement, chrome: Chrome, covered: bool) ->
     let page = turn::page(&page, crate::parts::brief::page(s, k, body));
     // The main landmark: F6 goes from the list to the morning brief and the panes beside it, and
     // comes back to the list it left.
-    let pane = col().key("list-pane").role("main").label("Mail").w_full().h_full().min_h(0.0).child(band).children(places::selection_line(s, k)).child(turn::pages(page));
+    // While the opaque reader pane covers the list, keep the list mounted (preserving scroll
+    // state) but skip painting its hidden rows and glyphs.
+    let pane = col()
+        .key("list-pane")
+        .role("main")
+        .label("Mail")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .opacity(if covered { 0.0 } else { 1.0 })
+        .opacity_motion(rune::Spring::NONE)
+        .child(band)
+        .children(places::selection_line(s, k))
+        .child(turn::pages(page));
     if covered { pane.inert().a11y_hidden() } else { pane }
 }
 

@@ -617,6 +617,7 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
         )
         .virtual_rows_version((mail.list().version, look, (theme::look(), frame::text_x().to_bits(), frame::sender().to_bits(), frame::width().to_bits(), frame::scale().to_bits()), mail.directory().revision, mail.revisions().dir, mail.pick_rev(), mail.snooze_rev(), mail.signins_rev()))
         .on_visible_rows(move |s: &mut S, r: std::ops::Range<usize>| {
+            note_visible_rows(s.mail().list(), r.clone());
             let before = s.mail().list().version;
             s.visible_rows(r);
             s.mail().list().version != before
@@ -674,6 +675,131 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
     col().key("list-frame").transition(rune::Transition::none()).w_full().h_full().min_h(0.0).child(viewport).children(bubble)
 }
 
+/// Last measured cursor row inside `COLUMN_KEY`, so single-row cursor moves (`j`/`k`, nearby
+/// hover) derive the next row's exact offset from deterministic row heights without querying a
+/// newly-keyed `rune::memo::layout` and forcing a second full measure pass (`settle_layout_reads`).
+struct CursorAnchor {
+    rows_key: String,
+    page: String,
+    list_version: u64,
+    density: inbox_core::Density,
+    narrow: bool,
+    col_w_bits: u32,
+    index: usize,
+    item_key: String,
+    y_in_col: f32,
+    min_mounted: usize,
+}
+
+thread_local! {
+    static CURSOR_ANCHOR: std::cell::RefCell<Option<CursorAnchor>> = const { std::cell::RefCell::new(None) };
+    static LAST_VISIBLE_START: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Exact laid-out height of row `i` in the virtual list when it is published and held.
+fn exact_row_height(list: &crate::mail::List, i: usize, look: RowLook) -> Option<f32> {
+    if i >= list.published_end() {
+        return None;
+    }
+    let entry = list.row(i)?;
+    Some(match entry {
+        Row::Heading { .. } if list.bare_heading(i) => 0.0,
+        Row::Heading { .. } => {
+            let first = i == 0 && !list.keeps_air(list.vkey(i));
+            column::header_height(first, look.density)
+        }
+        Row::Thread(_) | Row::Member { .. } => column::row_height(look.density, look.narrow),
+        Row::Stack(st) if st.id == "newsletters" => 0.0,
+        Row::Stack(_) | Row::More { .. } => column::row_height(look.density, false),
+    })
+}
+
+/// Invalidates `CURSOR_ANCHOR` if scrolling upward mounts a non-estimate-height row above it for
+/// the first time (which shifts laid-out Y coordinates below that row).
+fn note_visible_rows(list: &crate::mail::List, r: std::ops::Range<usize>) {
+    LAST_VISIBLE_START.with(|s| s.set(r.start));
+    CURSOR_ANCHOR.with_borrow_mut(|slot| {
+        let Some(a) = slot.as_mut() else { return };
+        if r.start < a.min_mounted {
+            let end = a.min_mounted.min(a.index);
+            let shifted = (r.start..end).any(|i| !matches!(list.row(i), Some(Row::Thread(_) | Row::Member { .. })));
+            if shifted {
+                *slot = None;
+            } else {
+                a.min_mounted = r.start;
+            }
+        }
+    });
+}
+
+fn cursor_geometry(mail: &Mail, item: &Item) -> Option<(f32, f32, f32)> {
+    let (top, col_w) = rune::memo::layout_with(COLUMN_KEY, |r| (r[1], r[2]))?;
+    let rk = rows_key(mail);
+    let item_key = crate::mail::item_key(item);
+    let list = mail.list();
+    let row_look = look(mail);
+    let page = mail.page();
+    let target_idx = list.position(item).filter(|&i| i < list.published_end() && list.vkey(i) == item_key);
+    if let Some(target) = target_idx {
+        let fast = CURSOR_ANCHOR.with_borrow_mut(|slot| {
+            let a = slot.as_mut()?;
+            if a.rows_key != rk
+                || a.page != page
+                || a.list_version != list.version
+                || a.density != row_look.density
+                || a.narrow != row_look.narrow
+                || a.col_w_bits != col_w.to_bits()
+                || a.index >= list.published_end()
+                || list.vkey(a.index) != a.item_key
+                || target.abs_diff(a.index) > 20
+            {
+                return None;
+            }
+            let mut y = a.y_in_col;
+            if target > a.index {
+                for j in a.index..target {
+                    y += exact_row_height(list, j, row_look)?;
+                }
+            } else if target < a.index {
+                for j in target..a.index {
+                    y -= exact_row_height(list, j, row_look)?;
+                }
+            }
+            let h = exact_row_height(list, target, row_look)?;
+            a.index = target;
+            a.item_key.clone_from(&item_key);
+            a.y_in_col = y;
+            Some((col_w, y, h))
+        });
+        if let Some(geom) = fast {
+            return Some(geom);
+        }
+    }
+    let at = rune::memo::layout(&format!("{rk}/{item_key}"))?;
+    let y = at[1] - top;
+    let (w, h) = (at[2], at[3]);
+    if let Some(target) = target_idx {
+        let min_mounted = LAST_VISIBLE_START.with(std::cell::Cell::get).min(target);
+        CURSOR_ANCHOR.with_borrow_mut(|slot| {
+            *slot = Some(CursorAnchor {
+                rows_key: rk,
+                page,
+                list_version: list.version,
+                density: row_look.density,
+                narrow: row_look.narrow,
+                col_w_bits: col_w.to_bits(),
+                index: target,
+                item_key,
+                y_in_col: y,
+                min_mounted,
+            });
+        });
+    } else {
+        CURSOR_ANCHOR.with_borrow_mut(|slot| *slot = None);
+    }
+    Some((w, y, h))
+}
+
 /// The cursor (Superhuman's highlight): one fill under the rows, as wide as a row's and as tall,
 /// radius 2, moved to the cursor's row by a translate on the cursor's curve (256 ms expo-out,
 /// retargeting from where it is) while the rows' own state changes in the frame it moves. The
@@ -685,8 +811,7 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
 /// layer until it is, so it lands there rather than sliding across the whole list.
 fn cursor_layer(k: &Kit, mail: &Mail) -> Option<El> {
     let item = mail.cursor()?;
-    let at = rune::memo::layout(&format!("{}/{}", rows_key(mail), crate::mail::item_key(&item)))?;
-    let top = rune::memo::layout_with(COLUMN_KEY, |r| r[1])?;
+    let (w, y, h) = cursor_geometry(mail, &item)?;
     let i = theme::ink(k.dark);
     let keys = state_of(mail, Some(&item)) == RowState::Focused;
     let picked = matches!(&item, Item::Thread(key) if mail.is_picked(key));
@@ -695,13 +820,13 @@ fn cursor_layer(k: &Kit, mail: &Mail) -> Option<El> {
         rune::el()
             .key("list-cursor")
             .absolute(inset, 0.0)
-            .w((at[2] - 2.0 * inset).max(0.0))
-            .h(at[3])
+            .w((w - 2.0 * inset).max(0.0))
+            .h(h)
             .radius(theme::radius::ROW)
             .fill(if keys { i.list_cursor } else { i.selected })
             // Its size and colour land at once; only the move travels.
             .motion(rune::Spring::NONE)
-            .offset(0.0, at[1] - top)
+            .offset(0.0, y)
             .offset_motion(theme::motion::CURSOR)
             .opacity(if picked { 0.0 } else { 1.0 })
             .opacity_motion(theme::motion::FADE)

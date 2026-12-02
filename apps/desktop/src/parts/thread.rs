@@ -3037,10 +3037,18 @@ pub(crate) fn card(k: &Kit, id: &str, look: ReaderLook, reach: f32, designed: bo
     card_frame(k, id, look, reach, designed, col().w_full().child(head).child(body.mt(BODY_GAP)))
 }
 
+/// White at `DESIGNED_CARD` over `page` flattened to an opaque colour matching GPU 8-bit sRGB
+/// blending, so Rune's shadow banding (`bands::push_shadow`) skips the card's interior.
+fn designed_card_fill(page: rune::Color) -> rune::Color {
+    let a = (DESIGNED_CARD * 255.0).round() / 255.0;
+    let mix = |g: f32| rune::color::srgb_decode(a + (1.0 - a) * rune::color::srgb_encode(g));
+    rune::Color { r: mix(page.r), g: mix(page.g), b: mix(page.b), a: 1.0 }
+}
+
 /// The card round `content` (`card`): `content` is a message whole, its head over its body.
 fn card_frame(k: &Kit, id: &str, look: ReaderLook, reach: f32, designed: bool, content: El) -> El {
     let i = theme::ink(k.dark);
-    let fill = if designed && k.dark { rune::Color::WHITE.alpha(DESIGNED_CARD) } else { i.card };
+    let fill = if designed && k.dark { designed_card_fill(i.page) } else { i.card };
     let c = col()
         .key(format!("card-{id}"))
         .w(reach_width(look, reach))

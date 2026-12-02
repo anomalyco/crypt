@@ -712,6 +712,16 @@ pub fn more_row(k: &Kit, hidden: usize, unread: usize, density: Density, state: 
     frame(k, row_height(density, false), state, false, content).role("option").label(label)
 }
 
+/// Exact height of [`header_row`] for `first` and `density` at the current window width.
+pub fn header_height(first: bool, density: Density) -> f32 {
+    if f::phone() {
+        let top = if first { 2.0 } else { 22.0 + step(density, 4.0) };
+        top + 28.0
+    } else {
+        HEADING_H
+    }
+}
+
 /// A day's heading ("Today", "Earlier this week", "October"): Superhuman's 48 pt block, its words
 /// 12/16 at 600 in the quiet tone on the rows' text edge, 22 over them and 10 under, so the rows
 /// keep their rhythm round it. A phone's width keeps its own.
