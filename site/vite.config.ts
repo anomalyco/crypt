@@ -23,7 +23,7 @@ function crawlFiles(site: string, base: string): Plugin {
       "",
       "## Docs",
       "",
-      `- [Homepage as Markdown](${site}/index.md): what Crypt is, how it works, Gmail access, downloads`,
+      `- [Homepage as Markdown](${site}/index.md): what Crypt is and the downloads`,
       `- [Privacy policy](${site}/privacy/): data handled, local storage, when data leaves your computer, Limited Use`,
       `- [Terms](${site}/terms/): terms for using Crypt`,
       "- [Source](https://github.com/anomalyco/crypt): the code",
@@ -88,12 +88,20 @@ export default defineConfig(({ mode }) => {
       target: "es2022",
       outDir: resolve(import.meta.dirname, "dist", base.slice(1)),
       emptyOutDir: true,
+      // The homepage film (src/show/) loads only when it is launched, never with the page: no modulepreload links,
+      // no polyfill and no preload helper in the page's script (the film's chunk has no dependencies to preload).
+      modulePreload: false,
       rollupOptions: {
         input: {
           main: resolve(import.meta.dirname, "index.html"),
           privacy: resolve(import.meta.dirname, "privacy/index.html"),
           terms: resolve(import.meta.dirname, "terms/index.html"),
           notFound: resolve(import.meta.dirname, "404.html"),
+        },
+        output: {
+          // The lazy film chunk is named for what it is, so the built pages can be checked for any reference to it.
+          chunkFileNames: (chunk) =>
+            chunk.facadeModuleId?.includes("/src/show/") ? "assets/show-[hash].js" : "assets/[name]-[hash].js",
         },
       },
     },

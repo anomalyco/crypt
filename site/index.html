@@ -48,189 +48,58 @@
       }
     </script>
   </head>
-  <body>
+  <body class="home-page">
     <a class="skip" href="#main">Skip to content</a>
     <header class="top top-home" id="topbar">
       <a class="brand" href="./" aria-label="Crypt home"
-        ><span class="brand-icon"><img src="/icon-192.png" width="28" height="28" alt="" /><span class="unread-badge" id="badge" aria-hidden="true"></span></span
+        ><span class="brand-icon"><img src="/icon-56.webp" width="28" height="28" alt="" /><span class="unread-badge" id="badge" aria-hidden="true"></span></span
         >Crypt</a
       >
-      <nav aria-label="Site">
-        <a class="optional" href="#how">How it works</a>
-        <a class="optional" href="#gmail">Gmail</a>
-        <a href="#download">Download</a>
-        <a href="privacy/">Privacy</a>
-      </nav>
     </header>
 
-    <main id="main">
-      <section class="hero-stage" id="hero-stage" aria-labelledby="title" tabindex="-1">
-        <div class="stage-home" id="home">
-          <div class="hero-copy" id="hero">
-            <h1 id="title">Crypt</h1>
-            <p class="tagline">Your mail, on your machines.</p>
-            <p class="hero-cta"><a class="button" id="hero-dl" href="#download">Download</a></p>
-            <div class="hero-meta">
-              <p class="platforms">
-                <a href="#download">macOS</a><span class="sep" aria-hidden="true">·</span><a href="#download">Windows</a
-                ><span class="sep" aria-hidden="true">·</span><a href="#download">Linux</a>
-              </p>
-              <p class="hero-note">Beta · iOS coming soon · Outlook not yet</p>
-            </div>
-          </div>
-          <img
-            class="rest-shot"
-            id="rest-shot"
-            src="/show/shots/desktop-open-first.webp"
-            width="2160"
-            height="1350"
-            fetchpriority="high"
-            alt="Crypt’s inbox in dark mode: demo mail in Important, grouped by day."
-          />
-          <button class="trigger" id="trigger" type="button" aria-label="Watch me clear my inbox" aria-keyshortcuts="E Space" hidden></button>
-          <p class="hint" id="hint" aria-hidden="true">Watch me clear my inbox <span class="keycap">E</span></p>
-        </div>
-
-        <canvas class="stage-canvas" id="canvas" aria-hidden="true"></canvas>
-        <p class="caption-bar" id="caption" aria-live="off"></p>
-        <div class="controls-bar" id="controls">
-          <button class="ctrl-btn" id="mute" type="button" aria-pressed="false">Mute</button>
-          <button class="ctrl-btn" id="replay" type="button">Replay</button>
-          <button class="ctrl-btn" id="exit" type="button">Exit</button>
-        </div>
+    <main id="main" class="home">
+      <section class="hero" aria-labelledby="title">
+        <button class="egg" id="egg-trigger" type="button" aria-label="Watch me clear my inbox">
+          <img src="/head-idle.webp" width="96" height="106" alt="" decoding="async" fetchpriority="high" />
+        </button>
+        <h1 id="title">Crypt</h1>
+        <p class="tagline">Your mail, on your machines.</p>
       </section>
 
-      <section class="section" id="download" aria-labelledby="download-title">
-        <header class="section-head">
-          <h2 id="download-title">Download the beta</h2>
-          <p class="label">Signed dev-channel builds</p>
-        </header>
-        <div class="grid downloads">
-          <div class="cell platform" id="download-macos">
-            <p class="label">01 / macOS</p>
-            <h3>macOS</h3>
-            <p>Signed disk images for Apple silicon and Intel Macs.</p>
-            <p class="label dl-group">Disk image</p>
-            <ul class="dl-list">
-              <li><a href="https://anoma.ly/release/crypt/desktop/dev/macos-arm64-dmg"><span>Apple silicon</span><span class="kind">DMG</span></a></li>
-              <li><a href="https://anoma.ly/release/crypt/desktop/dev/macos-x64-dmg"><span>Intel</span><span class="kind">DMG</span></a></li>
-            </ul>
-          </div>
-          <div class="cell platform" id="download-windows">
-            <p class="label">02 / Windows</p>
-            <h3>Windows</h3>
-            <p>Signed installer for Windows on x64.</p>
-            <p class="label dl-group">Installer</p>
-            <ul class="dl-list">
-              <li><a href="https://anoma.ly/release/crypt/desktop/dev/windows-x64-setup"><span>Windows x64</span><span class="kind">Setup</span></a></li>
-            </ul>
-          </div>
-          <div class="cell platform" id="download-linux">
-            <p class="label">03 / Linux</p>
-            <h3>Linux</h3>
-            <p>An AppImage, a Debian package or the install script.</p>
-            <p class="label dl-group">AppImage</p>
-            <ul class="dl-list">
-              <li><a href="https://anoma.ly/release/crypt/desktop/dev/linux-x64-appimage"><span>x64</span><span class="kind">AppImage</span></a></li>
-              <li><a href="https://anoma.ly/release/crypt/desktop/dev/linux-arm64-appimage"><span>arm64</span><span class="kind">AppImage</span></a></li>
-            </ul>
-            <p class="label dl-group">Debian / Ubuntu (.deb)</p>
-            <ul class="dl-list">
-              <li><a href="https://anoma.ly/release/crypt/desktop/dev/linux-x64-deb"><span>x64</span><span class="kind">.deb</span></a></li>
-              <li><a href="https://anoma.ly/release/crypt/desktop/dev/linux-arm64-deb"><span>arm64</span><span class="kind">.deb</span></a></li>
-            </ul>
-            <p class="label dl-group">Install script</p>
-            <ul class="dl-list">
-              <li><a href="https://anoma.ly/release/crypt/desktop/dev/linux-install"><span>install-crypt.sh</span><span class="kind">Script</span></a></li>
-            </ul>
-            <p class="cmd">
-              <code>CRYPT_CHANNEL=dev bash install-crypt.sh</code
-              ><button class="copy" type="button" data-copy="CRYPT_CHANNEL=dev bash install-crypt.sh" hidden>Copy</button>
-            </p>
-          </div>
+      <section class="downloads" id="download" aria-label="Download">
+        <div class="dl">
+          <h2>macOS</h2>
+          <ul class="dl-list">
+            <li><a href="https://anoma.ly/release/crypt/desktop/dev/macos-arm64-dmg"><span>Apple silicon</span><span class="kind">DMG</span></a></li>
+            <li><a href="https://anoma.ly/release/crypt/desktop/dev/macos-x64-dmg"><span>Intel</span><span class="kind">DMG</span></a></li>
+          </ul>
         </div>
-        <p class="small">
-          Signed dev-channel beta builds for macOS, Windows and Linux. iOS is coming soon. Outlook accounts aren’t supported yet.
-          The source is on <a href="https://github.com/anomalyco/crypt">GitHub</a>.
-        </p>
-      </section>
-
-      <section class="section" id="how" aria-labelledby="how-title">
-        <header class="section-head">
-          <h2 id="how-title">How it works</h2>
-          <p class="label">No Crypt account</p>
-        </header>
-        <p class="intro">
-          Crypt is a local-first mail client for Gmail and IMAP. A small server on your own Mac or PC downloads your mail and keeps it
-          there; the desktop app, a browser page and your phone are windows onto it.
-        </p>
-        <div class="grid">
-          <div class="cell">
-            <p class="label">01 / Your computer</p>
-            <h3>It lives on your Mac or PC</h3>
-            <p>
-              Crypt’s background server fetches your mail directly from Gmail or your IMAP provider and stores it on your computer.
-            </p>
-          </div>
-          <div class="cell">
-            <p class="label">02 / Your devices</p>
-            <h3>Read it anywhere</h3>
-            <p>
-              The desktop app, a browser and your phone connect to your server over your home network or tailnet. Join a second Mac and
-              they share the mail.
-            </p>
-          </div>
-          <div class="cell">
-            <p class="label">03 / Direct connection</p>
-            <h3>Straight from your provider</h3>
-            <p>
-              Mail syncs directly between your provider and your computers. Anomaly never receives your app passwords or sign-in tokens.
-              Optional remote access routes encrypted traffic that the relay cannot read.
-            </p>
-          </div>
+        <div class="dl">
+          <h2>Windows</h2>
+          <ul class="dl-list">
+            <li><a href="https://anoma.ly/release/crypt/desktop/dev/windows-x64-setup"><span>x64</span><span class="kind">Installer</span></a></li>
+          </ul>
         </div>
-        <div class="pair">
-          <figure class="shot">
-            <img src="/shots/join-1600.webp" width="1600" height="1000" loading="lazy" alt="Crypt asking “Join Mac Studio? This Mac will show the mail on Mac Studio.” over a demo inbox." />
-            <figcaption>Joining a second Mac: it shows the mail the first one holds.</figcaption>
-          </figure>
-          <figure class="shot">
-            <img src="/shots/phone-780.webp" width="780" height="1688" loading="lazy" alt="Crypt in a phone’s browser, showing the same demo inbox." />
-          </figure>
-        </div>
-      </section>
-
-      <section class="section" id="gmail" aria-labelledby="gmail-title">
-        <header class="section-head">
-          <h2 id="gmail-title">Connecting Gmail</h2>
-        </header>
-        <div class="split">
-          <div class="prose">
-            <p>To add Gmail or Google Workspace, create an <a href="https://myaccount.google.com/apppasswords">app password</a>.
-              Crypt uses it to read and manage mail over IMAP and send over SMTP. You never enter your Google Account password in Crypt.</p>
-            <p>An app password gives Crypt full mailbox access, including sending and deleting mail. Your Gmail IMAP settings determine
-              what happens when you delete a message. It does not grant access to your contacts, calendar or Drive.</p>
-          </div>
-          <div class="prose">
-            <p>Crypt keeps the app password in your computer’s credential store. You can revoke it on Google’s App passwords page.</p>
-            <p>Accounts already signed in with Google keep working. See the <a href="privacy/#google">privacy policy</a>
-              for how Crypt uses their permissions and how to disconnect them.</p>
-          </div>
+        <div class="dl">
+          <h2>Linux</h2>
+          <ul class="dl-list">
+            <li><a href="https://anoma.ly/release/crypt/desktop/dev/linux-x64-appimage"><span>x64</span><span class="kind">AppImage</span></a></li>
+            <li><a href="https://anoma.ly/release/crypt/desktop/dev/linux-arm64-appimage"><span>arm64</span><span class="kind">AppImage</span></a></li>
+            <li><a href="https://anoma.ly/release/crypt/desktop/dev/linux-x64-deb"><span>x64</span><span class="kind">.deb</span></a></li>
+            <li><a href="https://anoma.ly/release/crypt/desktop/dev/linux-arm64-deb"><span>arm64</span><span class="kind">.deb</span></a></li>
+            <li><a href="https://anoma.ly/release/crypt/desktop/dev/linux-install"><span>install-crypt.sh</span><span class="kind">Script</span></a></li>
+          </ul>
+          <p class="cmd">
+            <code>CRYPT_CHANNEL=dev bash install-crypt.sh</code
+            ><button class="copy" type="button" data-copy="CRYPT_CHANNEL=dev bash install-crypt.sh">Copy</button>
+          </p>
         </div>
       </section>
     </main>
 
-    <footer class="foot">
-      <span>© 2026 Anomaly Innovations, Inc.</span>
-      <nav aria-label="Footer">
-        <a href="privacy/">Privacy</a>
-        <a href="terms/">Terms</a>
-        <a href="https://github.com/anomalyco/crypt">Source</a>
-        <a href="mailto:crypt@nightmail.dev">crypt@nightmail.dev</a>
-        <a href="https://anoma.ly">Anomaly</a>
-      </nav>
+    <footer class="foot foot-home">
+      <nav aria-label="Legal"><a href="privacy/">Privacy</a><span aria-hidden="true">·</span><a href="terms/">Terms</a></nav>
     </footer>
-    <script type="module" src="/src/download.js"></script>
-    <script type="module" src="/src/show/main.js"></script>
+    <script type="module" src="/src/boot.js"></script>
   </body>
 </html>

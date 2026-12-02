@@ -1,11 +1,11 @@
-// The homepage stage. At rest it is Crypt's hero: the copy, the real inbox capture and the little character
-// perched on it. Clicking him (or E / Space near the top) plays "Watching You" over the whole viewport, then the
-// page becomes a page again. Everything the show draws is a function of t (see scene.js), so
-// window.__cryptShow.seek(t) lands on the exact frame.
+// "Watching You", the homepage's hidden film. boot.js imports this module only when the character on the homepage
+// is pressed (or at once with ?capture, ?autoplay or ?at), so nothing here, and none of the film's media, loads
+// with the page. launchShow() lays a full-screen stage over the page, plays the film on a canvas under the real
+// top bar (which glitches with it), then fades away and leaves the page exactly as it was.
 //
-// Only the resting capture and the font load with the page. The voice, the clips, the other captures and the
-// sound effects start loading when the character is hovered, focused or pressed (or at once with ?capture,
-// ?autoplay or ?at).
+// Everything the film draws is a function of t (see scene.js), so window.__cryptShow.seek(t) lands on the exact
+// frame. The stage opens and closes on the page's own character: the canvas draws him over the <img>.
+import showCss from "./show.css?inline"
 import { createShowController } from "./stage.js"
 import { DURATION, VOICE_URL, WORDS, lineAt } from "./tape.js"
 import { CLIP_FILES, END, KEYS, PEAKS, SHOT_FILES, T, TAIL, clamp, clipTimesAt, createScene, domAt, ss } from "./scene.js"
@@ -31,34 +31,51 @@ const SFX_CUES = [
 ]
 
 const BASE = import.meta.env.BASE_URL
-// A click that arrives before the media has loaded waits this long at most, then plays with what it has.
+// A press that arrives before the media has loaded waits this long at most, then plays with what it has.
 const START_WAIT_MS = 10000
+// The egg fills this share of head-idle.webp's height, centred (168 of 440 px is his radius).
+const EGG_R = 168 / 440
+const FADE_MS = 220
 
-const $ = (id) => document.getElementById(id)
 const root = document.documentElement
-const stage = $("hero-stage")
-const canvas = $("canvas")
-const home = $("home")
-const hero = $("hero")
-const restShot = $("rest-shot")
-const trigger = $("trigger")
-const hint = $("hint")
+const $ = (id) => document.getElementById(id)
 const topbar = $("topbar")
 const badge = $("badge")
-const caption = $("caption")
-const controls = $("controls")
-const mute = $("mute")
-const replay = $("replay")
-const exit = $("exit")
+const egg = $("egg-trigger")
 
 const params = new URLSearchParams(location.search)
 const capture = params.has("capture")
 const eager = capture || params.has("autoplay") || params.has("at")
-if (capture) root.dataset.capture = ""
-root.dataset.show = "idle"
 const reducedQuery = matchMedia("(prefers-reduced-motion: reduce)")
 
-// ───────────────────────────── media ─────────────────────────────
+// ───────────────────────────── the stage ─────────────────────────────
+
+function h(tag, props, ...kids) {
+  const el = document.createElement(tag)
+  for (const [k, v] of Object.entries(props)) {
+    if (k === "text") el.textContent = v
+    else el.setAttribute(k, v)
+  }
+  el.append(...kids)
+  return el
+}
+const canvas = h("canvas", { class: "show-canvas", id: "show-canvas", "aria-hidden": "true" })
+const dot = h("span", { class: "show-dot", id: "show-dot", "aria-hidden": "true", hidden: "" })
+const caption = h("p", { class: "caption-bar", id: "show-caption", "aria-live": "off" })
+const mute = h("button", { class: "ctrl-btn", id: "show-mute", type: "button", "aria-pressed": "false", text: "Mute" })
+const replay = h("button", { class: "ctrl-btn", id: "show-replay", type: "button", text: "Replay" })
+const exit = h("button", { class: "ctrl-btn", id: "show-exit", type: "button", text: "Exit" })
+const controls = h("div", { class: "controls-bar", id: "show-controls" }, mute, replay, exit)
+const overlay = h(
+  "div",
+  { id: "show-overlay", role: "dialog", "aria-modal": "true", "aria-label": "Watching You", tabindex: "-1" },
+  canvas,
+  dot,
+  caption,
+  controls,
+)
+
+// ───────────────────────────── media, fetched only once the film is launched ─────────────────────────────
 
 const decoded = (img) =>
   new Promise((resolve) => {
@@ -74,11 +91,11 @@ function loadImage(src) {
   return { img, ready: decoded(img) }
 }
 
-function loadVideo(base) {
+function makeVideo(base) {
   const v = document.createElement("video")
   v.muted = true
   v.playsInline = true
-  v.preload = "auto"
+  v.preload = "none"
   v.crossOrigin = "anonymous"
   for (const [ext, type] of [
     ["webm", "video/webm"],
@@ -89,45 +106,43 @@ function loadVideo(base) {
     s.type = type
     v.appendChild(s)
   }
-  const ready = new Promise((resolve) => {
-    if (v.readyState >= 3) return resolve()
+  return v
+}
+
+function videoReady(v) {
+  return new Promise((resolve) => {
     const done = () => {
       v.removeEventListener("canplaythrough", done)
       v.removeEventListener("loadeddata", done)
       v.removeEventListener("error", done)
       resolve()
     }
-    v.addEventListener("canplaythrough", done, { once: true })
-    v.addEventListener("loadeddata", done, { once: true })
-    v.addEventListener("error", done, { once: true })
+    v.addEventListener("canplaythrough", done)
+    v.addEventListener("loadeddata", done)
+    v.addEventListener("error", done)
+    v.preload = "auto"
     v.load()
   })
-  return { img: v, ready }
 }
 
-// The resting capture is the page's own <img>: it loads with the page and the canvas draws from it.
-const IM = { openFirst: restShot }
+const IM = {}
 const VIDEOS = {}
-const firstReady = decoded(restShot)
-const shown = (im) => !!(im && im.complete && im.naturalWidth > 0)
+for (const [key, file] of Object.entries(CLIP_FILES)) {
+  IM[key] = VIDEOS[key] = makeVideo(BASE + "show/clips/" + file.replace(/\.mp4$/, ""))
+}
 
 let showCtl = null
 let assets = null
 let assetsDone = false
 function preload() {
   if (assets) return assets
-  const waits = [firstReady]
+  const waits = []
   for (const [key, file] of Object.entries(SHOT_FILES)) {
-    if (IM[key]) continue
     const l = loadImage(BASE + "show/shots/" + file)
     IM[key] = l.img
     waits.push(l.ready)
   }
-  for (const [key, file] of Object.entries(CLIP_FILES)) {
-    const l = loadVideo(BASE + "show/clips/" + file.replace(/\.mp4$/, ""))
-    IM[key] = VIDEOS[key] = l.img
-    waits.push(l.ready)
-  }
+  for (const v of Object.values(VIDEOS)) waits.push(videoReady(v))
   if (showCtl) waits.push(showCtl.preloadVoice())
   // Into the HTTP cache, so each cue's <audio> starts without a wait. They never hold up the start.
   if (!capture) {
@@ -194,97 +209,69 @@ const ctx = canvas.getContext("2d")
 let W = 1
 let H = 1
 let dpr = 1
-const px = (el, name, value) => {
-  el.style[name] = value + "px"
-}
 
-// CSS lays out the hero and the resting capture; the canvas draws the pane exactly where the <img> sits.
+// The film's own layout, except where it rests: he rests exactly on the page's <img> (the button's box, which
+// the hover lift never moves), and the inbox rests folded away behind him, so it grows out of him as the film
+// starts and goes back into him at the end.
 function resize() {
-  W = Math.max(1, stage.clientWidth)
-  H = Math.max(1, stage.clientHeight)
+  W = Math.max(1, overlay.clientWidth || innerWidth)
+  H = Math.max(1, overlay.clientHeight || innerHeight)
   dpr = Math.min(window.devicePixelRatio || 1, 2)
   const w = Math.round(W * dpr)
-  const h = Math.round(H * dpr)
-  if (canvas.width !== w || canvas.height !== h) {
+  const hh = Math.round(H * dpr)
+  if (canvas.width !== w || canvas.height !== hh) {
     canvas.width = w
-    canvas.height = h
+    canvas.height = hh
   }
-  const s = stage.getBoundingClientRect()
-  const r = restShot.getBoundingClientRect()
-  const L = scene.layout(W, H, r.top - s.top - (W < 760 ? 44 : 64))
-  if (r.width > 0) {
-    L.rest = { x: r.left - s.left, y: r.top - s.top, w: r.width, h: r.width / 1.6 }
-    const R = L.small ? 24 : 32
-    L.restHead = { x: L.rest.x + L.rest.w - (L.small ? 42 : 78), y: L.rest.y - R * 0.74, R }
-  }
-  measureBadge()
+  const L = scene.layout(W, H, H * 0.3)
+  const r = egg ? egg.getBoundingClientRect() : null
+  if (r && r.height > 0) L.restHead = { x: r.left + r.width / 2, y: r.top + r.height / 2, R: r.height * EGG_R }
   const head = L.restHead
-  px(trigger, "left", head.x - head.R * 1.05)
-  px(trigger, "top", head.y - head.R * 1.15)
-  px(trigger, "width", head.R * 2.1)
-  px(trigger, "height", head.R * 2.25)
-  px(hint, "right", W - (head.x - head.R * 1.3))
-  px(hint, "top", head.y - 10)
+  const pw = head.R * 1.2
+  L.rest = { x: head.x - pw / 2, y: head.y - pw / 3.2, w: pw, h: pw / 1.6 }
+  dot.style.left = head.x + head.R * 0.9 + "px"
+  dot.style.top = head.y - head.R * 1.05 + "px"
+  measureBadge()
 }
 
-// Where the unread badge sits on the real top bar, without the show's glitch transforms, so the canvas can
-// throw sparks from it. "666" is ~28px wide and grows leftwards from the badge's right edge.
+// Where the unread badge sits on the real top bar, without the film's glitch transforms, so the canvas can throw
+// sparks from it. "666" is ~28px wide and grows leftwards from the badge's right edge.
 function measureBadge() {
   const tb = topbar.style.transform
   const bt = badge.style.transform
   topbar.style.transform = ""
   badge.style.transform = ""
   const r = badge.getBoundingClientRect()
-  const s = stage.getBoundingClientRect()
   topbar.style.transform = tb
   badge.style.transform = bt
-  if (r.width || r.height) scene.setAnchors({ badge: { x: r.right - s.left - 14, y: r.top - s.top + r.height / 2 } })
+  if (r.width || r.height) scene.setAnchors({ badge: { x: r.right - 14, y: r.top + r.height / 2 } })
 }
 
 // ───────────────────────────── idle: he watches the pointer ─────────────────────────────
 
 const look = { x: 0, y: 0, on: 0 }
 const pointer = { x: 0, y: 0, seen: false }
-const hover = { v: 0, target: 0 }
 let lastFrame = performance.now()
-addEventListener(
-  "pointermove",
-  (e) => {
-    if (e.pointerType === "touch") return
-    pointer.x = e.clientX
-    pointer.y = e.clientY
-    pointer.seen = true
-  },
-  { passive: true },
-)
-document.addEventListener("pointerleave", () => {
-  pointer.seen = false
-})
-const lean = (on) => () => {
-  hover.target = on
-  if (on) preload()
+function onPointer(e) {
+  if (e.pointerType === "touch") return
+  pointer.x = e.clientX
+  pointer.y = e.clientY
+  pointer.seen = true
 }
-trigger.addEventListener("pointerenter", lean(1))
-trigger.addEventListener("pointerleave", lean(0))
-trigger.addEventListener("focus", lean(1))
-trigger.addEventListener("blur", lean(0))
-trigger.addEventListener("pointerdown", () => preload(), { passive: true })
 
 function follow() {
   const now = performance.now()
   const dt = Math.min(0.05, (now - lastFrame) / 1000)
   lastFrame = now
-  const s = stage.getBoundingClientRect()
   const head = scene.head
-  const dx = pointer.x - s.left - head.x
-  const dy = pointer.y - s.top - head.y
+  const dx = pointer.x - head.x
+  const dy = pointer.y - head.y
   const d = Math.hypot(dx, dy) || 1
   const reach = clamp(d / (head.R * 1.6), 0, 1)
   const k = 1 - Math.exp(-dt * 11)
   look.x += ((dx / d) * reach - look.x) * k
   look.y += ((dy / d) * reach - look.y) * k
   look.on += ((pointer.seen ? 1 : 0) - look.on) * (1 - Math.exp(-dt * 7))
-  hover.v += (hover.target - hover.v) * (1 - Math.exp(-dt * 14))
 }
 
 // ───────────────────────────── DOM, written only when a value changes ─────────────────────────────
@@ -338,7 +325,7 @@ function setCaption(line) {
   })
 }
 function updateCaption(t) {
-  // Hidden while idle and once the show has ended.
+  // Hidden while idle and once the film has ended.
   const line = t >= 0 && t < END ? lineAt(t) : null
   setCaption(line)
   if (!line) return show(caption, 0)
@@ -351,12 +338,8 @@ function updateCaption(t) {
   show(caption, ss(line.start - 0.08, line.start + 0.02, t) * (1 - ss(line.end + 0.22, line.end + 0.35, t)))
 }
 
-let surface = ""
 function updateDom(t, phase) {
   const s = domAt(t)
-  setStyle(hero, "transform", s.heroY ? "translate3d(0," + s.heroY.toFixed(2) + "px,0)" : "")
-  show(hero, s.heroO)
-
   const tb = s.topbar
   setStyle(
     topbar,
@@ -380,14 +363,8 @@ function updateDom(t, phase) {
     setStyle(badge, "visibility", "hidden")
   }
 
-  show(controls, s.controlsO)
-  // The page is a page again once the hero is back: he can be clicked to go again.
-  const next = t < 0 ? "idle" : t >= T.home ? "home" : "show"
-  if (next !== surface) {
-    surface = next
-    home.inert = next === "show"
-    setStyle(trigger, "visibility", next === "show" ? "hidden" : "visible")
-  }
+  // While the media loads, Exit is already there.
+  show(controls, pending ? 1 : s.controlsO)
   const ended = phase === "ended" || t >= END
   if (mute.hidden !== ended) mute.hidden = ended
   if (exit.hidden !== ended) exit.hidden = ended
@@ -418,20 +395,9 @@ function sound(t, sfx, fireCue) {
 
 // ───────────────────────────── painting ─────────────────────────────
 
-// Off screen and not playing, the idle loop skips the canvas entirely.
-let visible = true
-if ("IntersectionObserver" in window) {
-  new IntersectionObserver((entries) => {
-    visible = entries[entries.length - 1].isIntersecting
-    if (visible) repaint()
-  }).observe(stage)
-}
-
 let last = null
-let painted = false
 function paint(f) {
   last = f
-  if (!capture && !visible && f.phase !== "playing") return
   const { t } = f
   if (!capture && (t < 0 || f.phase === "ended")) follow()
   if (!capture) syncVideosLive(t, f.phase)
@@ -442,157 +408,188 @@ function paint(f) {
     capture,
     dpr,
     look: capture ? null : look,
-    hover: capture ? 0 : hover.v,
+    hover: 0,
     reduced: !capture && reducedQuery.matches,
   })
   updateDom(t, f.phase)
-  // The canvas now shows the capture, so the <img> under it steps aside (it keeps its place in the layout).
-  if (!painted && shown(restShot)) {
-    painted = true
-    stage.dataset.live = ""
-  }
 }
 function repaint() {
   if (last) paint(last)
 }
-
-// While the show plays, the page is locked and the stage holds the whole viewport (CSS keys off data-show).
-function onPhase(next) {
-  root.dataset.show = next
+function relayout() {
   resize()
+  repaint()
 }
 
-resize()
-trigger.hidden = false
-showCtl = createShowController({
-  voiceUrl: VOICE_URL,
-  duration: DURATION,
-  tailSeconds: TAIL,
-  sfxCues: SFX_CUES,
-  onPhaseChange: onPhase,
-  onRender(f) {
-    paint(f)
-    if (live && f.phase === "playing") sound(f.t, f.sfx, f.fireCue)
-  },
-})
-root.dataset.show = showCtl.phase
+// ───────────────────────────── open, play, close ─────────────────────────────
 
-// ───────────────────────────── start, stop ─────────────────────────────
-
+let mounted = false
+let closing = 0
 let pending = 0
 let seq = 0
+
+function injectStyle() {
+  if ($("show-style")) return
+  const style = document.createElement("style")
+  style.id = "show-style"
+  style.textContent = showCss
+  document.head.append(style)
+}
+
+const page = () => document.querySelectorAll("body > main, body > footer")
+
+function mount() {
+  if (mounted) {
+    if (closing) {
+      clearTimeout(closing)
+      closing = 0
+      overlay.dataset.state = "open"
+    }
+    return
+  }
+  mounted = true
+  root.dataset.show = showCtl ? showCtl.phase : "idle"
+  if (capture) root.dataset.capture = ""
+  // The page under the stage is out of reach until it closes; the top bar stays on top of it.
+  for (const el of page()) el.inert = true
+  document.body.append(overlay)
+  if (scrollX || scrollY) scrollTo(0, 0)
+  resize()
+  overlay.getBoundingClientRect() // commit opacity 0, so the stage fades in
+  overlay.dataset.state = "open"
+  addEventListener("keydown", onKey)
+  addEventListener("resize", relayout)
+  addEventListener("pointermove", onPointer, { passive: true })
+  if (!capture) overlay.focus({ preventScroll: true })
+}
+
 function settlePending() {
   pending = 0
-  delete trigger.dataset.loading
+  dot.hidden = true
 }
+
 function begin() {
   settlePending()
-  // The hero goes inert under the show; keep keyboard focus on the stage so Escape and Space still work.
-  const refocus = home.contains(document.activeElement)
-  if (window.scrollY || window.scrollX) window.scrollTo(0, 0)
   live = true
-  hover.target = 0
   showCtl.start()
-  if (refocus) stage.focus({ preventScroll: true })
 }
+
 function start() {
   if (capture || pending) return
   const ready = preload()
   if (assetsDone) return begin()
-  // Not loaded yet: unlock the voice inside this gesture, show a quiet dot on him, and go when it's here.
+  // Not loaded yet: unlock the voice inside this press (if boot.js didn't), show a quiet dot beside him, and go
+  // when it's here.
   showCtl.prime()
   const id = ++seq
   pending = id
-  trigger.dataset.loading = ""
+  dot.hidden = false
+  repaint()
   Promise.race([ready, new Promise((resolve) => setTimeout(resolve, START_WAIT_MS))]).then(() => {
     if (pending === id) begin()
   })
 }
-function reset() {
-  settlePending()
-  if (capture) return
+
+// Exit, Escape or the film's end: everything stops, the stage fades, and the page is the page again.
+function close() {
+  if (!mounted || closing) return
   live = false
-  showCtl.reset()
+  settlePending()
+  showCtl.stop()
+  for (const v of Object.values(VIDEOS)) v.pause()
+  overlay.dataset.state = "closing"
+  closing = setTimeout(finishClose, reducedQuery.matches ? 0 : FADE_MS)
 }
 
-// ?autoplay=1 starts inside the controller.
-if (showCtl.phase === "playing" && params.has("autoplay") && !params.has("at")) live = true
+function finishClose() {
+  clearTimeout(closing)
+  closing = 0
+  const refocus = overlay.contains(document.activeElement) || document.activeElement === document.body
+  mounted = false
+  overlay.remove()
+  delete overlay.dataset.state
+  removeEventListener("keydown", onKey)
+  removeEventListener("resize", relayout)
+  removeEventListener("pointermove", onPointer)
+  delete root.dataset.show
+  delete root.dataset.phase
+  for (const el of page()) el.inert = false
+  // The top bar and its badge go back to exactly what the page drew.
+  topbar.removeAttribute("style")
+  badge.removeAttribute("style")
+  badge.textContent = ""
+  written.clear()
+  captionIndex = -1
+  caption.textContent = ""
+  if (refocus && egg) egg.focus({ preventScroll: true })
+}
 
-trigger.addEventListener("click", start)
+function onKey(e) {
+  if (e.metaKey || e.ctrlKey || e.altKey) return
+  if (e.key === "Escape") {
+    e.preventDefault()
+    close()
+  } else if (e.key === " " && !(e.target instanceof Element && e.target.closest("button"))) {
+    e.preventDefault()
+  }
+}
+
 replay.addEventListener("click", start)
-exit.addEventListener("click", () => {
-  reset()
-  trigger.focus({ preventScroll: true })
-})
+exit.addEventListener("click", close)
 mute.addEventListener("click", () => {
   showCtl.setMuted(!showCtl.muted)
   mute.textContent = showCtl.muted ? "Unmute" : "Mute"
   mute.setAttribute("aria-pressed", String(showCtl.muted))
 })
 
-// E or Space starts it, but only with the stage in view and never from a field, link or button.
-const nearTop = () => window.scrollY < Math.max(120, stage.offsetHeight * 0.5)
-addEventListener("keydown", (e) => {
-  if (e.metaKey || e.ctrlKey || e.altKey || e.repeat) return
-  const key = e.key || ""
-  if (key === "Escape") {
-    if (!pending && showCtl.phase === "idle") return
-    const refocus = !!pending || showCtl.phase === "playing"
-    reset()
-    if (refocus) trigger.focus({ preventScroll: true })
-    return
+function onPhase(next) {
+  if (!mounted || closing) return
+  root.dataset.show = next
+  if (next === "ended" && live && !capture) close()
+}
+
+/**
+ * Opens the stage and plays the film. audio, unlock and audioContext come from boot.js, made inside the user's
+ * press so Safari lets the voice and the effects play. With ?capture, ?autoplay or ?at the controller drives
+ * itself (capture tooling seeks through window.__cryptShow).
+ */
+export function launchShow({ audio = null, unlock = null, audioContext = null } = {}) {
+  injectStyle()
+  mount()
+  if (!showCtl) {
+    showCtl = createShowController({
+      voiceUrl: VOICE_URL,
+      audio,
+      unlock,
+      audioContext,
+      duration: DURATION,
+      tailSeconds: TAIL,
+      sfxCues: SFX_CUES,
+      onPhaseChange: onPhase,
+      onRender(f) {
+        paint(f)
+        if (live && f.phase === "playing") sound(f.t, f.sfx, f.fireCue)
+      },
+    })
+    root.dataset.show = showCtl.phase
+    window.__cryptShow.prepareFrame = prepareVideosForCapture
+    window.__cryptShow.preload = preload
+    window.__cryptShow.close = close
+    window.__cryptPeaks = PEAKS
+    // Headless capture waits on this before its first frame: every film asset, plus Inter Variable at the
+    // weights the canvas draws with.
+    const fontLoads = document.fonts
+      ? ['400 16px "Inter Variable"', '600 64px "Inter Variable"'].map((f) => document.fonts.load(f).catch(() => null))
+      : []
+    window.__cryptReady = Promise.all([preload(), ...fontLoads])
+      .then(() => (document.fonts ? document.fonts.ready : null))
+      .then(() => {
+        relayout()
+        return true
+      })
+    // ?autoplay=1 starts inside the controller.
+    if (showCtl.phase === "playing" && params.has("autoplay") && !params.has("at")) live = true
+    if (eager) return
   }
-  const space = key === " "
-  if (!space && key.toLowerCase() !== "e") return
-  const el = e.target instanceof Element ? e.target : null
-  if (el && el.closest("a, button, input, textarea, select, summary, [contenteditable]")) return
-  if (showCtl.phase === "playing" && live) {
-    if (space) e.preventDefault()
-    return
-  }
-  if (!nearTop()) return
-  e.preventDefault()
   start()
-})
-
-// A link followed mid-show ends the show first, so the page can scroll to where it points.
-document.addEventListener(
-  "click",
-  (e) => {
-    if (showCtl.phase !== "playing") return
-    const a = e.target instanceof Element ? e.target.closest("a[href]") : null
-    if (a) reset()
-  },
-  true,
-)
-
-function relayout() {
-  resize()
-  repaint()
 }
-addEventListener("resize", relayout)
-if ("ResizeObserver" in window) {
-  const ro = new ResizeObserver(relayout)
-  ro.observe(stage)
-  ro.observe(hero)
-}
-
-// Peak frames for capture tooling: the porch palm, the hallway figure, the swarm, the climax, the resolution.
-window.__cryptPeaks = PEAKS
-if (window.__cryptShow) {
-  window.__cryptShow.prepareFrame = prepareVideosForCapture
-  window.__cryptShow.preload = preload
-}
-
-// Headless capture waits on this before its first frame: the resting capture (and with ?capture, ?autoplay or
-// ?at every show asset), plus Inter Variable at the weights the canvas draws with.
-const fontLoads = document.fonts
-  ? ['400 16px "Inter Variable"', '600 64px "Inter Variable"'].map((f) => document.fonts.load(f).catch(() => null))
-  : []
-window.__cryptReady = Promise.all([firstReady, ...(eager ? [preload()] : []), ...fontLoads])
-  .then(() => (document.fonts ? document.fonts.ready : null))
-  .then(() => {
-    resize()
-    repaint()
-    return true
-  })
