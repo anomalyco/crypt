@@ -1,8 +1,9 @@
 // Shared playback, real ElevenLabs MP3 SFX scheduler, procedural Web Audio SFX,
 // and deterministic capture controller for Crypt concepts.
 
-export function createSfx() {
-  let ctx = null
+// audioContext: one made inside the user's press (boot.js), so Safari lets it run; otherwise one is made on first use.
+export function createSfx(audioContext = null) {
+  let ctx = audioContext
   let muted = false
   let droneNodes = null
 
@@ -152,9 +153,15 @@ export function createSfx() {
  *
  * sfxCues: Array<{ t: number, file: string, vol?: number, dur?: number, startOffset?: number, fadeIn?: number, fadeOut?: number }>
  * where file is a filename inside public/show/sfx/ (e.g. "vault-slam.mp3").
+ *
+ * audio, unlock, audioContext: the voice element and Web Audio context boot.js made inside the user's press, and
+ * the promise of the silent play() that unlocked the voice. Without them the controller makes its own.
  */
 export function createShowController({
   voiceUrl,
+  audio: givenAudio = null,
+  unlock = null,
+  audioContext = null,
   duration,
   tailSeconds = 1.6,
   sfxCues = [],
@@ -167,8 +174,8 @@ export function createShowController({
   const autoplay = params.has("autoplay")
   const totalDuration = duration + tailSeconds
 
-  const sfx = createSfx()
-  let audio = null
+  const sfx = createSfx(audioContext)
+  let audio = captureMode ? null : givenAudio
   let muted = false
   let phase = "idle" // "idle" | "playing" | "ended"
   let showTime = -1
@@ -176,10 +183,23 @@ export function createShowController({
   let wallStart = 0
   let lastWall = performance.now()
   let raf = 0
+  let stopped = false
   const firedCues = new Set()
   const activeSfx = new Map() // idx -> { el, cue }
   const sfxBase = import.meta.env.BASE_URL + "show/sfx/"
   let primed = false
+  // The silent play() boot.js started in the press: once it settles, park the voice at 0 unless the show runs.
+  if (audio && unlock && unlock.then) {
+    primed = true
+    const settle = () => {
+      if (phase !== "playing") {
+        audio.pause()
+        audio.currentTime = 0
+      }
+      audio.muted = muted
+    }
+    unlock.then(settle, settle)
+  }
 
   function setPhase(next) {
     if (phase === next) return
@@ -291,6 +311,7 @@ export function createShowController({
   }
 
   function start() {
+    stopped = false
     firedCues.clear()
     stopAllSfx()
     setPhase("playing")
@@ -309,6 +330,7 @@ export function createShowController({
   }
 
   function reset() {
+    stopped = false
     firedCues.clear()
     stopAllSfx()
     if (audio) {
@@ -334,6 +356,22 @@ export function createShowController({
     }
   }
 
+  // Silences everything and ends the frame loop: nothing runs until start() or reset().
+  function stop() {
+    stopped = true
+    if (raf) cancelAnimationFrame(raf)
+    raf = 0
+    firedCues.clear()
+    stopAllSfx()
+    if (audio) {
+      audio.pause()
+      audio.currentTime = 0
+    }
+    sfx.setDrone(0)
+    showTime = -1
+    setPhase("idle")
+  }
+
   function setMuted(m) {
     muted = !!m
     sfx.setMuted(muted)
@@ -343,6 +381,7 @@ export function createShowController({
 
   function tick(now) {
     raf = 0
+    if (stopped) return
     const dt = Math.min(0.05, (now - lastWall) / 1000)
     lastWall = now
 
@@ -369,13 +408,13 @@ export function createShowController({
       renderAt(totalDuration, idleTime)
     }
 
-    if (!captureMode) {
+    if (!captureMode && !stopped && !raf) {
       raf = requestAnimationFrame(tick)
     }
   }
 
   function ensureLoop() {
-    if (captureMode || raf) return
+    if (captureMode || stopped || raf) return
     lastWall = performance.now()
     raf = requestAnimationFrame(tick)
   }
@@ -383,6 +422,7 @@ export function createShowController({
   const api = {
     start,
     reset,
+    stop,
     seek,
     setMuted,
     preloadVoice,
