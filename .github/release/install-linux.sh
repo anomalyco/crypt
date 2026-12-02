@@ -39,14 +39,15 @@ root=$(cd "$root" && pwd -P)
 exec 9<"$root"
 flock -x 9
 bindir="$HOME/.local/bin"
+# Link crypt and inboxctl only when the image ships usr/bin/crypt: those images send both
+# names to the CLI. Earlier images, including Crypt-branded ones, start the GUI for any name.
 prepare_links() {
-  local name bin
+  local name bin probe
+  probe=$(mktemp -d "$work/probe.XXXXXXXX")
+  (cd "$probe" && "$1" --appimage-extract > /dev/null) || { echo 'Cannot inspect the signed AppImage.' >&2; exit 1; }
   names=(inbox)
-  case "$1" in
-    Crypt\ *) names+=(crypt inboxctl) ;;
-    Inbox\ *) ;;
-    *) echo 'Cannot identify the signed AppImage.' >&2; exit 1 ;;
-  esac
+  if [[ -e "$probe/squashfs-root/usr/bin/crypt" || -L "$probe/squashfs-root/usr/bin/crypt" ]]; then names+=(crypt inboxctl); fi
+  rm -rf -- "$probe"
   for name in "${names[@]}"; do
     bin="$bindir/$name"
     if [[ ( -e "$bin" || -L "$bin" ) && "$(readlink "$bin" || true)" != "$root/Inbox.AppImage" ]]; then
@@ -95,7 +96,7 @@ if [[ -e "$root/Inbox.AppImage" || -L "$root/Inbox.AppImage" ]]; then
   fi
   current=${BASH_REMATCH[2]}
   if (( build <= current )); then
-    prepare_links "$first_line"
+    prepare_links "$image"
     link_programs
     echo "Keeping installed build $current; signed $channel build $build is not newer."
     exit 0
@@ -103,9 +104,8 @@ if [[ -e "$root/Inbox.AppImage" || -L "$root/Inbox.AppImage" ]]; then
 fi
 file "$target" "$work/Inbox.AppImage" 1073741824
 chmod 755 "$work/Inbox.AppImage"
-# Only renamed images dispatch CLI symlinks to the CLI. Check before replacing the installed image.
-version=$("$work/Inbox.AppImage" --version)
-prepare_links "$version"
+# Check the new image's links before replacing the installed image.
+prepare_links "$work/Inbox.AppImage"
 jq -n --arg c "$channel" --arg r "$root" '{app:"crypt",artifact:"desktop",channel:$c,method:"direct",root:$r}' > "$work/install.json"
 mv -fT "$work/install.json" "$root/install.json"
 mv -fT "$work/Inbox.AppImage" "$root/Inbox.AppImage"
