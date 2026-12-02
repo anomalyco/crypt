@@ -19,7 +19,7 @@ function crawlFiles(site: string, base: string): Plugin {
     "llms.txt": [
       "# Crypt",
       "",
-      "> A local-first mail client for Gmail and IMAP from Anomaly. A small server on your own Mac or PC downloads your mail and keeps it there; the desktop app, a browser page and your phone are windows onto it. Anomaly never receives your passwords or Google sign-in.",
+      "> A local-first mail client for Gmail and IMAP from Anomaly. A small server on your own Mac or PC downloads your mail and keeps it there; the desktop app, a browser page and your phone are windows onto it. Anomaly never receives your app passwords or sign-in tokens.",
       "",
       "## Docs",
       "",

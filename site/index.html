@@ -70,10 +70,10 @@
           there; the desktop app, a browser page and your phone are windows onto it.
         </p>
         <div class="actions">
-          <a class="button" href="#download">Download</a>
+          <a class="button" href="#download">Download the beta</a>
           <a class="text-link" href="privacy/">Privacy policy</a>
         </div>
-        <p class="small">For macOS, Windows and Linux.</p>
+        <p class="small">For macOS, Windows and Linux. iOS is coming soon. Outlook accounts aren’t supported yet.</p>
       </section>
 
       <figure class="shot hero-shot">
@@ -113,7 +113,7 @@
             <p class="label">03 / Direct connection</p>
             <h3>Straight from your provider</h3>
             <p>
-              Mail syncs directly between your provider and your computers. Anomaly never receives your passwords or Google sign-in.
+              Mail syncs directly between your provider and your computers. Anomaly never receives your app passwords or sign-in tokens.
               Optional remote access routes encrypted traffic that the relay cannot read.
             </p>
           </div>
@@ -131,92 +131,48 @@
 
       <section class="section" id="gmail" aria-labelledby="gmail-title">
         <header class="section-head">
-          <h2 id="gmail-title">Why Crypt asks for your Gmail</h2>
-          <p class="label">Google permission</p>
+          <h2 id="gmail-title">Connecting Gmail</h2>
         </header>
         <div class="split">
           <div class="prose">
-            <p>
-              Crypt is an email client. When you add a Gmail account, Google asks for the <code>gmail.modify</code> permission
-              (<strong>“Read, compose, and send emails from your Gmail account”</strong>). Crypt uses it directly from your computer to:
-            </p>
-            <ul>
-              <li>download your messages, threads, labels and attachments so you can read and search them;</li>
-              <li>archive, star, label, mark read or unread, and move mail to and from Gmail’s Trash;</li>
-              <li>sync drafts and send mail you write, including from your send-as aliases;</li>
-              <li>stay in sync with changes you make in Gmail.</li>
-            </ul>
-            <p>
-              Crypt does not ask for contacts, calendar, files or profile data, and <code>gmail.modify</code> cannot permanently delete
-              mail.
-            </p>
+            <p>To add Gmail or Google Workspace, create an <a href="https://myaccount.google.com/apppasswords">app password</a>.
+              Crypt uses it to read and manage mail over IMAP and send over SMTP. You never enter your Google Account password in Crypt.</p>
+            <p>An app password gives Crypt full mailbox access, including sending and deleting mail. Your Gmail IMAP settings determine
+              what happens when you delete a message. It does not grant access to your contacts, calendar or Drive.</p>
           </div>
           <div class="prose">
-            <p>
-              Your Google sign-in token stays in your computer’s credential store and is used by Crypt on that computer. Remove the account
-              in Crypt to delete its mail and sign-in locally, and revoke access at any time in your Google Account under
-              <a href="https://myaccount.google.com/connections">Third-party apps &amp; services</a>.
-            </p>
-            <div class="notice">
-              <p class="label">Google API Services User Data Policy</p>
-              <p>
-                Crypt’s use and transfer to any other app of information received from Google APIs will adhere to the
-                <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>,
-                including the Limited Use requirements.
-              </p>
-              <p>
-                Read the <a href="privacy/">privacy policy</a> for full details on what Crypt handles and when data leaves your computer.
-              </p>
-            </div>
+            <p>Crypt keeps the app password in your computer’s credential store. You can revoke it on Google’s App passwords page.</p>
+            <p>Accounts already signed in with Google keep working. See the <a href="privacy/#google">privacy policy</a>
+              for how Crypt uses their permissions and how to disconnect them.</p>
           </div>
         </div>
       </section>
 
       <section class="section" id="download" aria-labelledby="download-title">
         <header class="section-head">
-          <h2 id="download-title">Download</h2>
-          <p class="label">macOS, Windows, Linux</p>
+          <h2 id="download-title">Download the beta</h2>
+          <p class="label">Signed dev-channel builds</p>
         </header>
         <div class="grid downloads">
-          <a class="cell" href="https://anoma.ly/release/crypt/desktop/stable/macos-arm64-dmg">
+          <a class="cell" href="https://anoma.ly/release/crypt/desktop/dev/macos-arm64-dmg">
             <p class="label">macOS</p>
             <h3>Apple silicon</h3>
             <p>Disk image for M-series Macs.</p>
             <span class="action">Download</span>
           </a>
-          <a class="cell" href="https://anoma.ly/release/crypt/desktop/stable/macos-x64-dmg">
+          <a class="cell" href="https://anoma.ly/release/crypt/desktop/dev/macos-x64-dmg">
             <p class="label">macOS</p>
             <h3>Intel</h3>
             <p>Disk image for Intel Macs.</p>
             <span class="action">Download</span>
           </a>
-          <a class="cell" href="https://anoma.ly/release/crypt/desktop/stable/windows-x64-setup">
-            <p class="label">Windows</p>
-            <h3>x64</h3>
-            <p>Installer for Windows on x64.</p>
-            <span class="action">Download</span>
-          </a>
-          <a class="cell" href="https://anoma.ly/release/crypt/desktop/stable/linux-x64-appimage">
-            <p class="label">Linux</p>
-            <h3>x64</h3>
-            <p>AppImage for x64.</p>
-            <span class="action">Download</span>
-          </a>
-          <a class="cell" href="https://anoma.ly/release/crypt/desktop/stable/linux-arm64-appimage">
-            <p class="label">Linux</p>
-            <h3>arm64</h3>
-            <p>AppImage for arm64.</p>
-            <span class="action">Download</span>
-          </a>
-          <a class="cell" href="https://anoma.ly/release/crypt/desktop/stable/linux-install">
-            <p class="label">Linux</p>
-            <h3>Install script</h3>
-            <p>A self-updating install in your home folder. Run it with Bash.</p>
-            <span class="action">Download</span>
-          </a>
         </div>
-        <!-- Remove once the first stable release is published (checklist.md). -->
-        <p class="prerelease" data-prerelease>The first release isn’t out yet. These links start working when it ships.</p>
+        <h3>Windows and Linux</h3>
+        <ul>
+          <li><a href="https://anoma.ly/release/crypt/desktop/dev/windows-x64-setup">Windows x64 installer</a></li>
+          <li>Linux AppImage: <a href="https://anoma.ly/release/crypt/desktop/dev/linux-x64-appimage">x64</a> or <a href="https://anoma.ly/release/crypt/desktop/dev/linux-arm64-appimage">arm64</a></li>
+          <li><a href="https://anoma.ly/release/crypt/desktop/dev/linux-install">Linux install script</a> · Run with <code>CRYPT_CHANNEL=dev bash install-crypt.sh</code>.</li>
+        </ul>
         <p class="small">The source is on <a href="https://github.com/anomalyco/crypt">GitHub</a>.</p>
       </section>
     </main>
