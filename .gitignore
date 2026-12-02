@@ -1,5 +1,6 @@
 /target
 /dist
 /node_modules
+/VULKAN_SDK/
 .DS_Store
 *.log
