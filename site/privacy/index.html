@@ -58,12 +58,12 @@
     <main id="main" class="doc">
       <p class="label">Crypt</p>
       <h1>Privacy policy</h1>
-      <p class="meta">Effective 30 November 2026 · Last updated 30 November 2026</p>
+      <p class="meta">Effective 30 November 2026 · Last updated 1 December 2026</p>
 
       <h2 id="summary">Overview</h2>
       <ul>
         <li>Crypt runs locally on your Mac or PC. Your mail and sign-ins stay on your own computers and the devices you connect to them.</li>
-        <li>There is no Crypt account. Anomaly never receives your mail passwords or Google sign-in.</li>
+        <li>There is no Crypt account. Anomaly never receives your mail passwords, app passwords or sign-in tokens.</li>
         <li>Anomaly does not sell your data, use it for advertising, or use it to train AI models. Remove an account in Crypt to delete its mail locally, and revoke access in your Google Account at any time.</li>
       </ul>
 
@@ -75,9 +75,10 @@
 
       <h2 id="google">Data Crypt handles and Gmail access</h2>
       <p>
-        Crypt handles the messages, threads, labels, drafts, attachments, account addresses and settings for the accounts you add. When you
-        add a Gmail account, you sign in on Google’s page in your browser (Crypt never sees your Google password) and Google asks for one
-        permission:
+        Crypt handles the messages, threads, labels, drafts, attachments, account addresses and settings for the accounts you add. New Gmail and Google Workspace accounts connect directly over IMAP and SMTP with an app password.
+        This gives Crypt full mailbox access, including sending and deleting mail. Whether a deletion is permanent depends on your Gmail
+        IMAP settings. An app password does not grant access to contacts, calendar or Drive.</p>
+      <p>Accounts already signed in with Google continue using the Gmail API with this permission:
       </p>
       <table>
         <thead>
@@ -95,8 +96,8 @@
         </tbody>
       </table>
       <p>
-        Crypt asks for no other Google permissions—not your contacts, calendar, files or profile. Other mail accounts (IMAP and Outlook)
-        use the sign-in or password you provide for that provider in the same way.
+        For accounts already signed in with Google, Crypt requests no other Google permissions. Other IMAP providers use the
+        credentials you supply. Outlook accounts aren’t supported yet.
       </p>
 
       <h2 id="where">Where your data is stored</h2>
@@ -106,7 +107,7 @@
           computer running Crypt’s server.
         </li>
         <li>
-          <strong>Your credential store.</strong> Google OAuth tokens and mail passwords are stored in your system credential store
+          <strong>Your credential store.</strong> App passwords, mail passwords and existing Google sign-in tokens are stored in your system credential store
           (macOS Keychain, Windows Credential Manager or Linux Secret Service).
         </li>
         <li>
@@ -117,7 +118,7 @@
 
       <h2 id="leaves">When data leaves your computer</h2>
       <p>
-        Crypt connects directly to Gmail (via the Gmail API) or your mail provider to sync mail and send messages to your recipients.
+        Crypt connects directly to your mail provider to sync and send messages. It uses IMAP and SMTP for new Gmail accounts and the Gmail API for accounts already signed in with Google.
         Your devices reach your server over your local network or tailnet after you pair them or enter your server password. If you
         enable optional <strong>Remote access</strong> (off by default), traffic routes through OpenTunnel, an Anomaly relay; encryption
         terminates on your computer so the relay cannot read your mail, though it sees connection metadata (route, IP addresses, times
@@ -152,7 +153,8 @@
         Crypt includes no analytics or tracking, and crash reports remain on your computer unless you send one to us.
       </p>
 
-      <h2 id="limited-use">Google user data and Limited Use</h2>
+      <h2 id="limited-use">Limited Use for accounts already signed in with Google</h2>
+      <p>This section covers data received through the Gmail API for those accounts. App-password connections use IMAP and SMTP instead.</p>
       <div class="notice">
         <p>
           Crypt’s use and transfer to any other app of information received from Google APIs will adhere to the
@@ -177,9 +179,9 @@
       <ol>
         <li><strong>Remove the account in Crypt</strong> to delete its mailbox and sign-in from your computer.</li>
         <li>
-          <strong>Revoke Crypt’s access at Google</strong> under
-          <a href="https://myaccount.google.com/connections">Third-party apps &amp; services</a> (removing the account in Crypt does not
-          revoke access at Google).
+          <strong>Revoke access at Google.</strong> Delete the <a href="https://myaccount.google.com/apppasswords">app password</a>
+          or, for an account already signed in with Google, remove Crypt under
+          <a href="https://myaccount.google.com/connections">Third-party apps &amp; services</a>. Removing the account in Crypt does not revoke access at Google.
         </li>
         <li><strong>Uninstall Crypt and delete its data folder</strong> to remove all remaining local files on each computer where you used it.</li>
       </ol>
@@ -190,8 +192,8 @@
 
       <h2 id="security">Security</h2>
       <p>
-        Google sign-in uses your browser with PKCE so Crypt never sees your password, Gmail traffic uses HTTPS, and credentials are stored
-        in your system credential store. Connected devices must pair with a link from Crypt or authenticate with your server password.
+        Crypt connects to Gmail’s IMAP and SMTP servers over TLS using your app password, never your Google Account password.
+        For accounts already signed in with Google, sign-in uses your browser with PKCE and the Gmail API uses HTTPS. Connected devices must pair with a link from Crypt or authenticate with your server password.
       </p>
 
       <h2 id="children">Children</h2>

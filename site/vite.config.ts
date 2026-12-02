@@ -6,8 +6,8 @@ import { defineConfig, loadEnv, type Plugin } from "vite"
  * sitemap.xml, llms.txt, llms-full.txt and index.md, generated from the site URL and content/. The site lives under
  * anoma.ly/crypt, so robots.txt belongs to anoma.ly's root and isn't shipped from here.
  */
-function crawlFiles(site: string, base: string, macChannel: string): Plugin {
-  const page = readFileSync(resolve(import.meta.dirname, "content/index.md"), "utf8").replaceAll("%VITE_MAC_CHANNEL%", macChannel)
+function crawlFiles(site: string, base: string): Plugin {
+  const page = readFileSync(resolve(import.meta.dirname, "content/index.md"), "utf8")
   const files: Record<string, string> = {
     "sitemap.xml": [
       `<?xml version="1.0" encoding="UTF-8"?>`,
@@ -19,7 +19,7 @@ function crawlFiles(site: string, base: string, macChannel: string): Plugin {
     "llms.txt": [
       "# Crypt",
       "",
-      "> A local-first mail client for Gmail and IMAP from Anomaly. A small server on your own Mac or PC downloads your mail and keeps it there; the desktop app, a browser page and your phone are windows onto it. Anomaly never receives your passwords or Google sign-in.",
+      "> A local-first mail client for Gmail and IMAP from Anomaly. A small server on your own Mac or PC downloads your mail and keeps it there; the desktop app, a browser page and your phone are windows onto it. Anomaly never receives your app passwords or sign-in tokens.",
       "",
       "## Docs",
       "",
@@ -75,16 +75,13 @@ export default defineConfig(({ mode }) => {
   const site = (process.env.VITE_SITE_URL ?? env.VITE_SITE_URL ?? "https://anoma.ly/crypt").replace(/\/$/, "")
   // The pages read %VITE_SITE_URL% for canonical and preview URLs; set it when nothing else did.
   process.env.VITE_SITE_URL = site
-  // The preview site offers signed dev builds; only the production site offers stable.
-  const macChannel = new URL(site).hostname === "anoma.ly" ? "stable" : "dev"
-  process.env.VITE_MAC_CHANNEL = macChannel
   // Served under the site URL's path (/crypt/), and built into dist/crypt so the folder maps onto that path as is.
   const base = `${new URL(site).pathname.replace(/\/$/, "")}/`
   // Extra host names the dev and preview servers answer to, e.g. VITE_ALLOWED_HOSTS=.example.ts.net
   const hosts = (process.env.VITE_ALLOWED_HOSTS ?? "").split(",").map((h) => h.trim()).filter(Boolean)
   return {
     base,
-    plugins: [crawlFiles(site, base, macChannel)],
+    plugins: [crawlFiles(site, base)],
     server: { port: 5231, strictPort: true, allowedHosts: hosts },
     preview: { port: 5232, strictPort: true, allowedHosts: hosts },
     build: {
