@@ -36,22 +36,34 @@ def descendants(node):
         yield from descendants(child)
 
 
+# Settings is a list (switches for the plain on/off settings) whose sections open as dialogs:
+# render the list and each dialog that holds a choice, and gather both.
+SETTINGS_SCENES = {"zen-settings": "settings-list", "settings-notify-off": "settings-dialog",
+                   "settings-appearance": "settings-dialog", "settings-inbox": "settings-dialog",
+                   "settings-images": "settings-dialog"}
+
 def settings_choices():
     # Inspect the same desktop build as the schemas. Never render against the caller's profile.
-    with tempfile.TemporaryDirectory() as scratch:
-        root = pathlib.Path(scratch)
-        (root / "profile").mkdir()
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("INBOX_", "RUNE_", "CRYPT_"))}
-        env.update(INBOX_PROFILE=str(root / "profile"), RUNE_DIRS_ROOT=str(root / "dirs"),
-                   INBOX_SERVICE="0", INBOX_TEST_SERVICE_PORT="0", INBOX_TEST_MESH_PORT="0")
-        path = out / "settings-choices.tree.json"
-        subprocess.run([str(bins / "inbox"), "--scene", "zen-settings", "--theme", "light",
-                        "--size", "1440x900", "--at", "2.1", "--snap", str(out / "settings-choices.png"),
-                        "--tree", str(path)], env=env, check=True)
-    dialog, = [n for n in descendants(json.loads(path.read_text())["accessibility"])
-               if n.get("key") == "settings-dialog"]
-    return {n["name"]: [c["name"] for c in descendants(n) if c["role"] == "radio-button"]
-            for n in descendants(dialog) if n["role"] == "radio-group"}
+    groups, switches = {}, {}
+    for scene, key in SETTINGS_SCENES.items():
+        with tempfile.TemporaryDirectory() as scratch:
+            root = pathlib.Path(scratch)
+            (root / "profile").mkdir()
+            env = {k: v for k, v in os.environ.items() if not k.startswith(("INBOX_", "RUNE_", "CRYPT_"))}
+            env.update(INBOX_PROFILE=str(root / "profile"), RUNE_DIRS_ROOT=str(root / "dirs"),
+                       INBOX_SERVICE="0", INBOX_TEST_SERVICE_PORT="0", INBOX_TEST_MESH_PORT="0")
+            path = out / f"settings-choices-{scene}.tree.json"
+            subprocess.run([str(bins / "inbox"), "--scene", scene, "--theme", "light",
+                            "--size", "1440x900", "--at", "2.1", "--snap", str(out / f"settings-choices-{scene}.png"),
+                            "--tree", str(path)], env=env, check=True)
+        found = [n for n in descendants(json.loads(path.read_text())["accessibility"]) if n.get("key") == key]
+        assert len(found) == 1, f"{scene}: no {key}"
+        for n in descendants(found[0]):
+            if n["role"] == "radio-group":
+                groups[n["name"]] = [c["name"] for c in descendants(n) if c["role"] == "radio-button"]
+            elif n["role"] == "switch":
+                switches.setdefault(n["name"], scene)
+    return groups, switches
 
 
 checks = {}
@@ -72,23 +84,36 @@ def compare(tool, field, schema, offered):
 
 # Map displayed words to wire values, never a second list of what is offered.
 # Both directions matter: a new UI group or a removed option must fail this check.
-groups_in_ui = settings_choices()
+groups_in_ui, switches_in_ui = settings_choices()
 labels = {"New mail": "notify", "Dock badge": "badge", "Mode": "appearance", "Theme": "theme", "Accent": "accent",
-          "Density": "density", "Text size": "text_size", "Bundles": "bundles", "Sign-in codes": "done_after_copy",
-          "Morning brief": "morning_brief", "Conversations": "reader",
-          "From Contacts": "contact_pictures", "From Gravatar": "gravatar"}
+          "Density": "density", "Text size": "text_size", "Inbox layout": "bundles", "Conversations": "reader", "Side pane": "side_pane"}
 translations = {"notify": {"All mail": "All", "People": "People", "Off": "Off"},
                 "text_size": {"90%": "smaller", "100%": "default", "110%": "larger", "125%": "largest"},
-                "done_after_copy": {"Keep": False, "Done once copied": True},
-                "morning_brief": {"Off": False, "On": True},
-                "contact_pictures": {"Off": False, "On": True}, "gravatar": {"Off": False, "On": True},
-                "bundles": {"Off": False, "On": True}, "open_at_login": {"Off": False, "On": True}}
-if "Open at login" in groups_in_ui:  # hidden when the OS doesn't offer a login item
-    labels["Open at login"] = "open_at_login"
-# A binary switch introduced on the images branch has no named control. If it becomes
-# a choice, or is removed, this exception cannot silently skip it.
-assert set(groups_in_ui.pop("Load images")) == {"Off", "On"}, "Review the Load images setting"
+                "bundles": {"Split": False, "One list": True},
+                "side_pane": {"Needs you": "needs", "Connections": "connections", "Person": "person", "Off": "off"}}
 assert set(groups_in_ui) == set(labels), f"Unmapped or missing Settings groups: {set(groups_in_ui) ^ set(labels)}"
+# Every plain on/off setting is a switch (in the list, its dialog or both), each a boolean
+# control. The list says some of them longer ("Pictures from Contacts").
+switch_controls = {"Done after copying a code": "done_after_copy", "Morning brief": "morning_brief",
+                   "From Contacts": "contact_pictures", "Pictures from Contacts": "contact_pictures",
+                   "From Gravatar": "gravatar", "Pictures from Gravatar": "gravatar", "Screen new senders": None,
+                   "New mail notifications": "notify", "Dock badge": "badge", "Open at login": "open_at_login",
+                   "Load images": None}
+# Load images: Settings has the switch; only per-sender exceptions have controls (below).
+# Screen new senders: list_screened / set_screener (Mail); New mail and the badge's switches are
+# their choices' Off and back.
+assert set(switches_in_ui) <= set(switch_controls), f"Unmapped Settings switches: {set(switches_in_ui) - set(switch_controls)}"
+for name, key in switch_controls.items():
+    if name not in switches_in_ui or key is None:
+        continue
+    field = "enabled" if key == "open_at_login" else "value"
+    schema = tools["set_" + key]["inputSchema"]["properties"][field]
+    if key in ("notify", "badge"):
+        assert "Off" in schema.get("enum", []) or "off" in schema.get("enum", []), f"{name}: no Off in set_{key}"
+    else:
+        assert schema.get("type") == "boolean", f"{name}: set_{key}.{field} isn't boolean"
+    checks[f"set_{key}.{field} (switch)"] = name
+assert "set_screener" in tools, "Screen new senders: no set_screener control"
 for label, key in labels.items():
     offered = [translations[key][v] if key in translations else v.lower().replace(" ", "_")
                for v in groups_in_ui[label]]

@@ -49,14 +49,43 @@ pub fn has_secret_service() -> Result<bool> {
     }
 }
 
-pub(super) fn open(profile: &Path, service: &'static str, key: &str) -> Result<Box<dyn SecretStore>> {
+/// Upgrade only Crypt's old automatic labels. Never read a password, unlock a
+/// collection, overwrite a person's label or touch an item outside this profile.
+pub fn label_accounts(accounts: &[(String, String)]) -> Result<()> {
+    use secret_service::{EncryptionType, blocking::SecretService};
+    use std::collections::HashMap;
+
+    if accounts.is_empty() || super::policy() != super::Policy::Write || super::standin_log().is_some() {
+        return Ok(());
+    }
+    let service = SecretService::connect(EncryptionType::Plain)?;
+    for (key, address) in accounts {
+        let items = service.search_items(HashMap::from([("service", SERVICE), ("username", key.as_str())]))?;
+        if let [item] = items.unlocked.as_slice()
+            && items.locked.is_empty()
+            && item.get_label()? == format!("keyring:{key}@{SERVICE}")
+        {
+            item.set_label(&format!("Crypt: {address}"))?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn open(profile: &Path, service: &'static str, key: &str, address: Option<&str>) -> Result<Box<dyn SecretStore>> {
     let system = zbus_secret_service_keyring_store::Store::new();
     // Only failed session establishment (no bus or provider) can select files. A denial,
     // locked collection, missing item or write error from a working store never can.
     let store = match system {
         Ok(store) => {
             let backend: std::sync::Arc<keyring_core::CredentialStore> = store;
-            Some(Keychain(keyring_core::Entry::new_in_store(&backend, service, key)?, key.to_owned(), service))
+            let entry = if let Some(address) = address {
+                let label = format!("Crypt: {address}");
+                keyring_core::Entry::new_in_store_with_modifiers(&backend, service, key,
+                    &std::collections::HashMap::from([("label", label.as_str())]))?
+            } else {
+                keyring_core::Entry::new_in_store(&backend, service, key)?
+            };
+            Some(Keychain(entry, key.to_owned(), service))
         }
         Err(keyring_core::Error::PlatformFailure(ref cause)) if absent(cause.as_ref()) => None,
         Err(e) => return Err(e.into()),

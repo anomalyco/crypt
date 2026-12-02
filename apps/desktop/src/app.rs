@@ -145,8 +145,8 @@ pub struct App {
     when_read: Option<(inbox_api::Key, Event, Instant)>,
     /// The row chosen for a list that had none (rest_cursor): not the person's choice.
     rested: Option<crate::mail::Item>,
-    /// The notice's emptying bar, for the notice it belongs to.
-    pub notice_timer: Option<(u64, rune::Tween<[f32; 4]>)>,
+    /// The notice's fade as its time runs out, for the notice it belongs to.
+    pub notice_timer: Option<(u64, rune::Tween<f32>)>,
     /// What the bar was made for: the notice, when it goes, since when it stood still.
     notice_stamp: Option<(u64, u64, Option<u64>)>,
     /// A message's notice the app keeps saying where it is (`tend_send_notice`): the notice's id,
@@ -336,7 +336,8 @@ impl App {
             })
         });
         let html_ca = inbox_api::lab_var_os!("INBOX_FIXTURE_CA").map(std::path::PathBuf::from).filter(|_| profile.fixture);
-        let mut html = Html::new(html_wake, profile.fixture, html_ca);
+        let html_cache = Some(profile.path.join(inbox_api::IMAGE_CACHE_DIR));
+        let mut html = Html::new(html_wake, profile.fixture, html_ca, html_cache);
         // Senders whose pictures show without asking, as kept in Settings › Images.
         html.set_trusted_senders(settings.trusted_senders.iter().cloned());
         let service_failure = crate::mailer::ServiceFailure::default();
@@ -583,8 +584,8 @@ impl App {
         self.notice_entering.is_some()
     }
 
-    /// A new notice gets a fresh timer bar, one whose time stood still or goes on again a bar from
-    /// where it stood; none keeps none.
+    /// A new notice gets a fresh fade, one whose time stood still or goes on again one from where
+    /// it stood; none keeps none.
     fn sync_notice(&mut self) {
         let shown = self.mail.notice_time();
         let stamp = shown.map(|(id, _, due, paused)| (id, due.to_bits(), paused.map(f64::to_bits)));
@@ -597,15 +598,14 @@ impl App {
                 _ => self.notice_entering,
             };
             self.notice_stamp = stamp;
-            let region = crate::shell::notice_region(self, self.window_width.get());
             let now = self.mail.last_now();
-            // One saying something under way ("Sending…", "Undoing…") has no bar: what it waits
+            // One saying something under way ("Sending…", "Undoing…") doesn't fade: what it waits
             // for has no time to show.
             let under_way = matches!(self.mail.notice(), crate::mail::Notice::Shown { text, undo: UndoRef::None, .. } if text == crate::words::SENDING || text == crate::words::UNDOING);
             self.notice_timer = shown.filter(|_| !under_way).map(|(id, secs, due, paused)| {
                 let at = paused.unwrap_or(now);
                 let left = ((due - at) / secs.max(0.01)).clamp(0.0, 1.0) as f32;
-                (id, crate::parts::notice::timer(left, due - at, paused.is_some(), crate::parts::notice::width_for(&self.mail, region)))
+                (id, crate::parts::notice::timer(left, due - at, paused.is_some()))
             });
         }
     }
@@ -902,6 +902,16 @@ impl App {
                         self.print_conversation();
                     }
                 }
+                Effect::SendFeedback => {
+                    if let Some(tx) = tx.as_deref_mut() {
+                        crate::native::feedback(self, tx);
+                    }
+                }
+                Effect::ReportIssue => {
+                    if let Some(tx) = tx.as_deref_mut() {
+                        crate::native::report_issue(self, tx);
+                    }
+                }
                 Effect::RevealMatch(id, nth) => {
                     if let Some(at) = self.html.set_current_match(&id, Some(nth))
                         && let Some(tx) = tx.as_deref_mut()
@@ -1156,6 +1166,7 @@ impl App {
                     changed = true;
                     let before = self.mail.directory().progress(&account).synced_ms;
                     if state == inbox_api::SyncState::Removed {
+                        self.html.clear_image_cache();
                         self.account_left(&account, now);
                     }
                     self.mail.sync(&account, state, &delta);
@@ -7045,6 +7056,9 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     // The drawer waiting for a picked place's list goes by this time at the latest (N8).
     if let Some(due) = s.mail.drawer_wake() {
         tx.wake_at(due.max(now));
+    }
+    if let Some(wait) = s.html.reveal_wake() {
+        tx.wake_at(tx.clock() + wait.as_secs_f64() + 0.005);
     }
     // Another conversation in the reader: Quick Look over the last one's files closes.
     if s.quick_look_over.is_some() && s.quick_look_over.as_ref() != s.mail.reader().key.as_ref() {

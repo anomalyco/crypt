@@ -2,21 +2,32 @@
 //! inbox, starred, the account's drafts, sent, archive, spam and trash, then its labels or
 //! folders, nested), with unread counts where they mean something; with several accounts,
 //! each account's inbox, the one in view opened to the rest. The account and Settings sit at
-//! its foot. Quiet text rows: the current one has a soft fill and heavier type.
+//! its foot. From the window's left edge, 30% of the window
+//! (300 to 416) on the sidebar's colour with its shadow, sliding in and out with a fade; rows 48
+//! tall for places and accounts, 36 for an account's labels, words 12/16 at 600; the count at the
+//! right, and on the cursor's row the place's keys as keycaps with the count slid aside; the
+//! cursor the list's own fill, moving on its curve with the keys and the pointer (no bar on any
+//! edge: Ryan's standing rule).
 
 use inbox_core::{Hotkey, Key, MailScope};
-use rune::{El, Icon, Tx, col, el, icon, row, text};
+use rune::{Anim, Color, Curve, Easing, El, Icon, Transition, Tx, col, el, icon, row, text};
 use rune_kit::{Kit, glyphs};
 
 use crate::host::Host;
 use crate::mail::dir::Rights;
 use crate::mail::{Event, Glyph, Mail, SwitchEntry};
 use crate::parts::keycap;
-use crate::theme::{self, ty, weight};
+use crate::theme::{self, ty};
 use crate::{icons, keys};
 
-/// The drawer's width.
-pub const WIDTH: f32 = 300.0;
+/// The drawer's width: 30% of the window, 300 to 416 (spec-gaps §3.2).
+const WIDTH_MIN: f32 = 300.0;
+const WIDTH_MAX: f32 = 416.0;
+
+/// The drawer's width in this frame's window.
+pub fn width() -> f32 {
+    (0.30 * theme::frame::window()).clamp(WIDTH_MIN, WIDTH_MAX).round()
+}
 
 thread_local! {
     /// Where each entry's row is in the window (by its index in switcher_entries), as layout
@@ -26,6 +37,9 @@ thread_local! {
     /// The sidebar is open in this frame (set where a layout draws it): with it closed, clipped
     /// to nothing or another layout's, its rows' last places are no targets.
     static SIDEBAR_SHOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Where the pointer last moved the cursor from (window points): a row sliding under a still
+    /// pointer doesn't take it.
+    static POINTER: std::cell::Cell<Option<[f32; 2]>> = const { std::cell::Cell::new(None) };
 }
 
 /// The start of a frame's view: the sidebar isn't shown until a layout says it is.
@@ -46,14 +60,36 @@ pub fn entry_at(at: [f32; 2]) -> Option<usize> {
     NAV_RECTS.with_borrow(|m| m.iter().find(|(_, [x, y, w, h])| at[0] >= *x && at[0] < x + w && at[1] >= *y && at[1] < y + h).map(|(n, _)| *n))
 }
 
-/// A sidebar row's height.
-const ROW: f32 = 32.0;
-/// The foot's glyph buttons beside Try again: the 28 pt target the app keeps.
+/// A place's or an account's row, and an account's label's or folder's (spec-gaps §3.2).
+const ROW: f32 = 48.0;
+const ROW_LABEL: f32 = 36.0;
+/// A row of the foot (Settings, Add account), and its glyph buttons beside Try again: the 28 pt
+/// target the app keeps.
+const FOOT_ROW: f32 = 32.0;
 const SMALL: f32 = 28.0;
-/// How far a nested label steps in.
-const NEST: f32 = 16.0;
-/// The keys' column at a row's end ("G I"), kept on every row so the counts line up.
-const KEYS_W: f32 = 30.0;
+/// The foot's padding: Superhuman's foot bar, 22 / 2rem / 12 (spec-gaps §6).
+const FOOT_TOP: f32 = 22.0;
+const FOOT_BOTTOM: f32 = 12.0;
+/// A nested label's text steps in by this much of the text edge each level (Superhuman's
+/// 1.75 x 3.5rem for the first).
+const NEST: f32 = 0.75;
+/// The 1 pt divider between groups, 11 under the group above (spec-gaps §3.2).
+const DIVIDER_TOP: f32 = 11.0;
+/// An account's mark and the room after it (spec-gaps §3.2: avatar 32, 14 after).
+const MARK: f32 = 32.0;
+const MARK_GAP: f32 = 14.0;
+/// A place's glyph, centred on the rows' unread-dot column.
+const GLYPH: f32 = 14.0;
+/// Keycaps 5 apart (spec-gaps §4.2), and the count's room from them as it slides aside.
+const KEY_GAP: f32 = 5.0;
+const KEYS_GAP: f32 = 8.0;
+/// The count sliding aside for the keys, and the keys showing (spec-gaps §3.2: 100 ms).
+const SLIDE: Anim = Anim::new(Curve::tween(0.10, Easing::EASE));
+/// A keycap's least width and its sides (keycap.rs: 19, 5 each side).
+const CAP_MIN: f32 = 19.0;
+const CAP_SIDES: f32 = 10.0;
+/// A keycap's height (keycap.rs).
+const CAP_H: f32 = 18.0;
 
 /// A navigation entry's glyph.
 pub fn glyph(g: Glyph) -> &'static Icon {
@@ -71,38 +107,51 @@ pub fn glyph(g: Glyph) -> &'static Icon {
     }
 }
 
-fn count(k: &Kit, n: usize, strong: bool) -> El {
+/// The count at a row's end: 12/16 at 600 in the quiet tone (`dim` on the cursor's fill).
+fn count(k: &Kit, n: usize, on: bool) -> El {
     let i = theme::ink(k.dark);
-    text(n.to_string()).key("count").font(if strong { weight(ty::META, 560.0) } else { ty::META }).color(if strong { i.muted } else { i.faint }).a11y_hidden()
+    text(n.to_string()).key("count").font(ty::UI_MEDIUM.features("'tnum' 1")).color(if on { i.dim } else { i.faint }).a11y_hidden()
 }
 
-/// One pressable row: an 18 point lead, the label, then a count or keys.
-fn nav_row(k: &Kit, key: String, lead: El, label: &str, current: bool, trailing: Option<El>) -> El {
+/// A row's text edge from the drawer's list (its rows' fills are 6 in): the mail list's 3.5rem.
+fn text_in() -> f32 {
+    theme::frame::text_x() - theme::frame::inset()
+}
+
+/// A place's glyph before its words, as far from them as an account's mark is (14), in a row
+/// `height` tall.
+fn glyph_lead(g: El, height: f32) -> El {
+    let box_w = 18.0;
+    let x = (text_in() - MARK_GAP - GLYPH - (box_w - GLYPH) / 2.0).max(0.0);
+    row().key("lead").size(box_w, box_w).center().child(g).a11y_hidden().pin(Some(x), Some((height - box_w) / 2.0), None, None)
+}
+
+/// One pressable row: its words on the list's text edge (padding 0 / 2rem / 0 / 3.5rem) in
+/// `tone`, `height` tall; no fill of its own (the cursor's is a layer under the rows).
+fn nav_row(k: &Kit, key: String, label: &str, tone: Color, height: f32) -> El {
     let i = theme::ink(k.dark);
-    let mut r = row()
+    row()
         .key(key)
         .role("button")
         .label(label.to_owned())
         .focusable(true)
         .focus_ring(2.0, 0.0, i.accent)
         .w_full()
-        .h(theme::frame::target())
-        // Its glyph under the band's, its words on the rows' text.
-        .pl(theme::frame::dot_x() - theme::frame::inset() - 9.0)
-        .pr(12.0)
-        .gap((theme::frame::text_x() - theme::frame::dot_x() - 9.0).max(6.0))
+        .h(height)
+        .pl(text_in())
+        .pr(theme::frame::end() - theme::frame::inset())
+        .gap(KEYS_GAP)
         .center_y()
-        .radius(8.0)
-        .hover(i.hover)
-        .press(i.pressed)
-        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
-        .child(row().key("lead").size(18.0, 18.0).center().child(lead).a11y_hidden())
-        .child(text(label.to_owned()).key("label").font(if current { ty::NAV_CURRENT } else { ty::NAV }).color(i.text).truncate().grow(1.0).shrink().a11y_hidden())
-        .children(trailing);
-    if current {
-        r = r.checked(true);
-    }
-    r
+        .radius(theme::radius::ROW)
+        .cursor(rune::Cursor::Pointer)
+        .child(text(label.to_owned()).key("label").font(ty::UI_MEDIUM).color(tone).truncate().grow(1.0).shrink().a11y_hidden())
+}
+
+/// A place's pair of keys as keycaps ("G" "I"), and how wide they are together.
+fn chord_caps(k: &Kit, chord: &str) -> (El, f32) {
+    let caps: Vec<&str> = chord.split_whitespace().collect();
+    let w = caps.iter().map(|c| (rune::text::measure(c, &[], ty::KEY, None).0.ceil() + CAP_SIDES).max(CAP_MIN)).sum::<f32>() + KEY_GAP * caps.len().saturating_sub(1) as f32;
+    (row().key("keys").gap(KEY_GAP).center_y().children(caps.into_iter().map(|c| keycap::chip(k, c))).a11y_hidden(), w)
 }
 
 /// Whether an entry is where the list is: the inbox row also stands for a lone account's inbox.
@@ -125,14 +174,30 @@ fn entry_row<S: Host>(k: &Kit, mail: &Mail, n: usize, e: &SwitchEntry, open: boo
     let i = theme::ink(k.dark);
     let active = matches!(mail.overlay(), crate::mail::Overlay::Switcher { active } if *active == n);
     let current = is_here(mail, e);
-    // Labels and folders are words alone: thirty of the same glyph would only be noise.
+    // An account's labels and folders are the shorter rows; places and accounts the taller.
+    let label_row = e.role == Some(crate::mail::dir::Role::Other) || matches!(e.glyph, Glyph::Label | Glyph::Folder);
+    let height = if label_row { ROW_LABEL } else { ROW };
+    // Labels and folders are words alone: thirty of the same glyph would only be noise. An
+    // account has its mark, 14 before its words.
     let lead = match e.glyph {
-        Glyph::Account | Glyph::Label | Glyph::Folder => el(),
-        g => icon(glyph(g), 16.0).color(if current { i.text } else { i.muted }),
+        Glyph::Label | Glyph::Folder => None,
+        Glyph::Account => e.account.as_ref().and_then(|id| mail.directory().account(id)).map(|a| {
+            let x = (text_in() - MARK_GAP - MARK).max(2.0 - theme::frame::inset());
+            crate::parts::mark::account_mark(k, a, MARK).a11y_hidden().pin(Some(x), Some((height - MARK) / 2.0), None, None)
+        }),
+        g => Some(glyph_lead(icon(glyph(g), GLYPH).color(if current { i.name } else if active { i.glyph_on } else { i.glyph }), height)),
+    };
+    // Nested labels step in and are the quiet tone; the place the list is in, the strongest.
+    let tone = if e.depth > 0 {
+        if active { i.dim } else { i.faint }
+    } else if current {
+        i.text
+    } else {
+        i.name
     };
     // No "Read-only" badge in normal use: it reads as something wrong. A refused change says
     // so, with Allow changes, where it happens; Settings has the account's state.
-    let trailing = (e.unread > 0).then(|| count(k, e.unread, e.strong));
+    let counted = (e.unread > 0).then(|| count(k, e.unread, active));
     let label = if e.unread > 0 && e.strong { format!("{}, {} unread", e.label, e.unread) } else { e.label.clone() };
     // A label with labels under it: a chevron after its name opens them (closed until opened,
     // and kept as left).
@@ -147,30 +212,30 @@ fn entry_row<S: Host>(k: &Kit, mail: &Mail, n: usize, e: &SwitchEntry, open: boo
             .focus_ring(2.0, 0.0, i.accent)
             .size(22.0, 22.0)
             .center()
-            .radius(6.0)
-            .hover(i.hover)
-            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+            .radius(22.0 / 2.0)
+            .hover_group()
+            .hover_motion(theme::motion::FADE, theme::motion::FADE)
             .cursor(rune::Cursor::Pointer)
-            .child(icon(if open { &icons::CHEVRON_DOWN } else { &icons::CHEVRON_RIGHT }, 10.0).color(i.faint).a11y_hidden())
+            .child(icon(if open { &icons::CHEVRON_DOWN } else { &icons::CHEVRON_RIGHT }, 10.0).color(if active { i.glyph_on } else { i.glyph }).group_color(i.glyph_on).a11y_hidden())
             .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(Event::ToggleLabel(id.clone()), tx));
         k.interactive(b)
     });
-    // Its count, then the pair of keys that goes there, one under the other down the drawer: every
-    // row keeps that column (a label's chevron stands in it), so the counts make one column too.
-    // A phone has no keys, so its counts stand at the row's end.
-    let end = if theme::frame::touch() {
-        disclose
-    } else {
-        // The keys start together ("G I" over "G S"); a chevron keeps to the column's end.
-        Some(match disclose {
-            Some(d) => row().w(KEYS_W).justify_end().center_y().child(d),
-            None => row().w(KEYS_W).center_y().children(chord.map(|c| keycap::words(k, c))),
-        })
+    // The count at the row's end; on the cursor's row the place's keys show there as keycaps and
+    // the count slides aside for them (100 ms). A label's chevron follows its count. A phone has
+    // no keys.
+    let keys = chord.filter(|_| !theme::frame::touch() && disclose.is_none()).map(|c| chord_caps(k, c));
+    let trailing = match (counted, disclose) {
+        (Some(c), Some(d)) => Some(row().gap(KEYS_GAP).center_y().child(c).child(d)),
+        (Some(c), None) => {
+            let by = match (&keys, active) {
+                (Some((_, w)), true) => -(w + KEYS_GAP),
+                _ => 0.0,
+            };
+            Some(c.offset(by, 0.0).offset_motion(SLIDE))
+        }
+        (None, d) => d,
     };
-    let trailing = match (trailing, end) {
-        (Some(t), Some(d)) => Some(row().gap(10.0).center_y().child(t).child(d)),
-        (t, d) => t.or(d),
-    };
+    let keys = keys.map(|(caps, _)| caps.pin(None, Some((height - CAP_H) / 2.0), Some(theme::frame::end() - theme::frame::inset()), None).opacity(if active { 1.0 } else { 0.0 }).opacity_motion(SLIDE));
     // A right-click: Mark All as Read on any mailbox or label with unread mail; on the
     // person's own Gmail labels, New label…, Rename… and Delete… (the engine's round 5).
     let unread = mail.directory().unread(&e.scope);
@@ -187,9 +252,30 @@ fn entry_row<S: Host>(k: &Kit, mail: &Mail, n: usize, e: &SwitchEntry, open: boo
         MailScope::Mailbox(id) if mail.can_pin(id.as_str()) => Some((id.as_str().to_owned(), mail.is_pinned(id.as_str()))),
         _ => None,
     };
-    let r = nav_row(k, format!("nav-{n}"), lead, &e.label, current, trailing)
-        .label(label)
-        .pl(theme::frame::dot_x() - theme::frame::inset() - 9.0 + f32::from(e.depth) * NEST)
+    let mut r = nav_row(k, format!("nav-{n}"), &e.label, tone, height).label(label).pl(text_in() * (1.0 + NEST * f32::from(e.depth))).children(lead).children(trailing).children(keys);
+    if current {
+        r = r.checked(true);
+    }
+    // The pointer moves the cursor as the keys do (the list's way), on a move of its own only.
+    if !theme::frame::touch() {
+        r = r.on_pointer_move_local(move |s: &mut S, p: rune::PointerEvent, tx: &mut Tx| {
+            let at = [p.window_x, p.window_y];
+            if POINTER.with(|c| c.replace(Some(at))) == Some(at) {
+                return;
+            }
+            let active = match s.mail().overlay() {
+                crate::mail::Overlay::Switcher { active } => *active,
+                _ => return,
+            };
+            let seen = visible(s.mail());
+            if let (Some(from), Some(to)) = (seen.iter().position(|x| *x == active), seen.iter().position(|x| *x == n))
+                && from != to
+            {
+                s.send(Event::SwitcherMove(to as i32 - from as i32), tx);
+            }
+        });
+    }
+    let r = r
         // As ↩ does: the drawer goes with the chosen place's rows (N8).
         .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(Event::SwitcherPick(n), tx))
         .on_secondary_press(move |_s: &mut S, p, tx| {
@@ -221,9 +307,6 @@ fn entry_row<S: Host>(k: &Kit, mail: &Mail, n: usize, e: &SwitchEntry, open: boo
                 _ => {}
             });
         });
-    let r = if active { r.fill(i.selected) } else { r };
-    // A chevron stands in the keys' column like the keys, at the same edge (on a phone, its end).
-    let r = if e.kids && theme::frame::touch() { r.pr(4.0) } else { r };
     let r = r.on_layout_tx(move |_s: &mut S, rect, tx: &mut Tx| {
         NAV_RECTS.with_borrow_mut(|m| m.insert(n, rect));
         tx.live_only();
@@ -340,15 +423,46 @@ fn shown(mail: &Mail, entries: &[SwitchEntry]) -> Vec<Shown> {
 
 fn more_labels<S: Host>(k: &Kit, n: usize, hidden: usize, all: bool, folders: bool) -> El {
     let words = crate::words::more_mailboxes(folders, hidden, all);
-    nav_row(k, format!("nav-more-{n}"), el(), &words, false, None)
+    nav_row(k, format!("nav-more-{n}"), &words, theme::ink(k.dark).faint, ROW_LABEL)
         .expanded(all)
         .on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::ToggleAllLabels, tx))
 }
 
-/// A group's name over its rows ("Labels", "Folders").
+/// A group's name over its rows ("Labels", an account's name): the list's heading type, 12/16 at
+/// 600 in the quiet tone, on the text edge.
 fn group(k: &Kit, name: &str) -> El {
     let i = theme::ink(k.dark);
-    row().h(30.0).pl(theme::frame::text_x() - theme::frame::inset()).items_end().pb(7.0).child(text(name.to_owned()).font(ty::META).color(i.faint)).role("heading").label(name.to_owned())
+    row().h(ROW_LABEL).pl(text_in()).items_end().pb(10.0).child(text(name.to_owned()).font(ty::HEADING).color(i.faint)).role("heading").label(name.to_owned())
+}
+
+/// The 1 pt divider between groups, 11 under the last row above.
+fn divider(k: &Kit) -> El {
+    let i = theme::ink(k.dark);
+    col().w_full().pt(DIVIDER_TOP).child(el().w_full().h(1.0).fill(i.divider)).a11y_hidden()
+}
+
+/// The cursor (the list's highlight): one fill under the rows, as wide and tall as the cursor's
+/// row, radius 2, moved to it on the cursor's curve (256 ms expo-out); its size lands at once.
+/// It reads where layout put the row, so the view runs again only when that row moves; a row not
+/// laid out yet has no layer until it is.
+fn cursor_layer(k: &Kit, mail: &Mail) -> Option<El> {
+    let crate::mail::Overlay::Switcher { active } = mail.overlay() else { return None };
+    let at = rune::memo::layout(&format!("nav-{active}"))?;
+    let body = rune::memo::layout("nav-body")?;
+    let i = theme::ink(k.dark);
+    Some(
+        el().key("nav-cursor")
+            .absolute(at[0] - body[0], 0.0)
+            .w(at[2])
+            .h(at[3])
+            .radius(theme::radius::ROW)
+            .fill(i.list_cursor)
+            .motion(rune::Spring::NONE)
+            .offset(0.0, at[1] - body[1])
+            .offset_motion(theme::motion::CURSOR)
+            .transition(Transition::none())
+            .a11y_hidden(),
+    )
 }
 
 /// Whether any account can write (a read-only Google account offers it, and asks to allow
@@ -362,7 +476,8 @@ pub fn can_compose(mail: &Mail) -> bool {
 /// band's height (its glyph closes it).
 pub fn drawer<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts, band: El, update: bool) -> El {
     let i = theme::ink(k.dark);
-    let mut body = col().key("nav-body").w_full().px(theme::frame::inset()).pb(16.0);
+    let width = width();
+    let mut body = col().key("nav-body").w_full().px(theme::frame::inset()).pb(12.0).children(cursor_layer(k, mail));
     let entries = mail.switcher_entries();
     let places = mail.go_places();
     let seen = shown(mail, &entries);
@@ -381,9 +496,12 @@ pub fn drawer<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Account
         };
         let e = &entries[n];
         if let Some(g) = &e.group {
-            body = body.child(el().h(14.0)).child(group(k, g));
+            if n > 0 {
+                body = body.child(divider(k));
+            }
+            body = body.child(group(k, g));
         } else if e.group_start && n > 0 {
-            body = body.child(el().h(14.0));
+            body = body.child(divider(k));
         }
         let chord = places.iter().find(|(_, p)| p.scope == e.scope).map(|(c, _)| crate::mail::commands::place_chord(*c));
         body = body.child(entry_row::<S>(k, mail, n, e, open, chord));
@@ -404,20 +522,21 @@ pub fn drawer<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Account
         .scroll_edge_fade(16.0)
         .scroll_margin(20.0)
         .child(body);
-    col()
+    let panel = col()
         .key("nav")
-        .w(WIDTH + theme::frame::safe()[3])
+        .w(width + theme::frame::safe()[3])
         .h_full()
         .min_h(0.0)
         .pl(theme::frame::safe()[3])
         .pb(theme::frame::safe()[2])
-        .fill(i.page)
+        .fill(i.sidebar)
         .child(band)
         .child(k.scroll_bar(scroll))
-        .child(foot::<S>(k, mail, accounts, WIDTH, update))
-        .child(el().w(1.0).pin(None, Some(0.0), Some(0.0), Some(0.0)).fill(i.rule).a11y_hidden())
-        .transition(rune::Transition::none())
+        .child(foot::<S>(k, mail, accounts, width, update))
+        .transition(Transition::none());
+    theme::shadow::apply(panel, theme::shadow::drawer(k.dark))
 }
+
 
 /// The drawer in `layer` while it's open: the arrows or J and K move, Return goes, Escape or a
 /// press outside closes. Rows being dragged open it too, to drop on (not modal then: the drag
@@ -429,13 +548,12 @@ pub fn mount<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts
     }
     shown_this_frame();
     // Out of the window's leading edge, where its glyph is, and back into it; what it holds
-    // comes whole with it.
+    // comes whole with it. No scrim: a press outside closes it.
     let panel = drawer::<S>(k, mail, accounts, band, update).transition(crate::shell::turn::drawer()).instant_changes();
     if dragging {
         layer.push(panel.absolute(0.0, 0.0));
         return;
     }
-    layer.push(el().key("drawer-scrim").absolute(0.0, 0.0).w_full().h_full().fill(k.c.scrim).transition(crate::shell::turn::drawer_scrim()).a11y_hidden());
     let close = |s: &mut S| s.send_quiet(Event::CloseOverlay);
     layer.push(panel.absolute(0.0, 0.0).role("dialog").label("Folders").modal(true, close).modal_click_outside(true));
 }
@@ -448,8 +566,10 @@ fn foot<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts, wid
     let i = theme::ink(k.dark);
     let body = foot_body::<S>(k, mail, accounts, width);
     let dir = mail.directory();
+    let side = theme::frame::side_pad();
+    let lead = theme::frame::text_x();
     // One quiet line each, nothing modal: what still works is the point.
-    let quiet = |key: &str, words: &str| row().key(key.to_owned()).w_full().px(20.0).pt(8.0).child(text(words.to_owned()).font(ty::META).color(i.muted).wrap().w_full()).role("status");
+    let quiet = |key: &str, words: &str| row().key(key.to_owned()).w_full().pl(lead).pr(side).pt(8.0).child(text(words.to_owned()).font(ty::UI).color(i.muted).wrap().w_full()).role("status");
     let mut lines = Vec::new();
     if dir.disk_full {
         lines.push(quiet("nav-disk-full", DISK_FULL));
@@ -465,75 +585,84 @@ fn foot<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts, wid
     }
     // Older mail waiting for a better network, said once whole (the account's line says no more).
     // With Download anyway, for this session (6W8).
-    let chip = |key: &str, words: &str, on: bool| {
-        k.interactive(
-            row()
-                .key(key.to_owned())
-                .role("button")
-                .label(words)
-                .focusable(true)
-                .focus_ring(2.0, 1.0, i.accent)
-                .h(26.0)
-                .px(10.0)
-                .center()
-                .radius(7.0)
-                .fill(i.chip)
-                .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-                .cursor(rune::Cursor::Pointer)
-                .child(text(words.to_owned()).font(weight(ty::META, 520.0)).color(i.text).a11y_hidden())
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(Event::DownloadAnyway(on), tx)),
-        )
-    };
+    let chip = |key: &str, words: &str, on: bool| k.interactive(word_button(k, key.to_owned(), words, words.to_owned()).on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(Event::DownloadAnyway(on), tx)));
     if let Some(reason) = paused(mail) {
-        lines.push(col().key("nav-paused-wrap").w_full().gap(6.0).child(quiet("nav-paused", crate::words::backfill_paused(reason))).child(row().w_full().px(20.0).child(chip("nav-download-anyway", "Download anyway", true))));
+        lines.push(col().key("nav-paused-wrap").w_full().gap(4.0).child(quiet("nav-paused", crate::words::backfill_paused(reason))).child(row().w_full().pl(lead).pr(side).child(chip("nav-download-anyway", "Download anyway", true))));
     } else if dir.download_anyway && downloading_on_metered(mail) {
-        lines.push(col().key("nav-anyway-wrap").w_full().gap(6.0).child(quiet("nav-anyway", crate::words::DOWNLOADING_ANYWAY)).child(row().w_full().px(20.0).child(chip("nav-download-stop", "Stop", false))));
+        lines.push(col().key("nav-anyway-wrap").w_full().gap(4.0).child(quiet("nav-anyway", crate::words::DOWNLOADING_ANYWAY)).child(row().w_full().pl(lead).pr(side).child(chip("nav-download-stop", "Stop", false))));
     }
     match &dir.repair {
         // Not beside "Paused on a metered connection": nothing is downloading then.
         crate::mail::dir::RepairSay::Downloading if !dir.damaged && paused(mail).is_none() => lines.push(quiet("nav-store-repaired", crate::words::STORE_REDOWNLOADING)),
         crate::mail::dir::RepairSay::Lost(words) => {
-            let ok = row()
-                .key("nav-repair-ok")
-                .role("button")
-                .label("OK")
-                .focusable(true)
-                .focus_ring(2.0, 1.0, i.accent)
-                .h(28.0)
-                .px(12.0)
-                .center()
-                .radius(7.0)
-                .fill(i.chip)
-                .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-                .cursor(rune::Cursor::Pointer)
-                .child(text("OK").font(weight(ty::NAV, 520.0)).color(i.text).a11y_hidden())
-                .on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::DismissRepair, tx));
+            let ok = word_button(k, "nav-repair-ok".to_owned(), "OK", "OK".to_owned()).on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::DismissRepair, tx));
+            // Superhuman's notice card: the card's fill, radius 4, no edge, 9 / 12 / 7.
             let note = col()
                 .key("nav-store-lost")
                 .role("status")
                 .w_full()
-                .padding(12.0)
-                .gap(10.0)
-                .radius(10.0)
-                .fill(i.raised)
-                .border(1.0, i.edge)
+                .pt(CARD_PAD[0])
+                .px(CARD_PAD[1])
+                .pb(CARD_PAD[2])
+                .gap(8.0)
+                .radius(theme::radius::CARD)
+                .fill(i.card)
                 .child(text(words.clone()).font(ty::UI).color(i.text).wrap().w_full())
                 .child(row().w_full().justify_end().child(k.interactive(ok)));
-            lines.push(row().key("nav-store-lost-wrap").w_full().px(10.0).pt(8.0).child(note));
+            lines.push(row().key("nav-store-lost-wrap").w_full().px(theme::frame::inset()).pt(8.0).child(note));
         }
         _ => {}
     }
     // A new version ready: Restart to update, its dot where the rows' glyphs stand, its words on
     // theirs.
     if update {
-        let glyph = theme::frame::dot_x() - theme::frame::inset() - 9.0;
-        let gap = (theme::frame::text_x() - theme::frame::dot_x() - 9.0).max(6.0);
-        lines.push(row().key("nav-update-wrap").w_full().px(theme::frame::inset()).pt(8.0).child(crate::parts::bar::update_line::<S>(k, "nav-update", glyph + 6.0, gap + 6.0)));
+        let dot = theme::frame::dot_x() - theme::frame::inset();
+        lines.push(row().key("nav-update-wrap").w_full().px(theme::frame::inset()).pt(8.0).child(crate::parts::bar::update_line::<S>(k, "nav-update", dot - 3.0, (text_in() - dot - 3.0).max(6.0))));
     }
     if lines.is_empty() {
         return body;
     }
     col().key("nav-foot-disk").w_full().children(lines).child(body)
+}
+
+/// Superhuman's notice card's padding: 9 over, 12 each side, 7 under (spec.md §1.4).
+const CARD_PAD: [f32; 3] = [9.0, 12.0, 7.0];
+
+/// An action as a word in the link colour, 12/16 at 600 (the sign-in strip's, the notice's), with
+/// its own name for assistive technology; the caller gives it its press.
+fn word_button(k: &Kit, key: String, words: &str, label: String) -> El {
+    let i = theme::ink(k.dark);
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, i.accent)
+        .h(24.0)
+        .center_y()
+        .radius(theme::radius::ROW)
+        .cursor(rune::Cursor::Pointer)
+        .child(text(words.to_owned()).font(ty::UI_MEDIUM).color(i.link).a11y_hidden())
+}
+
+/// A quiet glyph button of the foot (Try again, Add account, Settings): the glyph tone at rest, a
+/// step brighter under the pointer over 150 ms; no fill.
+fn foot_glyph(k: &Kit, key: &str, glyph: &'static Icon, label: &str, size: [f32; 2]) -> El {
+    let i = theme::ink(k.dark);
+    row()
+        .key(key.to_owned())
+        .role("button")
+        .label(label.to_owned())
+        .help(label.to_owned())
+        .focusable(true)
+        .focus_ring(2.0, 0.0, i.accent)
+        .size(size[0], size[1])
+        .center()
+        .radius(size[0].min(size[1]) / 2.0)
+        .hover_group()
+        .hover_motion(theme::motion::FADE, theme::motion::FADE)
+        .cursor(rune::Cursor::Pointer)
+        .child(icon(glyph, GLYPH).color(i.glyph).group_color(i.glyph_on).a11y_hidden())
 }
 
 /// Why older mail waits (metered, Low Data Mode), when it waits for one of the person's accounts
@@ -557,39 +686,34 @@ fn foot_body<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts
     let i = theme::ink(k.dark);
     let dir = mail.directory();
     let settings_keys = keys::label(&Hotkey::primary(Key::Char(',')));
-    let mut foot = row().key("nav-foot").w_full().px(theme::frame::inset()).pt(8.0).pb(12.0).gap(4.0).center_y();
+    let side = theme::frame::side_pad();
+    let lead = theme::frame::text_x();
+    // Superhuman's foot bar: 22 over, 2rem on the right, 12 under; its words on the drawer's text
+    // edge, as its rows' are (rows like the drawer's keep its 6 in).
+    let mut foot = row().key("nav-foot").w_full().pl(lead).pr(side).pt(FOOT_TOP).pb(FOOT_BOTTOM).gap(4.0).center_y();
+    let foot_rows = |foot: El| foot.px(theme::frame::inset()).pt(FOOT_TOP - (FOOT_ROW - ty::UI.line_height) / 2.0).pb(FOOT_BOTTOM - (FOOT_ROW - ty::UI.line_height) / 2.0);
+    // A foot row: Settings, Add account (with several accounts, or none).
+    let foot_row = |key: &str, glyph: &'static Icon, words: &str, keys: Option<El>| {
+        nav_row(k, key.to_owned(), words, i.name, FOOT_ROW).child(glyph_lead(icon(glyph, GLYPH).color(i.glyph), FOOT_ROW)).children(keys)
+    };
     // While the mail is the demo's, what it is and adding one's own sit at the foot, in sight.
     let demo = (dir.ready && dir.demo()).then(|| {
-        let add = row()
-            .key("nav-add-account")
-            .role("button")
-            .label("Add account")
-            .focusable(true)
-            .focus_ring(2.0, 1.0, i.accent)
-            .h(theme::frame::target())
-            .px(12.0)
-            .center_y()
-            .radius(8.0)
-            .fill(i.chip)
-            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
-            .child(text("Add account").font(weight(ty::NAV, 520.0)).color(i.text).a11y_hidden())
-            .on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::AddAccount, tx));
+        let add = word_button(k, "nav-add-account".to_owned(), "Add account", "Add account".to_owned()).on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::AddAccount, tx));
         col()
             .key("nav-demo")
             .w_full()
-            .px(20.0)
+            .pl(lead)
+            .pr(side)
             .pt(10.0)
-            .pb(4.0)
-            .gap(10.0)
+            .gap(4.0)
             // A fact, not instructions (appearance 60): the button says the rest.
             .child(text("Demo mail").font(ty::UI).color(i.muted).w_full())
             .child(row().child(k.interactive(add)))
     });
     // No account yet: the foot is Settings alone (the one action is in the pane).
     if dir.none() {
-        let settings = nav_row(k, "nav-settings".into(), icon(&icons::SLIDERS, 16.0).color(i.muted), "Settings", false, Some(keycap::words_for(k, &Hotkey::primary(Key::Char(',')))))
-            .on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::OpenSettings, tx));
-        return col().key("nav-foot-all").w_full().child(foot.child(settings));
+        let settings = foot_row("nav-settings", &icons::SLIDERS, "Settings", Some(keycap::words_for(k, &Hotkey::primary(Key::Char(','))))).on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::OpenSettings, tx));
+        return col().key("nav-foot-all").w_full().child(foot_rows(foot).child(settings));
     }
     match dir.accounts.as_slice() {
         [a] if !dir.demo() => {
@@ -616,9 +740,9 @@ fn foot_body<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts
             // words that fit; the whole state stays in the line's tooltip. A download's count
             // alone may take two lines.
             // Two glyphs beside it either way: Try again or Add account, and Settings.
-            let room = width - 20.0 - 16.0 - 18.0 - 10.0 - 2.0 * SMALL + if stuck { 0.0 } else { 4.0 };
+            let room = width - lead - side - 4.0 - 2.0 * SMALL + if stuck { 0.0 } else { 4.0 };
             let fit = |words: &[String]| -> String {
-                words.iter().find(|w| rune::text::measure(w, &[], ty::META, None).0 <= room).or(words.last()).cloned().unwrap_or_default()
+                words.iter().find(|w| rune::text::measure(w, &[], ty::UI, None).0 <= room).or(words.last()).cloned().unwrap_or_default()
             };
             let short = if needs {
                 fit(&[state.clone(), "Sign-in needed".to_owned()])
@@ -644,7 +768,7 @@ fn foot_body<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts
                 words.extend(since.iter().map(|when| crate::words::fill("{what} since {when}", &[("what", &what), ("when", when)])));
                 words.push(what.clone());
                 // Two lines where it needs them (as a download's count has).
-                let two = |w: &String| rune::text::measure(w, &[], ty::META, None).0 <= room * 1.8;
+                let two = |w: &String| rune::text::measure(w, &[], ty::UI, None).0 <= room * 1.8;
                 words.iter().find(|w| two(w)).cloned().unwrap_or_else(|| what.clone())
             } else if state.starts_with("Syncing") {
                 "Syncing…".to_owned()
@@ -679,133 +803,70 @@ fn foot_body<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts
                 .help("Accounts and settings")
                 .focusable(true)
                 .focus_ring(2.0, 0.0, i.accent)
-                .min_h(ROW)
-                .py(5.0)
-                .pl(10.0)
+                .min_h(FOOT_ROW)
                 .gap(10.0)
                 .grow(1.0)
                 .min_w(0.0)
                 .center_y()
-                .radius(8.0)
-                .hover(i.hover)
-                .press(i.pressed)
-                .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
+                .radius(theme::radius::ROW)
+                .hover_group()
+                .hover_motion(theme::motion::FADE, theme::motion::FADE)
+                .cursor(rune::Cursor::Pointer)
                 .child(
                     col()
                         .grow(1.0)
                         .min_w(0.0)
-                        .child(text(a.info.name.clone()).font(ty::NAV).color(i.text).truncate().a11y_hidden())
+                        .child(text(a.info.name.clone()).font(ty::UI_MEDIUM).color(i.name).group_color(i.strong).truncate().a11y_hidden())
                         .children((!quiet).then(|| {
-                            let line = text(short.clone()).font(ty::META).color(if problem { k.c.danger.fg } else { i.muted }).help(state.clone()).a11y_hidden();
+                            let line = text(short.clone()).font(ty::UI).color(if problem { i.danger } else { i.muted }).help(state.clone()).a11y_hidden();
                             // Two lines when even the shortest form doesn't fit one (a narrow
                             // sidebar, big counts): never cut mid-number.
-                            if stuck || accounts.through.contains_key(&a.info.id) || rune::text::measure(&short, &[], ty::META, None).0 > room { line.wrap().max_lines(2) } else { line.truncate() }
+                            if stuck || accounts.through.contains_key(&a.info.id) || rune::text::measure(&short, &[], ty::UI, None).0 > room { line.wrap().max_lines(2) } else { line.truncate() }
                         })),
                 );
             let _ = read_only;
-            let gear = row()
-                .key("nav-settings")
-                .role("button")
-                .label("Settings")
-                .help("Settings")
-                .shortcut_hint(settings_keys)
-                .focusable(true)
-                .focus_ring(2.0, 0.0, i.accent)
-                .size(theme::frame::target(), theme::frame::target())
-                .center()
-                .radius(8.0)
-                .hover(i.hover)
-                .press(i.pressed)
-                .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
-                .child(icon(&icons::SLIDERS, 16.0).color(i.muted).a11y_hidden())
-                .on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::OpenSettings, tx));
+            let target = theme::frame::target();
+            let gear = foot_glyph(k, "nav-settings", &icons::SLIDERS, "Settings", [if theme::frame::phone() { target } else { SMALL }, target]).shortcut_hint(settings_keys).on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::OpenSettings, tx));
             foot = foot.child(who.on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::OpenSettings, tx)));
             // Can't sync: Try again, quietly, beside Settings (one line, not a row of its own).
             if stuck {
                 let id = a.info.id.clone();
-                let retry = row()
-                    .key("nav-try-again")
-                    .role("button")
-                    .label("Try again")
-                    .help("Try again")
-                    .focusable(true)
-                    .focus_ring(2.0, 0.0, i.accent)
-                    .size(SMALL, ROW)
-                    .center()
-                    .radius(8.0)
-                    .hover(i.hover)
-                    .press(i.pressed)
-                    .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-                    .cursor(rune::Cursor::Pointer)
-                    .child(icon(&icons::RETRY, 16.0).color(i.muted).a11y_hidden())
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| s.account(crate::accounts::Action::Sync(id.clone()), tx));
+                let retry = foot_glyph(k, "nav-try-again", &icons::RETRY, "Try again", [SMALL, FOOT_ROW]).on_press_tx(move |s: &mut S, tx: &mut Tx| s.account(crate::accounts::Action::Sync(id.clone()), tx));
                 foot = foot.child(retry);
             }
             // Beside Try again the two glyphs sit closer, so the line keeps its words at the
             // narrowest sidebar.
             // Another account, from here as from Settings: a quiet + where there's room.
             if !stuck {
-                let add = row()
-                    .key("nav-add-account")
-                    .role("button")
-                    .label("Add account")
-                    .help("Add account")
-                    .focusable(true)
-                    .focus_ring(2.0, 0.0, i.accent)
-                    .size(SMALL, ROW)
-                    .center()
-                    .radius(8.0)
-                    .hover(i.hover)
-                    .press(i.pressed)
-                    .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-                    .cursor(rune::Cursor::Pointer)
-                    .child(icon(&icons::PLUS, 16.0).color(i.muted).a11y_hidden())
-                    .on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::AddAccount, tx));
+                let add = foot_glyph(k, "nav-add-account", &icons::PLUS, "Add account", [SMALL, FOOT_ROW]).on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::AddAccount, tx));
                 // 2 pt from Settings, so the two targets don't touch.
                 foot = foot.child(add.mr(2.0)).gap(0.0);
             }
-            foot = foot.child(if theme::frame::phone() { gear } else { gear.w(SMALL) });
+            foot = foot.child(gear);
             if stuck {
                 foot = foot.gap(0.0);
             }
             // What needs the person, with its action right there.
             if needs && a.info.kind == "google" {
                 let name = a.info.name.clone();
-                let act = row()
-                    .key("nav-sign-in")
-                    .role("button")
-                    .label("Sign in again")
-                    .focusable(true)
-                    .focus_ring(2.0, 1.0, i.accent)
-                    .h(30.0)
-                    .px(12.0)
-                    .center_y()
-                    .radius(8.0)
-                    .fill(i.chip)
-                    .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-                    .cursor(rune::Cursor::Pointer)
-                    .child(text("Sign in again").font(weight(ty::UI, 560.0)).color(i.text).a11y_hidden())
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| s.account(crate::accounts::Action::SignInAgain(name.clone()), tx));
-                return col().key("nav-foot-all").w_full().child(foot).child(row().w_full().px(20.0).pb(12.0).child(k.interactive(act)));
+                let act = word_button(k, "nav-sign-in".to_owned(), "Sign in again", "Sign in again".to_owned()).on_press_tx(move |s: &mut S, tx: &mut Tx| s.account(crate::accounts::Action::SignInAgain(name.clone()), tx));
+                return col().key("nav-foot-all").w_full().child(foot.pb(4.0)).child(row().w_full().pl(lead).pr(side).pb(FOOT_BOTTOM).child(k.interactive(act)));
             }
         }
         _ => {
-            let settings = nav_row(k, "nav-settings".into(), icon(&icons::SLIDERS, 16.0).color(i.muted), "Settings", false, Some(keycap::words_for(k, &Hotkey::primary(Key::Char(',')))))
-                .on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::OpenSettings, tx));
+            let settings = foot_row("nav-settings", &icons::SLIDERS, "Settings", Some(keycap::words_for(k, &Hotkey::primary(Key::Char(','))))).on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::OpenSettings, tx));
             // Another account, from the sidebar as from Settings (not for the demo, which has
             // its own Add account above).
             // Nor while the store can't be read: the accounts are there, only unread (6B1).
             let foot_col = if dir.demo() || dir.unreadable {
                 col()
             } else {
-                col().w_full().child(
-                    nav_row(k, "nav-add-account".into(), icon(&icons::PLUS, 16.0).color(i.muted), "Add account", false, None).on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::AddAccount, tx)),
-                )
+                col().w_full().child(foot_row("nav-add-account", &icons::PLUS, "Add account", None).on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::AddAccount, tx)))
             };
-            foot = foot.child(foot_col.w_full().child(settings));
+            foot = foot_rows(foot).child(foot_col.w_full().child(settings));
             // With several accounts, each that needs something says so on a line of its own,
             // with its action: Sign in again, or Try again (3W4).
-            let mut lines = col().key("nav-foot-accounts").w_full().px(10.0).gap(2.0);
+            let mut lines = col().key("nav-foot-accounts").w_full().pl(lead).pr(side).pt(8.0).gap(2.0);
             let mut any = false;
             for a in dir.accounts.iter().filter(|_| !dir.demo()) {
                 use crate::mail::dir::Reach;
@@ -824,63 +885,20 @@ fn foot_body<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts
                 let id = a.info.id.clone();
                 let name = a.info.name.clone();
                 let action: El = match reach {
-                    Reach::SignIn if a.info.kind == "google" => row()
-                        .key(format!("nav-sign-in-{id}"))
-                        .role("button")
-                        .label(format!("Sign in to {name} again"))
-                        .focusable(true)
-                        .focus_ring(2.0, 1.0, i.accent)
-                        .h(26.0)
-                        .px(10.0)
-                        .center_y()
-                        .radius(7.0)
-                        .fill(i.chip)
-                        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-                        .cursor(rune::Cursor::Pointer)
-                        .child(text("Sign in again").font(weight(ty::META, 560.0)).color(i.text).a11y_hidden())
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| s.account(crate::accounts::Action::SignInAgain(id.clone()), tx)),
-                    Reach::SignIn => row()
-                        .key(format!("nav-sign-in-{id}"))
-                        .role("button")
-                        .label(format!("{name} needs its password again, in Settings"))
-                        .focusable(true)
-                        .focus_ring(2.0, 1.0, i.accent)
-                        .h(26.0)
-                        .px(10.0)
-                        .center_y()
-                        .radius(7.0)
-                        .fill(i.chip)
-                        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-                        .cursor(rune::Cursor::Pointer)
-                        .child(text("Settings").font(weight(ty::META, 560.0)).color(i.text).a11y_hidden())
-                        .on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::OpenSettings, tx)),
-                    _ => row()
-                        .key(format!("nav-retry-{id}"))
-                        .role("button")
-                        .label(format!("Try {name} again"))
-                        .help("Try again")
-                        .focusable(true)
-                        .focus_ring(2.0, 0.0, i.accent)
-                        .size(SMALL, 26.0)
-                        .center()
-                        .radius(7.0)
-                        .hover(i.hover)
-                        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-                        .cursor(rune::Cursor::Pointer)
-                        .child(icon(&icons::RETRY, 14.0).color(i.muted).a11y_hidden())
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| s.account(crate::accounts::Action::Sync(id.clone()), tx)),
+                    Reach::SignIn if a.info.kind == "google" => word_button(k, format!("nav-sign-in-{id}"), "Sign in again", format!("Sign in to {name} again")).on_press_tx(move |s: &mut S, tx: &mut Tx| s.account(crate::accounts::Action::SignInAgain(id.clone()), tx)),
+                    Reach::SignIn => word_button(k, format!("nav-sign-in-{id}"), "Settings", format!("{name} needs its password again, in Settings")).on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::OpenSettings, tx)),
+                    _ => foot_glyph(k, &format!("nav-retry-{id}"), &icons::RETRY, "Try again", [SMALL, 24.0]).label(format!("Try {name} again")).on_press_tx(move |s: &mut S, tx: &mut Tx| s.account(crate::accounts::Action::Sync(id.clone()), tx)),
                 };
                 lines = lines.child(
                     row()
                         .key(format!("nav-state-{}", a.info.id))
                         .w_full()
-                        .min_h(30.0)
-                        .px(10.0)
+                        .min_h(28.0)
                         .gap(8.0)
                         .center_y()
                         // The button says what to do; the line names whose it is (and how it
                         // stands, where the action is a glyph).
-                        .child(text(if problem { a.info.name.clone() } else { format!("{} · {words}", a.info.name) }).font(ty::META).color(if problem { k.c.danger.fg } else { i.muted }).help(format!("{} · {words}", a.info.name)).truncate().grow(1.0).shrink().min_w(0.0))
+                        .child(text(if problem { a.info.name.clone() } else { format!("{} · {words}", a.info.name) }).font(ty::UI).color(if problem { i.danger } else { i.muted }).help(format!("{} · {words}", a.info.name)).truncate().grow(1.0).shrink().min_w(0.0))
                         .child(k.interactive(action)),
                 );
             }

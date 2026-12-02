@@ -154,7 +154,7 @@ pub fn run(dir: &Path, args: &[&str]) -> Result<()> {
                 return Err("capability expectation failed".into());
             }
         }
-        _ => return Err("invalid read-only IMAP command; see docs/inboxctl.md".into()),
+        _ => return Err("invalid read-only IMAP command; see docs/crypt.md".into()),
     }
     Ok(())
 }

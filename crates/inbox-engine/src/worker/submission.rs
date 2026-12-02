@@ -320,7 +320,8 @@ impl Worker {
         }
         if let (Some(h), Some(p)) = (&c.credential, pw) {
             self.store.reserve_handle(h, &c.host, self.fixture)?;
-            secrets::open(&self.dir, h, &c.host, self.fixture, self.fixture)
+            let address = self.store.identity(a).map(|(_, address)| address).unwrap_or_else(|_| c.user.clone());
+            secrets::open_account(&self.dir, h, &c.host, self.fixture, self.fixture, &address)
                 .and_then(|v| v.put(&p))
                 .map_err(secrets::account_fault)?;
         }

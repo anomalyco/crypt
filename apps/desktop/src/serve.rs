@@ -13,6 +13,8 @@ pub fn run() -> i32 {
         return 73;
     }
     crate::native::log_panics();
+    // The engine's notes in service.log too, where Help › Send Feedback… reads them.
+    inbox_engine::mirror_to_stderr();
     // While no copy of the app runs, the service tells of new mail itself (`native::away`).
     crate::native::away::start(profile.path.clone());
     // The service words the day headings: in this system's zone, clock and week, as the app does.

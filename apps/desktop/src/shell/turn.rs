@@ -2,18 +2,18 @@
 //! of springs. Nothing waits for motion: whatever an input brings is on screen, whole, in the
 //! first frame, and what moves moves for 120 to 220 ms (Superhuman's core moves are instant).
 //!
-//! - Tabs (Important, Feed, Other, the person's splits and pinned labels): the marker under the
-//!   tab travels to the new one at the press (`MARK`) and counts roll; the new tab's list shows
-//!   the frame it lands, nudged in from the side its tab is on (`TURN`), the old one gone at
-//!   once. The inbox's splits keep their own scroll. A press mid-flight retargets: the marker
-//!   flies on from where it is; a held key cuts from tab to tab.
+//! - Tabs (Important, Feed, Other, the person's splits and pinned labels): the mark under the
+//!   tab travels to the new one at the press (`MARK`) and counts roll; the new tab's list is
+//!   there whole the frame it lands, the old one gone at once. The inbox's splits keep their own
+//!   scroll. A press mid-flight retargets: the mark flies on from where it is; a held key cuts
+//!   from tab to tab.
 //! - Opening a conversation, Back, and the next or previous one are instant, as Superhuman's.
 //! - Rows done, deleted or put off slide out to the left and fade (`ROW_OUT`), then their room
 //!   closes quickly (`GAP`); a heading over a row that goes stays where it is; Undo puts the row
 //!   back whole, in the key's frame.
-//! - The folders drawer comes out of the leading edge its glyph is on (`DRAWER_IN`); menus and
-//!   search open whole the next frame; the drawer (its scrim too), menus and search go at once
-//!   as they close: nothing of them fades over what comes next.
+//! - The folders drawer comes out of the leading edge its glyph is on with a fade, and goes
+//!   back the same way (`DRAWER_IN`, Superhuman's 200 ms); menus and search open whole the next
+//!   frame and go at once as they close: nothing of them fades over what comes next.
 //!
 //! Springs have no bounce and are chosen by duration; what leaves is quicker than what comes.
 //! Under Reduce Motion Rune drops the travel and scale and keeps a short fade.
@@ -25,11 +25,7 @@ use rune::{Color, El, Spring, SpringPair, Transition, Tx, col, el};
 
 use crate::parts::list;
 
-/// A tab's list nudged in from the side its tab is on.
-pub const TURN: Spring = Spring::new(0.18, 0.0);
-/// How far it comes from (points).
-const TURN_BY: f32 = 24.0;
-/// The tab marker's travel.
+/// The tab mark's travel.
 pub const MARK: Spring = Spring::new(0.18, 0.0);
 /// A count's number rolling in, and the old one out.
 pub const ROLL_IN: Spring = Spring::new(0.18, 0.0);
@@ -42,8 +38,6 @@ pub const GAP: Spring = Spring::new(0.12, 0.0);
 pub const DRAWER_IN: Spring = Spring::new(0.2, 0.0);
 
 thread_local! {
-    /// The page last drawn, and the way the last turn went along the tabs.
-    static PAGE: RefCell<(String, i32)> = const { RefCell::new((String::new(), 1)) };
     /// Each page's scroll as it was left.
     static SCROLLS: RefCell<HashMap<String, f32>> = RefCell::new(HashMap::new());
     /// The page the frame last tended.
@@ -109,22 +103,9 @@ pub fn note_scroll(page: &str, y: f32) {
     });
 }
 
-/// A tab's page: whole the frame it lands, nudged in from the side its tab is on (`tabs`, the
-/// band's tabs' keys in order).
-pub fn page(page: &str, tabs: &[String], content: El) -> El {
-    let d = PAGE.with_borrow_mut(|(last, dir)| {
-        if last != page {
-            let at = |k: &str| tabs.iter().position(|t| t == k);
-            if let (Some(a), Some(b)) = (at(last), at(page))
-                && a != b
-            {
-                *dir = if b > a { 1 } else { -1 };
-            }
-            page.clone_into(last);
-        }
-        *dir as f32
-    });
-    content.key(format!("list-page-{page}")).transition(Transition::asymmetric(Transition::offset(d * TURN_BY, 0.0), Transition::none()).springs(SpringPair::new(TURN, Spring::NONE)))
+/// A tab's page: whole the frame it lands, as Superhuman's split switch is (no nudge, no fade).
+pub fn page(page: &str, content: El) -> El {
+    content.key(format!("list-page-{page}")).transition(Transition::none())
 }
 
 /// Where the pages are: the one left is gone the frame the next one lands, so the two never
@@ -133,11 +114,11 @@ pub fn pages(page: El) -> El {
     col().key("list-pages").w_full().grow(1.0).min_h(0.0).child_exit(Transition::none()).child(page)
 }
 
-/// The marker under the tab on screen, the width of its name: the same marker in every tab, so
-/// it travels from one to the next. Going round the end of the tabs (`wraps` changes) it jumps
+/// The mark under the tab on screen, the width of its name: the same mark in every tab, so it
+/// travels from one to the next. Going round the end of the tabs (`wraps` changes) it jumps
 /// rather than sliding back across them, as it does under Reduce Motion (acceptance O6).
 pub fn tab_mark(width: f32, color: Color, wraps: u64) -> El {
-    el().key("tab-mark").w(width).h(2.0).radius(1.0).fill(color).pin(Some(0.0), None, None, Some(3.0)).matched(format!("tab-mark-{wraps}")).motion(MARK).transition(Transition::none()).a11y_hidden()
+    el().key("tab-mark").w(width).h(2.0).radius(crate::theme::radius::BAR).fill(color).pin(Some(0.0), None, None, Some(3.0)).matched(format!("tab-mark-{wraps}")).motion(MARK).transition(Transition::none()).a11y_hidden()
 }
 
 /// How far a count's digits roll (points).
@@ -163,15 +144,11 @@ pub fn row() -> Transition {
     Transition::asymmetric(Transition::identity(), Transition::move_edge(rune::Edge::Leading).combined(Transition::opacity())).springs(SpringPair::new(ROW_OUT, ROW_OUT))
 }
 
-/// The folders drawer: out of the leading edge its control is on, and gone at once as it closes
-/// (a place chosen shows under it in the same frame: acceptance O9).
+/// The folders drawer: out of the leading edge its control is on with a fade, and back the same
+/// way as it closes (spec-gaps §3.2: translateX and opacity, 200 ms). A place chosen shows under
+/// it in the same frame (acceptance O9): the drawer goes over it.
 pub fn drawer() -> Transition {
-    Transition::asymmetric(Transition::move_edge(rune::Edge::Leading), Transition::none()).springs(SpringPair::new(DRAWER_IN, Spring::NONE))
-}
-
-/// The scrim under the drawer, coming with it and gone with it (acceptance O9).
-pub fn drawer_scrim() -> Transition {
-    Transition::asymmetric(Transition::opacity(), Transition::none()).springs(SpringPair::new(DRAWER_IN, Spring::NONE))
+    Transition::move_edge(rune::Edge::Leading).combined(Transition::opacity()).springs(SpringPair::new(DRAWER_IN, DRAWER_IN))
 }
 
 /// How long after Done, Delete, a move, Remind me or Undo the lists that land (the engine's answer

@@ -229,6 +229,7 @@ pub(super) fn threads(clock: &LocalClock, accounts: &[Account], owner: &str, nex
             quoted: None,
             attachments: Vec::new(),
             invite: None,
+            auto: false,
         }];
         let (has_attachments, has_invite, last_ms) = thread_flags(&messages);
         out.push(Thread {
@@ -239,6 +240,7 @@ pub(super) fn threads(clock: &LocalClock, accounts: &[Account], owner: &str, nex
             category: c.category,
             team: false,
             unread: c.unread,
+            unread_tail: 1,
             starred: false,
             last_ms,
             has_attachments,

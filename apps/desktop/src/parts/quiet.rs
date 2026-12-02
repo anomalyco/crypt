@@ -5,7 +5,7 @@ use rune_kit::Kit;
 
 use crate::host::Host;
 use crate::mail::{Event, Mail};
-use crate::theme::{self, ty};
+use crate::theme::{self, ty, weight};
 
 /// Beside how many messages under the subject: "Muted".
 pub fn byline(mail: &Mail, key: &inbox_api::Key) -> Option<String> {
@@ -13,7 +13,8 @@ pub fn byline(mail: &Mail, key: &inbox_api::Key) -> Option<String> {
 }
 
 /// Settings › Blocked senders, while anyone is (nothing to manage otherwise): each by name and
-/// address, with Unblock.
+/// address (12/20 at 600, Superhuman's block list row), with Unblock as a word button at the row's
+/// end.
 pub fn blocked<S: Host>(k: &Kit, mail: &Mail) -> Option<El> {
     let list = &mail.quiet().blocked;
     if list.is_empty() {
@@ -24,21 +25,12 @@ pub fn blocked<S: Host>(k: &Kit, mail: &Mail) -> Option<El> {
     for b in list {
         let shown = if b.name.trim().is_empty() || b.name == b.address { b.address.clone() } else { format!("{} · {}", b.name, b.address) };
         let address = b.address.clone();
-        let unblock = row()
-            .key(format!("blocked-{}-unblock", b.address))
-            .role("button")
+        // Its words end where the dialog's do (a last button's optical alignment).
+        let unblock = super::settings::dialog_button::<S>(k, &format!("blocked-{}-unblock", b.address), crate::words::UNBLOCK, false, true, move |s: &mut S, tx: &mut Tx| s.send(Event::Unblock(address.clone()), tx))
             .label(crate::words::unblock(if b.name.trim().is_empty() { &b.address } else { &b.name }))
-            .h(28.0)
-            .px(10.0)
-            .center()
-            .radius(7.0)
-            .focusable(true)
-            .focus_ring(2.0, 1.0, i.accent)
-            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-            .cursor(rune::Cursor::Pointer)
-            .child(text(crate::words::UNBLOCK).font(ty::UI).color(i.muted).a11y_hidden())
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(Event::Unblock(address.clone()), tx));
-        out = out.child(row().key(format!("blocked-{}", b.address)).role("listitem").label(shown.clone()).w_full().h(36.0).px(24.0).gap(12.0).center_y().justify_between().child(text(shown).font(ty::CONTROL).color(i.text).truncate().shrink().a11y_hidden()).child(k.interactive(unblock)));
+            .no_focus_ring()
+            .mr(-12.0);
+        out = out.child(row().key(format!("blocked-{}", b.address)).role("listitem").label(shown.clone()).w_full().min_h(36.0).px(24.0).gap(12.0).center_y().justify_between().child(text(shown).font(weight(ty::DIALOG_ROW, 600.0)).color(i.strong).truncate().shrink().min_w(0.0).a11y_hidden()).child(unblock));
     }
     Some(col().key("blocked").w_full().pb(8.0).child(super::settings::heading(k, "blocked-heading", crate::words::BLOCKED_SENDERS)).child(out))
 }

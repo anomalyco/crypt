@@ -101,6 +101,10 @@ pub struct Verdict {
 /// The app's rule for one picture (`mail/trackers.rs`), asked by the pass.
 pub type PictureVerdict = dyn Fn(&str, &str, &str, &str) -> Verdict + Send + Sync;
 
+/// Known intrinsic `(width, height)` pixel dimensions for a remote image URL (from the host's
+/// cache), used to reserve exact aspect-ratio space on first layout before image bytes arrive.
+pub type ImageDims = dyn Fn(&str) -> Option<(u32, u32)> + Send + Sync;
+
 /// Input options for preparing one HTML message.
 #[derive(Clone)]
 pub struct PrepareOptions {
@@ -155,6 +159,9 @@ pub struct PrepareOptions {
     /// time to first show it waits on them. None paints `PRE_TILES` (a tall window's first
     /// screen).
     pub first_screen_pt: Option<f32>,
+    /// Optional host-supplied lookup of cached intrinsic `(width, height)` pixel dimensions for
+    /// remote image URLs, used alongside the worker's own cache to reserve exact aspect-ratio boxes.
+    pub known_image_dims: Option<Arc<ImageDims>>,
 }
 
 impl Default for PrepareOptions {
@@ -175,6 +182,7 @@ impl Default for PrepareOptions {
             narrow_floor: None,
             design_room: None,
             first_screen_pt: None,
+            known_image_dims: None,
         }
     }
 }
@@ -193,7 +201,7 @@ pub struct Trackers {
 /// The trackers in a message's HTML, read by the same pass that builds Show's list (the app's
 /// verdict asked of every picture's decoded attributes, no document made).
 pub fn trackers(html: &str, verdict: &PictureVerdict) -> Trackers {
-    let pre = preprocess::preprocess_for_blitz(html, &|_| true, false, Some(verdict), false);
+    let pre = preprocess::preprocess_for_blitz(html, &|_| true, false, Some(verdict), false, &|_| None);
     Trackers { pictures: pre.tracker_urls, services: pre.tracker_services, links: pre.link_hrefs }
 }
 
@@ -356,6 +364,10 @@ struct PreparedMeta {
     blocked_remote_urls: Vec<String>,
     /// What Show downloads (`PreparedHtml::picture_urls`).
     picture_urls: Vec<String>,
+    /// Visible pending remote image URLs laid out inside the first screenful (`y < first_screen_pt`).
+    viewport_pending_urls: Vec<String>,
+    /// True if any pending remote image inside the first screenful lacks known intrinsic/declared height.
+    viewport_unsized_pending: bool,
     /// The pictures the pass found to be trackers, by key (`PreparedHtml::picture_trackers`).
     picture_trackers: Vec<String>,
     /// The services that serve them (`PreparedHtml::tracker_services`).
@@ -509,12 +521,12 @@ impl WorkerState {
         }
     }
 
-    fn ua_stylesheets(&mut self, base: &BaseStyle, light_surface: bool) -> Vec<UserAgentStylesheet> {
-        let key = base.ua_cache_key(light_surface);
+    fn ua_stylesheets(&mut self, base: &BaseStyle, light_surface: bool, unstyled: bool) -> Vec<UserAgentStylesheet> {
+        let key = base.ua_cache_key(light_surface, unstyled);
         let custom = self
             .ua_cache
             .entry(key)
-            .or_insert_with(|| base.build_ua_sheet(light_surface))
+            .or_insert_with(|| base.build_ua_sheet(light_surface, unstyled))
             .clone();
         vec![UserAgentStylesheet::default_sheet(), custom]
     }
@@ -751,17 +763,16 @@ impl WorkerState {
         let mut width_pt = options.width_pt.max(120.0);
         let scale = options.scale.clamp(0.5, 4.0);
         let html_lossy = String::from_utf8_lossy(html);
-        // Whether the mail only inks its text is decided on what it sent: dropping white
-        // backgrounds takes away the band, not the sender's type.
+        // Whether the mail only inks its text and whether it is light-designed are decided on what
+        // the sender actually sent, before dropping white backgrounds to blend onto the card/paper.
         let ink_only = preprocess::ink_only(&html_lossy);
+        let mut appearance = preprocess::classify_appearance(&html_lossy);
         let white_dropped = options.white_as_page && preprocess::white_only(&html_lossy);
         let html_lossy = if white_dropped {
             std::borrow::Cow::Owned(preprocess::without_backgrounds(&html_lossy))
         } else {
             html_lossy
         };
-
-        let mut appearance = preprocess::classify_appearance(&html_lossy);
         let (sender_dark, outlook_dark) = preprocess::sender_dark(&html_lossy);
         let force_ink = options.follow_theme_ink
             && matches!(appearance, EmailAppearance::Unstyled | EmailAppearance::LightDesigned)
@@ -772,7 +783,7 @@ impl WorkerState {
         let (scheme, surface_mode, backdrop_rgba) =
             resolve_surface(options.dark, options.dark_mode, appearance, &options.base_style);
         let light_surface = matches!(scheme, ColorScheme::Light);
-        let ua_sheets = self.ua_stylesheets(&options.base_style, light_surface);
+        let ua_sheets = self.ua_stylesheets(&options.base_style, light_surface, appearance == EmailAppearance::Unstyled);
         let font_ctx = self.font_ctx.clone();
         // Quantized display-size ceiling for decoded raster images (2x Retina crispness at reader
         // column width without holding 2400-4096 px buffers in RAM or re-scaling per tile paint).
@@ -806,13 +817,23 @@ impl WorkerState {
                 RemoteContentPolicy::Allowed(f) => !f.has(&parsed(url)),
             };
             let degrade_missing = !block_remote && !options.images_pending;
-            let mut pre = preprocess::preprocess_for_blitz(&html_lossy, &keep_out, degrade_missing, options.picture_verdict.as_deref(), !light_surface);
+            let known_size = |url: &str| -> Option<(u32, u32)> {
+                let norm_u = parsed(url);
+                if let Some(lookup) = &options.known_image_dims
+                    && let Some(d) = lookup(url).or_else(|| lookup(&norm_u))
+                {
+                    return Some(d);
+                }
+                image_cache.lock().ok().and_then(|c| c.get_dims(url).or_else(|| c.get_dims(&norm_u)))
+            };
+            let mut pre = preprocess::preprocess_for_blitz(&html_lossy, &keep_out, degrade_missing, options.picture_verdict.as_deref(), !light_surface, &known_size);
             if force_ink {
                 pre.html = preprocess::with_theme_ink(&pre.html, options.base_style.text_color, options.base_style.link_color);
             }
             let simple = options.align_simple && appearance == EmailAppearance::Unstyled;
             if simple {
-                pre.html = preprocess::collapse_gaps(&pre.html, options.base_style.line_height.clamp(1.1, 2.4) * 0.5);
+                let gap_em = (options.base_style.paragraph_gap_pt.clamp(8.0, 32.0) / options.base_style.font_size_pt.clamp(10.0, 32.0)).clamp(0.5, 2.0);
+                pre.html = preprocess::collapse_gaps(&pre.html, gap_em);
             }
             let t_parse0 = Instant::now();
             stage("preprocess");
@@ -929,7 +950,7 @@ impl WorkerState {
             // until a restyle, and the words in them would go unjudged.
             // The page under the message, when the sender's ink and grounds are drawn as written:
             // where the reader adapts them (dark mode), no ink is judged against its ground.
-            let [pr, pg, pb, _] = options.base_style.page_bg;
+            let [pr, pg, pb, _] = backdrop_rgba;
             let page = adapt.is_none().then_some([pr, pg, pb]);
             let unseen = sanitize::unseen_and_fixed(&mut doc, page);
             if unseen
@@ -977,7 +998,12 @@ impl WorkerState {
             // design sits on the reader's page (both before the dark pass, which then sees the
             // page behind them).
             let boxes = found.as_ref().map_or(&[][..], |(_, b)| b.as_slice());
-            let reader = (options.base_style.page_bg, options.base_style.text_color);
+            let reader_ink = if surface_mode == SurfaceMode::LightPaperCard && options.dark {
+                [0x00, 0x00, 0x00, 230]
+            } else {
+                options.base_style.text_color
+            };
+            let reader = (backdrop_rgba, reader_ink);
             let grounds = ground::drop_grounds(&mut doc, boxes, options.white_as_page, true, reader);
             let mut grounds_left = 0;
             if grounds.changed() {
@@ -1127,6 +1153,65 @@ impl WorkerState {
                 let mut seen = HashSet::new();
                 blocked.iter().map(|u| norm(u)).filter(|u| promised.contains(u) && !inbox_domain::url_key(u).is_some_and(|k| trackers.contains(&k)) && guard::fetch_allowed(u) && seen.insert(u.clone())).collect()
             };
+            // Pending non-tracker remote images positioned inside the first screenful: prioritized
+            // first during download and used to gate the brief (<= 150 ms) initial reveal hold.
+            let (viewport_pending_urls, viewport_unsized_pending) = {
+                let screen_pt = options.first_screen_pt.unwrap_or(900.0);
+                let mut vp_urls = Vec::new();
+                let mut vp_unsized = false;
+                let mut seen_vp = HashSet::new();
+                if !pre.pending_imgs.is_empty() {
+                    let base: &blitz_dom::BaseDocument = stored.doc.as_ref();
+                    let zoom = stored.zoom;
+                    for (id, node) in base.tree().iter() {
+                        let Some(idx) = node
+                            .element_data()
+                            .and_then(|e| e.attr(markup5ever::LocalName::from("data-inbox-pending-idx")))
+                            .and_then(|s| s.parse::<usize>().ok())
+                        else {
+                            continue;
+                        };
+                        let Some((raw_url, no_size)) = pre.pending_imgs.get(idx) else { continue };
+                        let mut probe = Some(id);
+                        let mut hidden_ancestor = false;
+                        let mut y_css = None;
+                        while let Some(a) = probe {
+                            let Some(an) = base.get_node(a) else { break };
+                            if an.is_element() {
+                                let disp_none = an.primary_styles().is_none() || base.resolved_style_value(a, "display") == "none";
+                                if disp_none {
+                                    if a != id {
+                                        hidden_ancestor = true;
+                                        break;
+                                    }
+                                } else if y_css.is_none()
+                                    && let Some(r) = base.get_client_bounding_rect(a)
+                                    && (r.width > 0.0 || r.height > 0.0 || a != id)
+                                {
+                                    y_css = Some(r.y as f32);
+                                }
+                            }
+                            probe = an.parent;
+                        }
+                        if hidden_ancestor {
+                            continue;
+                        }
+                        let y_pt = y_css.unwrap_or(0.0) * zoom;
+                        if y_pt < screen_pt {
+                            let u = norm(raw_url);
+                            if promised.contains(&u) && !inbox_domain::url_key(&u).is_some_and(|k| trackers.contains(&k)) {
+                                if *no_size {
+                                    vp_unsized = true;
+                                }
+                                if seen_vp.insert(u.clone()) {
+                                    vp_urls.push(u);
+                                }
+                            }
+                        }
+                    }
+                }
+                (vp_urls, vp_unsized)
+            };
             // What Show would bring that anyone would see: not the pictures it found to be
             // trackers or hidden pictures, nor fonts and stylesheets.
             let not_seen = |u: &str| {
@@ -1169,10 +1254,10 @@ impl WorkerState {
             let ground = ground::page_ground(&stored.doc, &painted, stored.backdrop_rgba);
             stage("ground");
 
-            (stored, (blocked, pictures, (pre.tracker_urls, pre.tracker_services)), verdict, stats, (initial_tile, more_tiles, a11y_nodes), (overflow_pt, design, cleared, leading_blank_pt, blocked_pictures, design_on_page, ground))
+            (stored, (blocked, pictures, (viewport_pending_urls, viewport_unsized_pending), (pre.tracker_urls, pre.tracker_services)), verdict, stats, (initial_tile, more_tiles, a11y_nodes), (overflow_pt, design, cleared, leading_blank_pt, blocked_pictures, design_on_page, ground))
         }));
 
-        let (stored, (blocked_remote_urls, picture_urls, (picture_trackers, tracker_services)), fallback_verdict, stats, (initial_tile, more_tiles, a11y_nodes), (overflow_pt, design_width_pt, cleared, leading_blank_pt, blocked_pictures, design_on_page, ground)) =
+        let (stored, (blocked_remote_urls, picture_urls, (viewport_pending_urls, viewport_unsized_pending), (picture_trackers, tracker_services)), fallback_verdict, stats, (initial_tile, more_tiles, a11y_nodes), (overflow_pt, design_width_pt, cleared, leading_blank_pt, blocked_pictures, design_on_page, ground)) =
             res.map_err(|_| PrepareError::EnginePanic)?;
         let doc_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let height_pt = stored.height_pt;
@@ -1192,6 +1277,8 @@ impl WorkerState {
             backdrop_rgba,
             blocked_remote_urls,
             picture_urls,
+            viewport_pending_urls,
+            viewport_unsized_pending,
             picture_trackers,
             tracker_services,
             remote_fetch_count: net.remote_fetch_count(),
@@ -1297,6 +1384,8 @@ impl HtmlEngine {
             backdrop_rgba: meta.backdrop_rgba,
             blocked_remote_urls: meta.blocked_remote_urls,
             picture_urls: meta.picture_urls,
+            viewport_pending_urls: meta.viewport_pending_urls,
+            viewport_unsized_pending: meta.viewport_unsized_pending,
             picture_trackers: meta.picture_trackers,
             tracker_services: meta.tracker_services,
             remote_fetch_count: meta.remote_fetch_count,
@@ -1341,6 +1430,10 @@ pub struct PreparedHtml {
     blocked_remote_urls: Vec<String>,
     /// What Show downloads (`PreparedHtml::picture_urls`).
     picture_urls: Vec<String>,
+    /// Visible pending remote image URLs laid out inside the first screenful (`y < first_screen_pt`).
+    viewport_pending_urls: Vec<String>,
+    /// True if any pending remote image inside the first screenful lacks known intrinsic/declared height.
+    viewport_unsized_pending: bool,
     /// The pictures the pass found to be trackers, by key (`PreparedHtml::picture_trackers`).
     picture_trackers: Vec<String>,
     /// The services that serve them (`PreparedHtml::tracker_services`).
@@ -1431,6 +1524,16 @@ impl PreparedHtml {
     /// promised, and nothing else.
     pub fn picture_urls(&self) -> Vec<String> {
         self.picture_urls.clone()
+    }
+
+    /// Pending non-tracker remote image URLs positioned inside the first screenful.
+    pub fn viewport_pending_urls(&self) -> &[String] {
+        &self.viewport_pending_urls
+    }
+
+    /// Whether any pending first-screen remote image lacks known intrinsic or declared height.
+    pub fn has_viewport_unsized_pending(&self) -> bool {
+        self.viewport_unsized_pending
     }
 
     /// The pictures the pass found to be trackers, by their address's key

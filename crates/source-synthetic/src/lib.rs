@@ -64,7 +64,9 @@ fn body(m: &m::Message) -> (&str, &str) {
         m::Body::Html(x) => ("text/html", x),
     }
 }
-fn entry(t: &m::Thread, m: &m::Message, newest: bool) -> s::Entry {
+/// Message `m`, the `from_end`th from the conversation's newest (0 for the newest).
+fn entry(t: &m::Thread, m: &m::Message, from_end: usize) -> s::Entry {
+    let newest = from_end == 0;
     let (mime, raw) = body(m);
     let mut parts = vec![s::Part {
                    charset:None,cid:None,
@@ -97,7 +99,7 @@ fn entry(t: &m::Thread, m: &m::Message, newest: bool) -> s::Entry {
         cc: m.cc.iter().map(actor).collect(),
         date_ms: m.date_ms,
         preview: m.preview.clone(),
-        unread: newest && t.unread,
+        unread: t.unread && from_end < t.unread_tail,
         starred: newest && t.starred,
         collections: t.mailboxes.iter().map(ToString::to_string).collect(),
         parts,
@@ -111,6 +113,22 @@ fn entry(t: &m::Thread, m: &m::Message, newest: bool) -> s::Entry {
             end_ms: i.end_ms,
             location: i.location.clone(),
         }),
+    }
+}
+
+/// Headers of a message sent with Auto-Submitted (a help desk's reply): only that signal.
+fn auto_headers(t: &m::Thread, m: &m::Message) -> s::MailHeaders {
+    s::MailHeaders {
+        unsubscribe: None,
+        unsubscribe_post: false,
+        bcc: vec![],
+        delivery_addresses: vec![],
+        mid: format!("<{}@demo.example>", m.id),
+        refs: vec![],
+        reply_to: vec![],
+        subject: t.subject.clone(),
+        signals: s::Signals { known: true, auto: true, ..s::Signals::default() },
+        authenticated: None,
     }
 }
 
@@ -194,12 +212,13 @@ impl Source for Synthetic {
                     category: format!("{:?}", t.category),
                     team: t.team,
                 }));
-                changes.extend(
-                    t.messages
-                        .iter()
-                        .enumerate()
-                        .map(|(i, m)| s::Change::Entry(entry(t, m, i + 1 == t.messages.len()))),
-                );
+                for (i, m) in t.messages.iter().enumerate() {
+                    changes.push(s::Change::Entry(entry(t, m, t.messages.len() - 1 - i)));
+                    // What a help desk's software says in its headers: Auto-Submitted.
+                    if m.auto {
+                        changes.push(s::Change::MailHeaders { entry: m.id.to_string(), headers: auto_headers(t, m) });
+                    }
+                }
             }
             let next = from + num;
             let end = if next == self.threads.len() {

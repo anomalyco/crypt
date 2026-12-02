@@ -24,29 +24,23 @@ pub fn still_sending<S: Host>(k: &Kit, mail: &Mail, id: &str, from: Option<&str>
     };
     let line = row()
         .key(format!("unsubscribe-{id}"))
-        .gap(2.0)
+        .gap(6.0)
         .items_center()
-        .child(text(said.clone()).font(ty::META).color(i.faint).role("status").label(said).shrink().truncate());
+        .child(text(said.clone()).font(ty::UI).color(i.faint).role("status").label(said).shrink().truncate());
     // Blocked already: nothing to press. Its words' room is kept, so undoing a block only shows them.
     if blocked {
-        return line.child(row().h(28.0).px(6.0).my(-4.0).center().child(text(words).font(ty::META).opacity(0.0)).a11y_hidden());
+        return line.child(text(words).font(ty::UI).opacity(0.0).a11y_hidden());
     }
-    let act = k.interactive(
-        row()
-            .key(format!("unsub-block-{id}"))
-            .role("button")
-            .label(words.clone())
-            .h(28.0)
-            .px(6.0)
-            .my(-4.0)
-            .center()
-            .radius(6.0)
-            .focusable(true)
-            .focus_ring(2.0, 1.0, i.accent)
-            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
-            .cursor(rune::Cursor::Pointer)
-            .child(text(words).font(ty::META).color(i.muted).a11y_hidden())
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(event.clone(), tx)),
-    );
+    // Its action as a link, as the reader's lines set theirs (Superhuman's: no box).
+    let act = text(words.clone())
+        .key(format!("unsub-block-{id}"))
+        .font(ty::UI)
+        .color(i.link)
+        .role("button")
+        .label(words)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, i.accent)
+        .cursor(rune::Cursor::Pointer)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(event.clone(), tx));
     line.child(act)
 }

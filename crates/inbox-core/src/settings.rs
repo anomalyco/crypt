@@ -254,6 +254,10 @@ pub struct Settings {
     /// face and name) or as the classic stack of messages. Turns unless chosen otherwise.
     #[serde(default)]
     pub reader: ReaderStyle,
+    /// What the side pane shows in the list view: what needs the person, their connections, the
+    /// person a conversation is with, or nothing. Needs you unless chosen otherwise.
+    #[serde(default)]
+    pub side_pane: SidePane,
     /// People's pictures from the Mac's Contacts beside their names (macOS asks once, when it's
     /// turned on); off by default.
     #[serde(default)]
@@ -272,6 +276,36 @@ pub enum ReaderStyle {
     Turns,
     /// Every message with its header, earlier ones folded to a line.
     Classic,
+}
+
+/// What the side pane shows in the list view (Settings › Appearance › Side pane); the reader
+/// always shows the person the conversation is with.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SidePane {
+    /// What's waiting on the person: sign-ins, replies owed, reminders back today, sending.
+    #[default]
+    Needs,
+    /// The accounts' sync state and the agents and clients connected.
+    Connections,
+    /// The person the cursor's conversation is with, their files and recent conversations.
+    Person,
+    /// No pane in the list view: the list takes the width.
+    Off,
+}
+
+impl SidePane {
+    pub const ALL: [SidePane; 4] = [SidePane::Needs, SidePane::Connections, SidePane::Person, SidePane::Off];
+
+    /// Its name in Settings and the command menu.
+    pub fn name(self) -> &'static str {
+        match self {
+            SidePane::Needs => "Needs you",
+            SidePane::Connections => "Connections",
+            SidePane::Person => "Person",
+            SidePane::Off => "Off",
+        }
+    }
 }
 
 /// A saved reply: its name, as typed after ";", and what it says ({first name} and {name} are
@@ -341,6 +375,7 @@ impl Default for Settings {
             snippets: Vec::new(),
             morning_brief: false,
             reader: ReaderStyle::Turns,
+            side_pane: SidePane::Needs,
             contact_pictures: false,
             gravatar: false,
         }

@@ -1,4 +1,4 @@
-//! Round 13 (inboxctl provider-facts): how an IMAP or Microsoft account's servers behave
+//! Round 13 (crypt provider-facts): how an IMAP or Microsoft account's servers behave
 //! (source_imap::facts), what this profile knows of its Sent filing, and, for Microsoft, how the
 //! token endpoint refuses a refresh token that is none. Reads secrets, never writes them.
 use super::*;

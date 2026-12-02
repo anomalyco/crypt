@@ -658,10 +658,10 @@ The person's own agents (OpenCode, Claude Code, any MCP client) reach the mail o
 
 Set it up once, with the paths this Mac has (Settings › Agents copies the line with them filled in):
 
-    opencode mcp add inbox --global -- '/Applications/Crypt.app/Contents/Helpers/inboxctl' --profile '<profile>' mcp --client opencode
-    claude mcp add --scope user inbox -- '/Applications/Crypt.app/Contents/Helpers/inboxctl' --profile '<profile>' mcp --client claude-code
+    opencode mcp add crypt --global -- '/Applications/Crypt.app/Contents/Helpers/crypt' --profile '<profile>' mcp --client opencode
+    claude mcp add --scope user crypt -- '/Applications/Crypt.app/Contents/Helpers/crypt' --profile '<profile>' mcp --client claude-code
 
-`inboxctl mcp` carries MCP over stdio to the running service: one JSON-RPC message a line, each posted to `POST /mcp` with the registration's secret (read again for every message, so a restarted service is found). When the service isn't running a request is answered `-31000` ("Crypt isn't running on this Mac."). `POST /mcp` itself is this computer's programs' alone (the `Local` principal); a request with an `Origin` is `403`, so no page reaches it. `GET /mcp` is `405`; `DELETE /mcp` ends an earlier revision's session.
+`crypt mcp` carries MCP over stdio to the running service: one JSON-RPC message a line, each posted to `POST /mcp` with the registration's secret (read again for every message, so a restarted service is found). When the service isn't running a request is answered `-31000` ("Crypt isn't running on this Mac."). `POST /mcp` itself is this computer's programs' alone (the `Local` principal); a request with an `Origin` is `403`, so no page reaches it. `GET /mcp` is `405`; `DELETE /mcp` ends an earlier revision's session.
 
 ### What each agent may do
 
@@ -671,7 +671,7 @@ The owner binds a stable ID in the bridge launch command (`mcp --client opencode
 | --- | --- | --- |
 | read | lists, search, reading, status, the hooks | always |
 | organize | what undo takes back, drafts, labels and reminders | always |
-| send | sending, scheduling, unsubscribing, answering invitations | Settings › Agents, or `inboxctl agents allow CLIENT send` typed at a terminal |
+| send | sending, scheduling, unsubscribing, answering invitations | Settings › Agents, or `crypt agents allow CLIENT send` typed at a terminal |
 | manage | accounts, other Macs, remote access, devices, desktop settings and views | the same, with `manage` |
 
 No tool changes a tier, reads the service's password, or confirms another Mac's pairing code (the person compares it on both Macs). No answer carries a secret: keys named like a password, secret or token are hidden. A send goes through the hold and the engine's never-twice rule, as the app's does. The tiers shape what an agent's tools will do; a program that already runs as the person can read the registration secret itself.
@@ -684,7 +684,7 @@ The native app seeds missing desktop preferences from the person's existing sett
 
 ### Tools
 
-MCP `tools/list` and `inboxctl help GROUP --json` are projections of the same registry. Each tool includes `inputSchema`, `description`, `x-crypt-group` and `x-crypt-tier`. Confirmed mutations require the literal JSON boolean `confirm: true`. See the [grouped command index](inboxctl.md#desktop-controls) for the catalog. The legacy tools below are also present.
+MCP `tools/list` and `crypt help GROUP --json` are projections of the same registry. Each tool includes `inputSchema`, `description`, `x-crypt-group` and `x-crypt-tier`. Confirmed mutations require the literal JSON boolean `confirm: true`. See the [grouped command index](crypt.md#desktop-controls) for the catalog. The legacy tools below are also present.
 
 | Tool | Tier | What |
 | --- | --- | --- |
@@ -706,7 +706,7 @@ MCP `tools/list` and `inboxctl help GROUP --json` are projections of the same re
 | `list_hooks`, `set_hooks` | read, manage | what runs when new mail comes in (below) |
 | `list_actions`, `set_actions` | read, manage | the person's own buttons in the app (below) |
 
-From a shell, `inboxctl --profile P tool NAME '{"…":…}'` runs any of these as the client "inboxctl", held to its tier like any other.
+From a shell, `crypt --profile P tool NAME '{"…":…}'` runs any of these as the client "inboxctl", held to its tier like any other.
 
 Several Macs: each Mac's agents, and what each may do, are that Mac's own. What an agent changes goes through this Mac's engine, which hands it on as the app's changes are; a send goes from this Mac.
 

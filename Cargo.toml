@@ -38,6 +38,8 @@ let_underscore_must_use = "warn"
 # Rune's patched crates, as its README asks of every app ("Depending on Rune"): Cargo doesn't
 # inherit a dependency's patches.
 [patch.crates-io]
+# Rune's Wayland frame follows the appearance selected inside Crypt.
+sctk-adwaita = { path = "vendor/sctk-adwaita" }
 # Based on the locked 0.3.0-beta.5 release. Correct content-box limits and full-rebuild box ownership.
 blitz-dom = { path = "vendor/blitz-dom" }
 winit = { git = "https://github.com/anomalyco/rune", rev = "bc05f817ed19488a10a6f1a928cc0521c1c70c75" }

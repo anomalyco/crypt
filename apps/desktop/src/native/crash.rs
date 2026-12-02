@@ -46,13 +46,33 @@ pub fn install(version: String) {
             // A full disk can stop both files; say what was kept, plainly.
             let report = path.as_deref().map_or_else(|| "A report couldn't be saved: the disk may be full.".to_owned(), |p| format!("A report was saved to {}.", p.display()));
             let draft = if kept { "" } else { " The message you were writing couldn't be saved." };
-            let detail = format!("Your mail is safe.{draft} {report}");
+            let detail = format!("Your mail is safe.{draft} {report} You can report it on GitHub: the issue opens in your browser for you to check and submit.");
             #[cfg(target_os = "macos")]
-            inbox_mac::alert("Crypt ran into a problem and has to close.", &detail);
+            let chosen = inbox_mac::ask("Crypt ran into a problem and has to close.", &detail, &["Close", "Report an Issue…"]);
             #[cfg(not(target_os = "macos"))]
-            inbox_platform::alert("Crypt ran into a problem and has to close.", &detail);
+            let chosen = inbox_platform::ask("Crypt ran into a problem and has to close.", &detail, &["Close", "Report an Issue…"]);
+            if chosen == Some(1) {
+                report_on_github(&version);
+            }
         }
     }));
+}
+
+/// The alert's Report an Issue…: a new GitHub issue in the browser with what can be known as the
+/// app closes (the version, system, chip and the crash reports, this one among them; no profile,
+/// theme or accounts), by the system's own opener (no window is left to open it with).
+fn report_on_github(version: &str) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let folder = folder();
+        let url = inbox_api::feedback::issue_url(&inbox_server::feedback::crash_facts(version.to_owned(), folder.as_deref()));
+        #[cfg(target_os = "macos")]
+        let _opened = std::process::Command::new("/usr/bin/open").arg(&url).status();
+        #[cfg(not(target_os = "macos"))]
+        inbox_platform::open_file(std::path::Path::new(&url));
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = version;
 }
 
 /// The service's: the same report, and the panic in its log; no alert and no draft to keep.

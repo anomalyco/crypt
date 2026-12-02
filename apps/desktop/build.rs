@@ -1,13 +1,17 @@
+#[path = "../../scripts/windows-resource.rs"]
+mod windows_resource;
+
 // Only the release workflow stamps a channel. Local, lab and debug binaries never start a checker.
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    windows_resource::embed("inbox", "Crypt")?;
     for var in ["CRYPT_RELEASE_CHANNEL", "CRYPT_RELEASE_VERSION", "CRYPT_BUILD_NUMBER", "CRYPT_UPDATE_PUBLIC_KEY"] {
         println!("cargo:rerun-if-env-changed={var}");
     }
     if std::env::var_os("CARGO_FEATURE_LAB").is_some() || std::env::var("PROFILE").as_deref() != Ok("release") {
-        return;
+        return Ok(());
     }
     let Ok(channel) = std::env::var("CRYPT_RELEASE_CHANNEL") else {
-        return;
+        return Ok(());
     };
     assert!(matches!(channel.as_str(), "stable" | "dev"), "unknown release channel");
     assert!(
@@ -19,4 +23,5 @@ fn main() {
         "missing Ed25519 public key"
     );
     println!("cargo:rustc-cfg=crypt_release");
+    Ok(())
 }

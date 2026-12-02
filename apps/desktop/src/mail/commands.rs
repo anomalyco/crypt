@@ -623,7 +623,7 @@ pub(super) fn build(s: &Mail) -> Vec<Command> {
         }
     }
     if s.plain() {
-        let bundles = if s.bundles() { "Turn bundles off" } else { "Turn bundles on" };
+        let bundles = if s.bundles() { w::SPLIT_THE_INBOX } else { w::ONE_LIST_INBOX };
         out.push(cmd(Layout, bundles, Event::SetBundles(!s.bundles()), &[]));
         let label = if s.nav_hidden() { w::SHOW_ASIDE } else { w::HIDE_ASIDE };
         out.push(cmd(Layout, label, Event::SetNavigator(s.nav_hidden()), SIDEBAR));
@@ -659,11 +659,18 @@ pub(super) fn build(s: &Mail) -> Vec<Command> {
     for t in TextSize::ALL {
         out.push(choice(Group::Appearance, format!("Text size: {}", t.name()), Event::SetTextSize(t), settings.text_size == t));
     }
+    for p in inbox_core::settings::SidePane::ALL {
+        out.push(choice(Group::Appearance, format!("Side pane: {}", p.name()), Event::SetSidePane(p), settings.side_pane == p));
+    }
     if *s.overlay() != Overlay::Settings {
         out.push(cmd(Group::Settings, "Open settings", Event::OpenSettings, SETTINGS));
     }
     // Each section of Settings by name (round 17): the sheet opens scrolled to it.
-    for (words, heading) in [("Settings: Accounts", "accounts-heading"), ("Settings: Addresses you send from", "signatures"), (w::SETTINGS_SNIPPETS, SNIPPETS_SECTION), ("Settings: General", "mac-heading"), ("Settings: Appearance", "appearance-heading"), ("Settings: Inbox", "inbox-heading"), ("Settings: Images", "images"), ("Settings: Rules", super::rules::SECTION), (w::SETTINGS_ADVANCED, "advanced")] {
+    for (words, heading) in [("Settings: Accounts", "accounts-heading"), ("Settings: Addresses you send from", "signatures"), (w::SETTINGS_SNIPPETS, SNIPPETS_SECTION), ("Settings: General", "mac-heading"), ("Settings: Appearance", "appearance-heading"), ("Settings: Inbox", "inbox-heading"), ("Settings: Images", "images"), ("Settings: Rules", super::rules::SECTION), (w::SETTINGS_AGENTS, "agents-heading"), (w::SETTINGS_ADVANCED, "advanced")] {
+        // Agents is a Mac's own section (a browser's Settings has none).
+        if heading == "agents-heading" && cfg!(target_arch = "wasm32") {
+            continue;
+        }
         let chord = (heading == SNIPPETS_SECTION).then_some(place_chord(';'));
         out.push(Command { chord, ..cmd(Group::Settings, words, Event::OpenSettingsAt(heading), &[]) });
     }
@@ -728,6 +735,8 @@ pub(super) fn build(s: &Mail) -> Vec<Command> {
     // The ways into the attachment browser from here (browse.rs).
     out.extend(super::browse::entries(s));
     out.push(cmd(Group::Settings, w::KEYBOARD_SHORTCUTS, Event::ToggleShortcuts, SHORTCUTS));
+    out.push(cmd(Group::Settings, format!("{}…", w::SEND_FEEDBACK), Event::SendFeedback, &[]));
+    out.push(cmd(Group::Settings, format!("{}…", w::REPORT_ISSUE), Event::ReportIssue, &[]));
     out
 }
 
@@ -836,7 +845,7 @@ pub fn sheet(s: &Mail) -> Vec<SheetGroup> {
         line("From", or(&label(&Hotkey { key: Key::Char('f'), shift: true, primary: true }), if mac() { "⌥⌘F" } else { "Ctrl+Alt+F" })),
         line(&w::asking(w::FOLLOW_UP), label(&Hotkey { key: Key::Char('h'), shift: true, primary: true })),
         line(w::DISCARD_DRAFT, label(&Hotkey { key: Key::Char(','), shift: true, primary: true })),
-        line("Insert snippet", or(";", &label(&Hotkey::primary(Key::Char(';'))))),
+        line(w::INSERT_SNIPPET, or(";", &label(&Hotkey::primary(Key::Char(';'))))),
     ]));
     out.push(("Navigation", vec![
         line("Next or previous conversation", pair(NEXT, PREVIOUS)),
@@ -1213,22 +1222,24 @@ fn alias(event: &Event) -> &'static str {
         Event::StepTab(_) | Event::SetTab(_) => "split",
         Event::FindOpen => "find look for",
         Event::Filter(_) => "show only",
-        Event::SetBundles(_) => "group newsletters bundle",
+        Event::SetBundles(_) => "bundles group newsletters receipts promotions layout tabs important feed other",
         Event::SetDensity(_) => "spacing compact comfortable rows",
         Event::SetAppearance(_) => "mode theme night",
         Event::SetTheme(_) => "theme colours colors palette scheme look",
         Event::ThemesFolder | Event::NewTheme => "theme colours colors custom file folder json make own",
         Event::SetAccent(_) => "colour color highlight",
         Event::SetTextSize(_) => "font zoom bigger smaller larger",
+        Event::SetSidePane(_) => "sidebar right panel needs connections person agents accounts",
         Event::OpenSettings => "preferences options configure",
         Event::OpenSettingsAt("accounts-heading") => "preferences add remove sign out gmail google outlook microsoft icloud imap",
         Event::OpenSettingsAt("signatures") => "preferences signature identity alias from name",
-        Event::OpenSettingsAt(SNIPPETS_SECTION) => "preferences canned saved replies templates text",
+        Event::OpenSettingsAt(SNIPPETS_SECTION) => "preferences snippets canned saved replies templates text",
         Event::OpenSettingsAt("mac-heading") => "preferences notifications notify new mail sound badge dock open at login startup email links default mail app keep running background",
         Event::OpenSettingsAt("appearance-heading") => "preferences theme dark light mode accent colour color density text size font",
-        Event::OpenSettingsAt("inbox-heading") => "preferences bundles sign-in codes",
+        Event::OpenSettingsAt("inbox-heading") => "preferences bundles layout split tabs one list sign-in codes morning brief",
         Event::OpenSettingsAt("images") => "preferences pictures remote images load trackers privacy",
-        Event::OpenSettingsAt("advanced") => "preferences opencode agents mcp servers google client devices remote access browser",
+        Event::OpenSettingsAt("agents-heading") => "preferences agents mcp claude code opencode inboxctl command line cli hooks allow send",
+        Event::OpenSettingsAt("advanced") => "preferences opencode servers macs google client sign-in devices remote access browser",
         Event::OpenSettingsAt(h) if *h == super::rules::SECTION => "preferences filters automation autopilot",
         Event::CheckMail => "refresh sync fetch reload get new mail",
         Event::MarkAllRead(_) | Event::MarkSplitRead => "clear unread",
@@ -1236,6 +1247,8 @@ fn alias(event: &Event) -> &'static str {
         Event::AddAccount => "sign in log in login connect gmail google outlook microsoft icloud imap",
         Event::TogglePin(_) => "tab",
         Event::ToggleShortcuts => "keys hotkeys help cheat sheet",
+        Event::SendFeedback => "bug report problem beta help support team contact email",
+        Event::ReportIssue => "github bug problem beta help crash broken",
         Event::Clean(super::clean::Act::Open) => "cleanup tidy senders newsletters unsubscribe",
         Event::Screen(super::screen::Act::Turn(_)) => "screener new senders first-time unknown",
         Event::Screen(super::screen::Act::Open) => "screener new senders",
@@ -1243,7 +1256,7 @@ fn alias(event: &Event) -> &'static str {
         Event::ToggleSwitcher => "folders switch mailbox sidebar menu drawer labels",
         Event::Write(_) => "ai write reply compose opencode help",
         Event::Chip(_) => "quick short reply",
-        Event::Snippet(_) => "snippet canned saved reply template",
+        Event::Snippet(_) => "snippet snippets canned saved reply template",
         Event::Rule(super::rules::Act::New(_)) => "rule rules autopilot filter automate automation when if",
         Event::Split(_) => "tab split saved search filter tab",
         Event::Glance(crate::mail::smart::Act::CopyCode(..)) => "otp 2fa verification sign-in login passcode",
@@ -1355,6 +1368,8 @@ impl Mail {
             }
             // The first run's page has the Settings button: its key too.
             Overlay::AddAccount { .. } if self.directory().none() && SETTINGS.contains(&key) => return Some(Event::OpenSettings),
+            // A section's dialog goes back to the list (or closes, opened straight away).
+            Overlay::Settings if self.settings_at().is_some() => return (key.key == Key::Escape).then_some(Event::SettingsAt(None)),
             Overlay::Settings | Overlay::AddAccount { .. } => return (key.key == Key::Escape).then_some(Event::CloseOverlay),
             // The rule sheet: Escape shrinks Delete's confirm back, else closes (to Settings when
             // it came from there); ⌘↩ presses its primary button.

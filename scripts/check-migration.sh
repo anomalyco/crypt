@@ -1,23 +1,23 @@
 #!/bin/bash
 # Checks that a build opens an existing profile without losing anything, before it is installed.
 #
-#   scripts/check-migration.sh PROFILE_DIR INBOX_APP|INBOXCTL
+#   scripts/check-migration.sh PROFILE_DIR INBOX_APP|CRYPT
 #   scripts/check-migration.sh --install-plan PROFILE_DIR [INBOX_APP]
 #
 # PROFILE_DIR is a profile folder (the one holding inbox.sqlite), e.g.
 # "~/Library/Application Support/ly.anoma.inbox/profile". The second argument is the build to
-# try: a Crypt.app (its Contents/Helpers/inboxctl is used) or an inboxctl binary.
+# try: a Crypt.app (its Contents/Helpers/crypt is used) or a crypt binary.
 #
 # The profile given is never touched: the script refuses while anything has it open, copies its
 # files as they are into a private (0700) temporary folder, makes a clean copy from that with
-# VACUUM INTO, and opens only the clean copy with the build's inboxctl ("directory": the engine
+# VACUUM INTO, and opens only the clean copy with the build's crypt ("directory": the engine
 # opens the profile for writing, which runs its migrations, with automatic sync off, so nothing
 # reaches the network). It prints the schema version and its oldest reader, integrity_check, and
 # every table's rows before and after, and checks that the profile's files are byte-identical at
 # the end.
 #
 # Each table's kind comes from the build being checked: after it has opened the copy, the same
-# build's `inboxctl schema` (read-only, engine round 5; docs/engine.md, "Tables by kind") names
+# build's `crypt schema` (read-only, engine round 5; docs/engine.md, "Tables by kind") names
 # every table derived, mail, state, precious or unknown. Derived never fails, with its change
 # printed; mail, state and precious fail on any loss; a table the build itself calls unknown
 # fails. A build too old to have the command falls back to the two lists below (MAIN fails on
@@ -41,7 +41,7 @@ if [ "${1:-}" = --install-plan ]; then plan=yes; shift; fi
 if [ "$plan" = yes ]; then
     [ $# -ge 1 ] && [ $# -le 2 ] || die "usage: scripts/check-migration.sh --install-plan PROFILE_DIR [INBOX_APP]"
 else
-    [ $# -eq 2 ] || die "usage: scripts/check-migration.sh PROFILE_DIR INBOX_APP|INBOXCTL (or --install-plan PROFILE_DIR [INBOX_APP])"
+    [ $# -eq 2 ] || die "usage: scripts/check-migration.sh PROFILE_DIR INBOX_APP|CRYPT (or --install-plan PROFILE_DIR [INBOX_APP])"
 fi
 command -v sqlite3 >/dev/null || die "sqlite3 is needed (it comes with macOS)"
 [ -d "$1" ] || die "no such folder: $1"
@@ -67,7 +67,7 @@ server_attachment
 # them when it opens the profile without anything being lost (round 4's people completion left
 # out the person's own addresses and list senders: correspondent 265 -> 255 on a real profile).
 # Until the engine's declared list is on main this is kept here; then replace it with the
-# engine's own list (the inboxctl command docs/engine.md names for derived tables, engine
+# engine's own list (the crypt command docs/engine.md names for derived tables, engine
 # round 5), and keep MAIN and the "unknown table" check as they are.
 DERIVED="
 correspondent correspondent_sent correspondent_term people_version
@@ -87,7 +87,7 @@ draft_migration demo
 # that build had just made). A build that writes another table under the same number has changed
 # the shape without saying so: older builds that know the number don't expect it. Only tables
 # beyond the record count (some tables are made only when an account needs them). Add a line for
-# each new version, from a profile its own build made: `inboxctl --profile P schema`.
+# each new version, from a profile its own build made: `crypt --profile P schema`.
 SHAPE_4="
 account_check_time account_sync_time accounts arrival arrival_base attachment_cache checkpoints
 collections compose_draft compose_headers conversations correspondent correspondent_sent
@@ -157,7 +157,7 @@ smtp_size submission thread_alias unsubscribed write_folder write_group write_jo
 write_policy
 "
 # Engine rounds 9-10 (schema 9): read from a Gmail stand-in profile main's build had just made and
-# synced, with the tables the build's own inboxctl schema declares that the profile hadn't made yet
+# synced, with the tables the build's own crypt schema declares that the profile hadn't made yet
 # (98 tables).
 SHAPE_9="
 account_check_time account_sync_time accounts arrival arrival_base attachment_cache checkpoints
@@ -177,7 +177,7 @@ server_attachment server_scan slot_change smtp_settings smtp_size submission thr
 unsubscribed write_folder write_group write_job write_patch write_policy
 "
 # Engine round 11 (schema 10, snoozes): read from a Gmail stand-in profile main's build had just made
-# and synced, the same list the build's own inboxctl schema declares (99 tables).
+# and synced, the same list the build's own crypt schema declares (99 tables).
 SHAPE_10="
 account_check_time account_sync_time accounts arrival arrival_base attachment_cache checkpoints
 collections compose_draft compose_headers conversations correspondent correspondent_sent
@@ -196,7 +196,7 @@ server_attachment server_scan slot_change smtp_settings smtp_size snoozes submis
 thread_alias unsubscribed write_folder write_group write_job write_patch write_policy
 "
 # Engine round 12 (schema 13): read from a Gmail stand-in profile main's build had just made and
-# synced, with the tables the build's own inboxctl schema declares that it hadn't made yet (104 tables).
+# synced, with the tables the build's own crypt schema declares that it hadn't made yet (104 tables).
 SHAPE_13="
 account_check_time account_sync_time accounts arrival arrival_base attachment_cache checkpoints
 collections compose_draft compose_headers conversations correspondent correspondent_sent
@@ -219,7 +219,7 @@ shape_of() { case "$1" in 4) echo "$SHAPE_4" ;; 6) echo "$SHAPE_6" ;; 7) echo "$
 
 in_list() { case " $(echo $2) " in *" $1 "*) return 0 ;; esac; return 1; }
 
-# Refuse while the app, inboxctl or anything else has the profile open: a copy taken then could
+# Refuse while the app, crypt or anything else has the profile open: a copy taken then could
 # be torn, and the check must not race a writer.
 open_by=$(lsof -t -- "$db" "$db-wal" "$src/owner.lock" 2>/dev/null | sort -u | tr '\n' ' ' || true)
 
@@ -234,7 +234,7 @@ if [ "$plan" = yes ]; then
     backup="$data/profile-backup-$stamp-schema$version"
     sq() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
     echo "# Install plan for $src (schema $version, oldest reader $reader)."
-    [ -z "$open_by" ] || echo "# The profile is open now (process ${open_by% }): quit Crypt and any inboxctl first."
+    [ -z "$open_by" ] || echo "# The profile is open now (process ${open_by% }): quit Crypt and any crypt first."
     echo "# Nothing below has been run. Copy and run each block yourself, in order."
     echo
     echo "# 1. Quit Crypt and make sure nothing holds the profile (no output from lsof):"
@@ -257,16 +257,18 @@ if [ "$plan" = yes ]; then
     echo "# after it are in the set-aside profile, not in the restored one."
     exit 0
 fi
-[ -z "$open_by" ] || die "the profile is open (process ${open_by% }): quit Crypt and any inboxctl first"
+[ -z "$open_by" ] || die "the profile is open (process ${open_by% }): quit Crypt and any crypt first"
 
 ctl=$2
-build="an inboxctl binary (not a bundle: no build number)"
+build="a crypt binary (not a bundle: no build number)"
 if [ -d "$ctl" ]; then
     plist="$ctl/Contents/Info.plist"
     build="$(plutil -extract CFBundleShortVersionString raw "$plist" 2>/dev/null || echo '?') ($(plutil -extract CFBundleVersion raw "$plist" 2>/dev/null || echo '?')) · $(plutil -extract InboxGitCommit raw "$plist" 2>/dev/null | cut -c1-7 || echo '?'), $ctl"
-    ctl="$ctl/Contents/Helpers/inboxctl"
+    helpers="$ctl/Contents/Helpers"
+    ctl="$helpers/crypt"
+    [ -x "$ctl" ] || ctl="$helpers/inboxctl" # bundles from before the rename
 fi
-[ -x "$ctl" ] || die "no inboxctl at $ctl"
+[ -x "$ctl" ] || die "no crypt at $ctl"
 
 fingerprint() {
     (cd "$src" && ls -la && find . -type f -exec shasum -a 256 {} + | sort -k2)
@@ -314,7 +316,7 @@ fixture=$(q "SELECT fixture FROM profile" 2>/dev/null || echo 0)
 
 echo "profile   $src"
 echo "build     $build"
-echo "inboxctl  $ctl"
+echo "crypt  $ctl"
 if [ -f "$src/last-opened-by.txt" ]; then echo "opened by $(head -1 "$src/last-opened-by.txt")"; fi
 echo "before    schema $schema_before, oldest reader $reader_before, integrity: ${integrity_before% }"
 
@@ -333,10 +335,10 @@ fi
 kinds="$tmp/kinds"
 if "$ctl" --profile "$tmp/copy" schema > "$tmp/schema.out" 2>/dev/null && grep -q '^table=' "$tmp/schema.out"; then
     sed -n 's/^table=\([^ ]*\) kind=\([a-z]*\).*/\1 \2/p' "$tmp/schema.out" > "$kinds"
-    kinds_from="the build's own (inboxctl schema: $(head -1 "$tmp/schema.out"))"
+    kinds_from="the build's own (crypt schema: $(head -1 "$tmp/schema.out"))"
 else
     : > "$kinds"
-    kinds_from="the script's lists (this build has no inboxctl schema)"
+    kinds_from="the script's lists (this build has no crypt schema)"
 fi
 kind_of() { awk -v t="$1" '$1 == t {print $2}' "$kinds"; }
 

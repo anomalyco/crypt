@@ -1,4 +1,4 @@
-//! inboxctl delivery-check ACCOUNT [OTHER] --from ADDRESS --to ADDRESS --allow-send, and
+//! crypt delivery-check ACCOUNT [OTHER] --from ADDRESS --to ADDRESS --allow-send, and
 //! delivery-check ACCOUNT --identities [--all-pairs] --allow-send (round 12): send as an
 //! account's send-as addresses and check, on what Gmail stored (read back by ID, not waited for
 //! through a sync), that From is the chosen address with its own name, the Sent copy exists once,

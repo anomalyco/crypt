@@ -68,8 +68,8 @@ const FALLBACK_SIZE: (f32, f32) = (1280.0, 820.0);
 /// its margins, `column::READER_ROOM`) make 1,680, at 16:10; wider only spreads the same
 /// composition and costs memory (the renderer grows with the window's area), so a large
 /// display gets a comfortable page, never the whole display.
-const FIRST_SHARE: f64 = 0.92;
-const FIRST_MIN: (f64, f64) = (1000.0, 700.0);
+const FIRST_SHARE: f64 = if cfg!(windows) { 0.85 } else { 0.92 };
+const FIRST_MIN: (f64, f64) = if cfg!(windows) { (0.0, 0.0) } else { (1000.0, 700.0) };
 const FIRST_MAX: (f64, f64) = (1680.0, 1050.0);
 
 /// The smallest window every layout still reads well in (the layouts' own: `shell`).
@@ -86,8 +86,11 @@ const SAVE_WITHIN: Duration = Duration::from_millis(1000);
 #[derive(Default)]
 pub struct Native {
     handle: Option<AppHandle<App>>,
-    #[cfg(target_os = "windows")]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(super) window: Option<rune::WindowHandle>,
+    #[cfg(windows)]
+    pub(crate) system_dark: Option<bool>,
+    stop_service_on_quit: bool,
     headless: bool,
     menu: menu::Bar,
     /// The window's title, as last set.
@@ -159,6 +162,9 @@ pub struct Native {
     forwards: Vec<forward_attachment::Export>,
     /// Where updating stood at the last poll: the window is drawn again when it moves.
     update_seen: Update,
+    /// Scenes only: the system's answer about notifications as the scene says it (a headless
+    /// run isn't a bundled app, so the system gives it none).
+    pub(crate) scene_permission: Option<inbox_mac::Permission>,
 }
 
 impl Native {
@@ -251,7 +257,7 @@ pub fn run() {
     rune::prewarm_gpu();
     let size = if headless { FALLBACK_SIZE } else { window_size() };
     let spec = AppSpec {
-        min_size: Some(MIN_SIZE),
+        min_size: Some((MIN_SIZE.0.min(size.0), MIN_SIZE.1.min(size.1))),
         scenes: scenes::SCENES,
         setup: Some(app::setup),
         poll: Some(poll),
@@ -291,12 +297,16 @@ pub fn run() {
             if std::mem::replace(&mut once, true) {
                 return;
             }
-            #[cfg(not(target_os = "windows"))]
+            #[cfg(not(any(windows, target_os = "linux")))]
             let _ = win;
-            #[cfg(target_os = "windows")]
+            #[cfg(any(windows, target_os = "linux"))]
             {
                 let win_handle = win.clone();
-                ready.update(move |s, _| s.native.window = Some(win_handle));
+                ready.update(move |s, _| {
+                    s.native.window = Some(win_handle);
+                    #[cfg(target_os = "linux")]
+                    s.native.title.clear();
+                });
             }
             // Waking from sleep: AppKit's notification on macOS, `inbox-platform`'s elsewhere.
             #[cfg(target_os = "macos")]
@@ -404,11 +414,19 @@ pub(crate) fn tend(s: &mut App, tx: &mut Tx) {
         s.native.login.get_or_insert(inbox_mac::LoginItem::Unavailable);
         read_login(s, None);
         read_mail_links(s);
+        // What Settings says of notifications and the Dock badge.
+        #[cfg(target_os = "macos")]
+        inbox_mac::refresh_permission();
     }
     s.native.settings_seen = settings;
     let title = menu::title(s);
     if title != s.native.title {
-        tx.set_title(if cfg!(any(windows, target_os = "linux")) { format!("Crypt — {title}") } else { title.clone() });
+        let caption = if cfg!(any(windows, target_os = "linux")) { format!("Crypt — {title}") } else { title.clone() };
+        #[cfg(target_os = "linux")]
+        let native_title = s.native.window.as_ref().is_some_and(|w| window_chrome::x11_title(w, &caption));
+        #[cfg(not(target_os = "linux"))]
+        let native_title = false;
+        if !native_title { tx.set_title(caption); }
         s.native.title = title;
     }
     s.native.typing = app::typing(tx);
@@ -531,7 +549,7 @@ pub(crate) fn tend(s: &mut App, tx: &mut Tx) {
     {
         write_to(s, m, tx);
     }
-    // And of Help › Send Beta Feedback…, which a headless run has no menu bar to pick:
+    // And of Help › Send Feedback…, which a headless run has no menu bar to pick:
     // INBOX_TEST_FEEDBACK=N picks it N seconds after the mail is ready, once.
     if cfg!(debug_assertions)
         && s.mail.ready()
@@ -589,16 +607,7 @@ pub(crate) fn log_panics() {
 }
 
 pub(crate) fn version() -> String {
-    let version = option_env!("CRYPT_RELEASE_VERSION").map(str::to_owned)
-        .or_else(|| inbox_mac::info("CFBundleShortVersionString")).unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
-    // A build number is all digits; an older bundle repeated the release version there.
-    let build = option_env!("CRYPT_BUILD_NUMBER").map(str::to_owned).or_else(|| inbox_mac::info("CFBundleVersion")).filter(|b| !b.is_empty() && b.bytes().all(|c| c.is_ascii_digit()));
-    let commit = inbox_mac::info("InboxGitCommit").or_else(|| option_env!("CRYPT_RELEASE_COMMIT").map(str::to_owned))
-        .map_or_else(|| "development".to_owned(), |c| menu::short_commit(&c));
-    match build {
-        Some(b) => format!("{version} ({b}) · {commit}"),
-        None => format!("{version} · {commit}"),
-    }
+    inbox_platform::build_version(env!("CARGO_PKG_VERSION"))
 }
 
 /// Where updating stands: the app menu's item, the window's line and Settings say it.
@@ -714,55 +723,76 @@ pub(crate) fn name_and_version() -> String {
     format!("Crypt {short}")
 }
 
-/// Where beta feedback goes (Help › Send Beta Feedback…).
-pub(crate) const FEEDBACK: &str = "crypt@nightmail.dev";
-
-/// Help › Send Beta Feedback…: a new message to the team with the build and the system under
-/// it, the caret at its top. With no account here that can send, the system's mail app writes it
-/// (unless that's this app); else the address goes on the clipboard and the notice says so.
+/// Help › Send Feedback… and ⌘K's: a new message to the team (inbox_api::feedback::TO), its
+/// subject the version and build, its body the build, system, chip, theme, accounts by kind and
+/// their sync, and the log's recent warnings and errors redacted; then a blank line, where the
+/// caret waits. The person reads all of it in the composer and sends it themselves. With no
+/// account here that can send, the system's mail app writes it (unless that's this app); else the
+/// address goes on the clipboard and the notice says so.
 pub(crate) fn feedback(s: &mut App, tx: &mut Tx) {
     s.native.show();
-    let subject = if beta() { "Crypt beta feedback" } else { "Crypt feedback" };
-    let footer = format!("\n\n\n—\nCrypt {} · {}", version(), system());
+    let message = feedback_message(s);
     if s.mail.ready() && crate::parts::sidebar::can_compose(&s.mail) {
         // Over Settings or the shortcuts sheet: the message comes up in the window, not behind it.
         if matches!(s.mail.overlay(), crate::mail::Overlay::Settings | crate::mail::Overlay::Shortcuts) {
             crate::host::Host::send(s, crate::mail::Event::CloseOverlay, tx);
         }
-        write_to(s, mailto::Mailto { to: vec![FEEDBACK.to_owned()], subject: subject.to_owned(), body: footer, ..mailto::Mailto::default() }, tx);
+        let end = message.body.len();
+        write_to(s, mailto::Mailto { to: vec![message.to.clone()], subject: message.subject, body: message.body, ..mailto::Mailto::default() }, tx);
         if s.composer.draft.is_some() {
-            let body = crate::host::Host::compose_edit(s, crate::compose::Field::Body);
-            body.focus = 0;
-            body.anchor = 0;
+            // At the blank line after the facts, above any signature.
+            crate::host::Host::compose_edit(s, crate::compose::Field::Body).set_selection(end, end);
         }
         return;
     }
     let ours = matches!(s.native.mail_links, Some(inbox_mac::MailLinks::Inbox));
     if !ours && !s.native.headless {
         let enc = |t: &str| t.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>();
-        let link = format!("mailto:{FEEDBACK}?subject={}&body={}", enc(subject), enc(&footer));
+        let link = format!("mailto:{}?subject={}&body={}", message.to, enc(&message.subject), enc(&message.body));
         if tx.open_url(&link).is_ok() {
             return;
         }
     }
     // The address on the clipboard and the notice saying so, as an action's answer does.
-    let words = format!("{FEEDBACK} is copied. Add an account to write from Crypt, or paste it into any mail app.");
-    s.agents_ran(crate::agents::Ran { ok: true, result: words, copy: Some(FEEDBACK.to_owned()) }, Some(tx));
+    let words = format!("{} is copied. Add an account to write from Crypt, or paste it into any mail app.", message.to);
+    s.agents_ran(crate::agents::Ran { ok: true, result: words, copy: Some(message.to) }, Some(tx));
 }
 
-/// The system under the app, for feedback: "macOS 26.1", "Windows", "Linux".
-#[cfg(target_os = "macos")]
-fn system() -> String {
-    let v = std::process::Command::new("/usr/bin/sw_vers").arg("-productVersion").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned()).filter(|v| !v.is_empty());
-    v.map_or_else(|| "macOS".to_owned(), |v| format!("macOS {v}"))
+/// What feedback and the issue say of the app and this computer now: the same facts the agents'
+/// feedback_draft and issue_url give, but for the theme, which here is what the window shows.
+fn feedback_facts(s: &App) -> inbox_api::feedback::Facts {
+    let settings = s.mail.settings();
+    let name = settings.theme.built_in().map_or("Own theme", inbox_core::settings::Theme::name);
+    let mode = if crate::theme::look().dark { "dark" } else { "light" };
+    let follows = if settings.appearance == inbox_core::Appearance::System { " (follows the system)" } else { "" };
+    let theme = format!("{name}, {mode}{follows}");
+    let accounts = inbox_api::feedback::accounts(&s.mail.directory().accounts);
+    #[cfg(not(target_arch = "wasm32"))]
+    return inbox_server::feedback::facts(s.profile_path(), version(), theme, accounts, crash::folder());
+    #[cfg(target_arch = "wasm32")]
+    inbox_api::feedback::Facts { version: version(), system: "Web".to_owned(), theme, accounts: Some(accounts), ..Default::default() }
 }
-#[cfg(target_os = "windows")]
-fn system() -> String {
-    "Windows".to_owned()
+
+/// The feedback message as it stands now (`feedback_facts`).
+fn feedback_message(s: &App) -> inbox_api::feedback::Prefill {
+    inbox_api::feedback::prefill(&feedback_facts(s))
 }
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
-fn system() -> String {
-    "Linux".to_owned()
+
+/// Help › Report an Issue on GitHub…, ⌘K's Report an issue…, Settings' and a message that couldn't
+/// be shown: a new issue on anomalyco/crypt in the browser, by the link every other link takes
+/// (Rune's open: the system's default browser on each platform), its title "[beta] " and its body
+/// the three questions and the facts folded in <details>, which the person checks and submits
+/// there. Where no browser takes it, the link is copied and the notice says so.
+pub(crate) fn report_issue(s: &mut App, tx: &mut Tx) {
+    let url = inbox_api::feedback::issue_url(&feedback_facts(s));
+    if s.native.headless {
+        eprintln!("inbox: open link {url}");
+        return;
+    }
+    if tx.open_url(&url).is_err() {
+        let words = "The link to a new issue is copied. Paste it into your browser.".to_owned();
+        s.agents_ran(crate::agents::Ran { ok: true, result: words, copy: Some(url) }, Some(tx));
+    }
 }
 
 /// The window came forward (true) or went to the back (false): the engine is told, and what's
@@ -791,6 +821,8 @@ pub(crate) fn foreground(s: &mut App, on: bool) {
         if on && *s.mail.overlay() == crate::mail::Overlay::Settings {
             read_login(s, None);
             read_mail_links(s);
+            #[cfg(target_os = "macos")]
+            inbox_mac::refresh_permission();
         }
     }
 }
@@ -976,7 +1008,14 @@ fn read_mail_links(_: &App) {}
 /// What Settings shows of the Mac choices.
 pub(crate) fn mac_state(s: &App) -> MacState {
     let login = s.native.login.unwrap_or(inbox_mac::LoginItem::Unavailable);
-    MacState { prefs: s.native.prefs.clone(), permission: platform_permission(), login, login_error: s.native.login_error.clone(),
+    // Only macOS hides a badge the app sets (Windows' taskbar and Linux's launcher show it).
+    #[cfg(target_os = "macos")]
+    let badge_allowed = inbox_mac::badge_allowed();
+    #[cfg(not(target_os = "macos"))]
+    let badge_allowed = None;
+    // A scene's answer stands for the badge's too.
+    let badge_allowed = s.native.scene_permission.map_or(badge_allowed, |p| Some(p == inbox_mac::Permission::Allowed));
+    MacState { prefs: s.native.prefs.clone(), permission: s.native.scene_permission.unwrap_or_else(platform_permission), badge_allowed, login, login_error: s.native.login_error.clone(),
         mail_links: s.native.mail_links.clone().unwrap_or(inbox_mac::MailLinks::Unknown),
         update: update_state(s),
     }
@@ -986,7 +1025,14 @@ pub(crate) fn mac_state(s: &App) -> MacState {
 pub(crate) fn mac_change(s: &mut App, change: MacChange, tx: &mut Tx) {
     match change {
         MacChange::Update => return update_now(s, tx),
-        MacChange::Badge(b) => s.native.prefs.set_badge(b),
+        MacChange::Badge(b) => {
+            s.native.prefs.set_badge(b);
+            // Turned on by the person before the system ever asked: it asks now (macOS hides the
+            // badge of an app not allowed it).
+            if b != Badge::Off && !s.native.prefs.asked && !s.native.headless {
+                watch::ask(s);
+            }
+        }
         MacChange::KeepRunning(on) => s.native.prefs.keep_running = on,
         MacChange::Notify(n) => {
             s.native.prefs.notify = n;
@@ -1020,6 +1066,7 @@ pub(crate) fn mac_change(s: &mut App, change: MacChange, tx: &mut Tx) {
             }
             return;
         }
+        MacChange::ReportIssue => return report_issue(s, tx),
     }
     s.save_mac();
 }
@@ -1031,12 +1078,16 @@ pub(crate) fn on_ctrl_chord(s: &mut App, ev: &rune::KeyEvent, tx: &mut Tx) -> bo
     menu::run_ctrl_chord(s, ev, tx)
 }
 
-/// The window closed (hidden: the app keeps running). The message being written is saved at
+/// The window closed. The message being written is saved at
 /// once (the process may be ended before the composer's pause is over); the menus follow once
 /// the window is gone.
 fn on_close(s: &mut App, tx: &mut Tx) {
     let _kept = s.save_writing(None);
     foreground(s, false);
+    // A bare last-window close in Rune skips the quit hook. Ask the app to quit
+    // through the same path as Ctrl+Q, so the service preference applies to both.
+    #[cfg(target_os = "linux")]
+    if let Some(app) = &s.native.handle { app.quit(); }
     tx.wake_after(Duration::from_millis(30));
 }
 
@@ -1061,16 +1112,22 @@ fn on_quit(s: &mut App, _: &mut Tx) {
     if std::env::var_os("INBOX_METRICS").is_some() {
         eprintln!("inbox: writing saved in {:.1} ms", started.elapsed().as_secs_f64() * 1000.0);
     }
-    let Some(mut engine) = s.take_engine() else { return };
+    let Some(mut engine) = s.take_engine() else {
+        #[cfg(windows)]
+        if s.native.stop_service_on_quit {
+            crate::mailer::stop_service(s.profile_path(), STOP_WITHIN);
+        }
+        return;
+    };
     let stopping = Instant::now();
     let mut stopped = engine.stop_within(STOP_WITHIN);
     // The service goes on without the app, unless the person chose otherwise: then it stops with
     // it, in the time the engine in this process would have had.
     #[cfg(all(crypt_release, not(debug_assertions)))]
-    let updating = saved && s.native.updates.ready();
+    let updating = saved && !s.native.stop_service_on_quit && s.native.updates.ready();
     #[cfg(not(all(crypt_release, not(debug_assertions))))]
     let updating = false;
-    if engine.remote() && (!s.native.prefs.keep_running || updating) {
+    if engine.remote() && (!s.native.prefs.keep_running || s.native.stop_service_on_quit || updating) {
         #[cfg(not(target_arch = "wasm32"))]
         {
             stopped = crate::mailer::stop_service(s.profile_path(), STOP_WITHIN);

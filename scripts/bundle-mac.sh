@@ -43,6 +43,7 @@ if [ -n "${CRYPT_RELEASE_CHANNEL:-}" ]; then
     build_number=$CRYPT_BUILD_NUMBER
     [ "$action:$mode" = unsigned:release ] || die 'Distributed releases are signed in the isolated signing job'
 fi
+export CRYPT_RELEASE_COMMIT="$stamp" CRYPT_BUILD_NUMBER="$build_number"
 target="$root/target"
 mkdir -p "$target"
 stage=$(mktemp -d "$target/inbox-pack.XXXXXX")
@@ -105,7 +106,7 @@ case "$source_mode" in
             [ -z "${!name:-}" ] || google+=(-e "$name=${!name}")
         done
         # shellcheck disable=SC2016 # Expand HOME/PATH and argv on the Studio.
-        ferry run anomastudio --cwd "$remote" ${google[@]+"${google[@]}"} -- /bin/sh -c '
+        ferry run anomastudio --cwd "$remote" -e "CRYPT_RELEASE_COMMIT=$stamp" -e "CRYPT_BUILD_NUMBER=$build_number" ${google[@]+"${google[@]}"} -- /bin/sh -c '
             set -eu
             export PATH="$HOME/.cargo/bin:$PATH" MACOSX_DEPLOYMENT_TARGET="$1"
             if [ "$2" != dirty ]; then (

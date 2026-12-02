@@ -11,6 +11,7 @@ pub mod bytes;
 mod command;
 pub mod drafts;
 mod fault;
+pub mod feedback;
 pub mod followup;
 pub mod quiet;
 pub mod know;

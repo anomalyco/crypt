@@ -1,9 +1,11 @@
 //! The coach's bar: a small bar at the foot of the list in the person's first minutes, teaching
-//! the keys one lesson at a time on their own mail, with Skip at its end, then (once, where
-//! another app opens email links) the offer to open them in Crypt. It floats over the
-//! list in a layer as the notice does, a little higher while one is up; a lesson's sentence
-//! takes the last one's place in a frame and rises in, and a counted press fills its keycap. The lessons, and how
-//! far the person is, live in `crate::coach`; this file only draws them.
+//! the keys one lesson at a time on their own mail, with Hide tips at its end, then (once, where
+//! another app opens email links) the offer to open them in Crypt. It wears the notice's skin
+//! (48 tall, radius 4, the toast fill and shadow, its words at 12/16, its answers as words) and
+//! stands centred at the list's foot 18 above the window's, as Superhuman's hint does; over a
+//! notice while one is up. A lesson's sentence takes the last one's place in a frame and rises
+//! in, and a counted press fills its keycap. The lessons, and how far the person is, live in
+//! `crate::coach`; this file only draws them.
 
 use rune::{El, Spring, SpringPair, Transition, Tx, col, icon, row, text};
 use rune_kit::{Kit, glyphs};
@@ -11,7 +13,8 @@ use rune_kit::{Kit, glyphs};
 use crate::app::App;
 use crate::coach::Coach;
 use crate::parts::reveal::{REVEAL, SWAP, swap};
-use crate::theme::{self, ty, weight};
+use crate::parts::notice;
+use crate::theme::{self, frame as f, ty};
 
 /// As wide as this at most.
 const WIDTH: f32 = 520.0;
@@ -19,8 +22,12 @@ const WIDTH: f32 = 520.0;
 const MIN_WIDTH: f32 = 280.0;
 /// What it leaves of its region either side.
 const MARGIN: f32 = 16.0;
-/// Its height on one line.
-const HEIGHT: f32 = 44.0;
+/// Its height on one line: the notice's.
+const HEIGHT: f32 = notice::HEIGHT;
+/// How far it stands from the window's foot (Superhuman's hint tooltip: bottom 18).
+const FOOT: f32 = 18.0;
+/// Between it and a notice under it (Superhuman's toasts stack 12 apart).
+const OVER_NOTICE: f32 = 12.0;
 /// What comes in with a lesson's sentence (its keys, the last card's answers): a fade on the
 /// sentence's spring, the last lesson's gone in that frame.
 fn with_words() -> Transition {
@@ -38,7 +45,7 @@ fn cap(k: &Kit, key: String, label: &str, pressed: bool) -> El {
         .h(18.0)
         .px(5.0)
         .center()
-        .radius(5.0)
+        .radius(theme::radius::KEY)
         .fill(if pressed { k.alpha(i.accent, 0.22) } else { i.chip })
         // A counted press changes the fill on the controls' spring; the bar's instant changes
         // leave colours to theirs.
@@ -47,34 +54,32 @@ fn cap(k: &Kit, key: String, label: &str, pressed: bool) -> El {
         .child(text(label.to_owned()).font(ty::KEY).color(if pressed { i.text } else { i.muted }))
 }
 
-/// A quiet button at the bar's end, as the notice's is, without a key of its own: Skip on a
-/// lesson's bar, "Use Crypt" and "Not now" on the last card.
+/// A word at the bar's end, as the notice's action is, without a key of its own: Hide tips on a
+/// lesson's bar, "Use Crypt" and "Not now" on the last card. Drawn as written, the bar's full
+/// height to press.
 fn quiet(k: &Kit, key: &'static str, words: &'static str, press: fn(&mut App, &mut Tx)) -> El {
     let i = theme::ink(k.dark);
     row()
         .key(key)
         .role("button")
         .label(words)
-        .h(28.0)
-        .px(10.0)
+        .h(HEIGHT)
+        .px(f::rem())
         .center_y()
-        .radius(7.0)
         .focusable(true)
-        .focus_ring(2.0, 1.0, i.accent)
-        .hover(i.hover)
-        .press(i.pressed)
-        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+        .focus_ring(2.0, -2.0, i.bar)
         .cursor(rune::Cursor::Pointer)
-        .child(text(words.to_owned()).font(weight(ty::CONTROL, 520.0)).color(i.text).a11y_hidden())
+        .child(text(words).font(ty::TOAST_ACTION).color(i.toast_info).a11y_hidden())
         .on_press_tx(press)
 }
 
-/// The coach's layer over the list region (x, width), its bar `lift` points higher than the
-/// notice's foot (the coordinator passes a notice's room while one is up, so the two never
-/// overlap). The layer stays when there's no bar, so the bar leaves with its fade.
+/// The coach's layer over the list region (x, width), its bar FOOT over the window's foot, or
+/// clear over a notice's top while one is up (the coordinator passes a `lift` over 0 then), so
+/// the two never overlap. The layer stays when there's no bar, so the bar leaves with its fade.
 pub fn bar(k: &Kit, coach: Option<&Coach>, region: (f32, f32), lift: f32) -> Option<El> {
     let (x, w) = region;
-    let layer = col().key("coach-layer").absolute(x, 0.0).w(w).h_full().justify_end().items_center().pb(16.0 + lift);
+    let foot = if lift > 0.0 { notice::top() + OVER_NOTICE } else { FOOT.max(f::safe()[2] + 8.0) };
+    let layer = col().key("coach-layer").absolute(x, 0.0).w(w).h_full().justify_end().items_center().pb(foot);
     let Some(coach) = coach else { return Some(layer) };
     let i = theme::ink(k.dark);
     // Once the closing line has gone, the last card: the offer to open email links in Crypt, in
@@ -86,8 +91,8 @@ pub fn bar(k: &Kit, coach: Option<&Coach>, region: (f32, f32), lift: f32) -> Opt
     // rises in, never over it); the rest of the bar lands in a frame.
     let sentence = text(said.to_owned())
         .key(if offering { "coach-words-links".to_owned() } else { format!("coach-words-{}", coach.lesson) })
-        .font(weight(ty::CONTROL, 560.0))
-        .color(i.text)
+        .font(ty::TOAST)
+        .color(i.muted)
         .wrap()
         .max_lines(2)
         .grow(1.0)
@@ -104,14 +109,12 @@ pub fn bar(k: &Kit, coach: Option<&Coach>, region: (f32, f32), lift: f32) -> Opt
         .label(said)
         .w(width)
         .min_h(HEIGHT)
-        .py(6.0)
-        .pl(14.0)
-        .pr(if lesson.is_some() || offering { 6.0 } else { 14.0 })
+        .pl(1.75 * f::rem())
+        .pr(if lesson.is_some() || offering { 0.0 } else { 1.75 * f::rem() })
         .gap(12.0)
         .center_y()
-        .radius(10.0)
-        .fill(i.raised)
-        .border(1.0, i.edge)
+        .radius(theme::radius::CARD)
+        .fill(i.toast)
         // In with a short fade and a few points up from the foot, out the same way, as the notice
         // comes and goes.
         .transition(Transition::offset(0.0, 6.0).combined(Transition::opacity()).springs(SpringPair::new(Spring::new(0.18, 0.0), Spring::new(0.14, 0.0))))
@@ -154,5 +157,5 @@ pub fn bar(k: &Kit, coach: Option<&Coach>, region: (f32, f32), lift: f32) -> Opt
     }
     // Lifted over a notice and back on a short spring, the bar whole (its own changes inside stay
     // instant): it moves with the notice's rise, never jumps.
-    Some(layer.child(row().key("coach-lift").animated_changes().motion(Spring::new(0.22, 0.0)).child(k.elevate(sheet, &k.elevation.overlay))))
+    Some(layer.child(row().key("coach-lift").animated_changes().motion(Spring::new(0.22, 0.0)).child(theme::shadow::apply(sheet, theme::shadow::toast()))))
 }

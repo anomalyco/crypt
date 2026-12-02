@@ -55,6 +55,7 @@ trap 'exit 1' HUP INT TERM
 gui="$target/release/inbox"
 cli="$target/release/inboxctl"
 if [ "$skip_build" = no ]; then
+    export CRYPT_RELEASE_COMMIT=${CRYPT_RELEASE_COMMIT:-$stamp} CRYPT_BUILD_NUMBER=${CRYPT_BUILD_NUMBER:-$build_number}
     cargo build --locked --release -p inbox-desktop -p inboxctl --no-default-features
 fi
 for bin in "$gui" "$cli"; do [ -x "$bin" ] || die "Missing executable: $bin"; done
@@ -80,8 +81,16 @@ tmp=$(mktemp -d "$stage/check.XXXXXX")
 rc=0
 out=$(env -i HOME="$tmp" PATH=/usr/bin:/bin "$gui" --version 2>&1) || rc=$?
 [ "$rc" = 0 ] || die "inbox --version failed (exit $rc): $out"
-version=$(sed -n '1s/^Inbox \([0-9][0-9.]*\).*/\1/p' <<< "$out")
-[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "inbox --version printed no version: $out"
+# Use the binary's complete release stamp, including when packaging a prebuilt binary.
+# +dev sorts above the legacy 0.0.0 package (unlike ~dev), and below stable 0.1.0.
+line=${out%%$'\n'*}
+stamp_re='^Crypt ([0-9]+\.[0-9]+\.[0-9]+)(-dev-([1-9][0-9]*))? \(([0-9]+)\)'
+[[ $line =~ $stamp_re ]] || die "Invalid Crypt version: $line"
+version=${BASH_REMATCH[1]}
+if [[ -n ${BASH_REMATCH[2]} ]]; then
+    [[ ${BASH_REMATCH[3]} = "${BASH_REMATCH[4]}" ]] || die "Mismatched dev build: $line"
+    version+=+dev${BASH_REMATCH[3]}
+fi
 grep -q '^test mode: no' <<< "$out" || die "inbox --version does not say it has no test mode: $out"
 grep -q 'real profile: may open it' <<< "$out" || die "inbox --version does not say it may open the real profile: $out"
 rm -rf "$tmp"

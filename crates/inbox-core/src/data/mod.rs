@@ -125,6 +125,7 @@ pub fn generate(clock: LocalClock, seed: u32, scale: usize) -> MailData {
                     quoted: None,
                     attachments: files(&id, i, m.files),
                     invite: None,
+                    auto: false,
                 }
             })
             .collect();
@@ -168,6 +169,7 @@ pub fn generate(clock: LocalClock, seed: u32, scale: usize) -> MailData {
             category: auto.category,
             team: false,
             unread,
+            unread_tail: 1,
             starred,
             last_ms,
             has_attachments,
@@ -228,12 +230,21 @@ fn script_thread(script: &conversations::Script, account: &Account, id: ThreadId
                 Some(list) => list.iter().filter(|p| **p != m.from).map(|p| resolve(p)).collect(),
                 None => everyone.iter().filter(|p| **p != m.from).map(|p| resolve(p)).collect(),
             };
+            // A script's own quoted history names its messages' dates and the person's address
+            // as the demo makes them: "{when:0}", "{me}".
+            let fill = |html: &str| {
+                let mut out = html.replace("{me}", &me.email);
+                for (n, d) in dates.iter().enumerate() {
+                    out = out.replace(&format!("{{when:{n}}}"), &clock.mail_date(*d));
+                }
+                out
+            };
             let body = match m.html {
-                Some(html) => Body::Html(html.into()),
+                Some(html) => Body::Html(fill(html)),
                 None => Body::Plain(m.text.into()),
             };
             let text = body_text(&body);
-            let quoted = (i > 0).then(|| {
+            let quoted = (i > 0 && !script.own_quotes).then(|| {
                 let prev = &script.msgs[i - 1];
                 let prev_text = prev.html.map_or_else(|| prev.text.to_owned(), html_to_text);
                 Quoted { attribution: format!("On {}, {} wrote:", clock.day_month(dates[i - 1]), resolve(prev.from).first_name()), text: prev_text }
@@ -256,6 +267,7 @@ fn script_thread(script: &conversations::Script, account: &Account, id: ThreadId
                 quoted,
                 attachments,
                 invite,
+                auto: m.auto,
             }
         })
         .collect();
@@ -270,7 +282,8 @@ fn script_thread(script: &conversations::Script, account: &Account, id: ThreadId
         mailboxes: mailboxes_for(account, script.folder, script.labels),
         category: Category::People,
         team,
-        unread: script.unread,
+        unread: script.unread > 0,
+        unread_tail: script.unread.max(1),
         starred: script.starred,
         last_ms,
         has_attachments,

@@ -44,7 +44,7 @@ pub const STREAM: &str = "gmail-history-v1";
 /// the app was closed meanwhile; what came since is in no page of it.
 pub const FRONT_STREAM: &str = "gmail-front-v1";
 
-/// Round 12 (inboxctl parse-check): one Gmail answer of the mail API read by the parser the
+/// Round 12 (crypt parse-check): one Gmail answer of the mail API read by the parser the
 /// source uses for that call, then checked as the source checks it: "ok …", "unreadable …"
 /// (the message is listed as one that couldn't be read, nothing stops), or the error with its
 /// field path. None: a kind this doesn't know.

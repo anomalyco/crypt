@@ -2,6 +2,7 @@
 //! the template is `column`'s.
 
 pub mod column;
+mod elide;
 
 use inbox_core::{Density, RowTemplate};
 use inbox_api::Summary;
@@ -9,7 +10,6 @@ use rune::{El, el, row};
 use rune_kit::Kit;
 
 use crate::layout::Layout;
-use crate::theme;
 
 /// How rows look in the list that holds them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -36,11 +36,10 @@ pub enum RowState {
     Focused,
 }
 
-/// The unread dot, centred in a slot that keeps its place when there's none.
+/// The unread dot, centred in a slot that keeps its place when there's none (it grows in and
+/// shrinks away: `column::unread_dot`).
 pub fn dot(k: &Kit, on: bool, slot: [f32; 2], size: f32) -> El {
-    let i = theme::ink(k.dark);
-    let s = row().key("dot").w(slot[0]).min_w(slot[0]).h(slot[1]).center().a11y_hidden();
-    if on { s.child(el().key("unread-dot").size(size, size).radius(size / 2.0).fill(i.accent)) } else { s }
+    row().key("dot").w(slot[0]).min_w(slot[0]).h(slot[1]).center().a11y_hidden().child(column::unread_dot(k, on, size))
 }
 
 /// Which of the person's addresses the conversation's newest message came to, when the row
