@@ -534,7 +534,9 @@ pub fn command_menu<S: Host>(_kit: &Kit, mail: &Mail, query: &TextEdit, layer: &
         // Named as search's is (68): the list inside it is "Commands".
         // As tall as its results (the bottom edge snaps to them), up to 244.
         .child(k.scroll_bar(col().key("command-scroll").label("Results").w_full().max_h(most).scroll(rune::ScrollSpec { stick_bottom: false }).child(list)));
-    let panel = theme::shadow::apply(panel, theme::shadow::panel());
+    // The shadow goes on a box of its own around the panel: `clip_rounded` clips an element's
+    // own shadow with its children, so on the panel it never showed.
+    let panel = theme::shadow::apply(col().w_full().max_w(PANEL_W).radius(theme::radius::CARD).transition(rune::Transition::none()), theme::shadow::panel()).child(panel);
     // Nothing dimmed behind it, as Superhuman's palette (the mail stays in view).
     layer.push(col().key("command-layer").absolute(0.0, 0.0).w_full().h_full().px(16.0).pt(top).items_center().transition(rune::Transition::none()).child(panel));
 }
