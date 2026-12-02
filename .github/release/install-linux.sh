@@ -7,6 +7,28 @@ public_key='@CRYPT_UPDATE_PUBLIC_KEY@'
 channel=${CRYPT_CHANNEL:-stable}
 case $channel in stable|dev) ;; *) exit 2;; esac
 case $(uname -sm) in 'Linux x86_64') arch=x64;; 'Linux aarch64') arch=arm64;; *) echo 'Unsupported platform' >&2; exit 1;; esac
+# server-download-v1: the /crypt/install entry point asks for a verified server payload.
+# This branch only fills its caller's private staging directory, never installs an AppImage.
+if [[ ${1:-} == --server-download ]]; then
+  [[ $# == 2 && -d $2 ]] || exit 2
+  cd -- "$2"
+  base="https://anoma.ly/release/crypt/desktop/$channel"
+  get() { curl -fsSL --proto '=https' --proto-redir '=https' --max-filesize "$2" --max-time 300 "$base/$1" -o "$3"; }
+  get update-json 65536 update.json
+  get update-sig 64 update.sig
+  printf '%b' "$(sed 's/../\\x&/g' <<< "302a300506032b6570032100$public_key")" > update.der
+  openssl pkeyutl -verify -pubin -keyform DER -inkey update.der -rawin -in update.json -sigfile update.sig >/dev/null
+  # publish.sh signs this jq-formatted digest map. Match its exact fields, fail closed on a format change.
+  field() { sed -nE 's/^ *"'"$1"'": "([^"]+)",?$/\1/p' update.json; }
+  [[ $(field app) == crypt && $(field artifact) == desktop && $(field channel) == "$channel" ]]
+  build=$(sed -nE 's/^ *"build": ([1-9][0-9]{0,15}),$/\1/p' update.json)
+  hash=$(field "linux-$arch-deb")
+  [[ "$build" =~ ^[1-9][0-9]{0,15}$ && "$hash" =~ ^[0-9a-f]{64}$ ]]
+  printf '%s\n' "$build" > build
+  get "linux-$arch-deb" 1073741824 server.deb
+  printf '%s  server.deb\n' "$hash" | sha256sum -c --status
+  exit
+fi
 command -v unsquashfs >/dev/null || { echo 'Install squashfs-tools first.' >&2; exit 1; }
 origin=https://anoma.ly
 target="linux-$arch-appimage"
