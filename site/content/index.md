@@ -18,14 +18,15 @@ Crypt keeps the app password in your computer's credential store. Revoke it on G
 
 ## Download the beta
 
-These are signed dev-channel builds for macOS, Windows and Linux. iOS is coming soon. Outlook accounts aren’t supported yet.
+Signed dev-channel beta builds for macOS, Windows and Linux. iOS is coming soon. Outlook accounts aren’t supported yet.
 
-- macOS, Apple silicon: https://anoma.ly/release/crypt/desktop/dev/macos-arm64-dmg
-- macOS, Intel: https://anoma.ly/release/crypt/desktop/dev/macos-x64-dmg
-
-- Windows x64: https://anoma.ly/release/crypt/desktop/dev/windows-x64-setup
+- macOS, Apple silicon (disk image): https://anoma.ly/release/crypt/desktop/dev/macos-arm64-dmg
+- macOS, Intel (disk image): https://anoma.ly/release/crypt/desktop/dev/macos-x64-dmg
+- Windows x64 (installer): https://anoma.ly/release/crypt/desktop/dev/windows-x64-setup
 - Linux x64 (AppImage): https://anoma.ly/release/crypt/desktop/dev/linux-x64-appimage
 - Linux arm64 (AppImage): https://anoma.ly/release/crypt/desktop/dev/linux-arm64-appimage
+- Linux x64 (Debian / Ubuntu .deb): https://anoma.ly/release/crypt/desktop/dev/linux-x64-deb
+- Linux arm64 (Debian / Ubuntu .deb): https://anoma.ly/release/crypt/desktop/dev/linux-arm64-deb
 - Linux install script (run with `CRYPT_CHANNEL=dev bash install-crypt.sh`): https://anoma.ly/release/crypt/desktop/dev/linux-install
 
 ## Policies
