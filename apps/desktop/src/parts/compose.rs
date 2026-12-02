@@ -1404,13 +1404,11 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, bod
             .border_dash(DROP_DASH[0], DROP_DASH[1])
             .child(text("Drop to attach").key("compose-drop").font(ty::KEY).color(i.strong).role("status").label("Drop to attach"))
     });
-    let content = col()
-        .key(CARD_KEY)
-        .w_full()
-        .grow(if room > 0.0 { 1.0 } else { 0.0 })
-        .child(doc)
-        .children(filler)
-        .child(foot);
+    // Grown only while filling a page: `grow(0.0)` isn't "don't grow" but a flex basis of 0 that
+    // may shrink, which held a reply's card to its 162 floor with the foot under it spilling out
+    // (Draft with OpenCode's change line and what went wrong, over Send).
+    let content = col().key(CARD_KEY).w_full().child(doc).children(filler).child(foot);
+    let content = if room > 0.0 { content.grow(1.0) } else { content };
     let mut writing_area = if card {
         message_card(k, look, content).min_h(if page { room } else { REPLY_MIN })
     } else if mail.composing_new() || d.thread.is_some() {
@@ -1435,7 +1433,8 @@ fn area_sized<S: Host>(k: &Kit, mail: &Mail, c: &Composer, look: ReaderLook, bod
         });
     // The card fills the slot it's given: the reader's card slot (a reply's under the
     // conversation, a new message's in `new_page`), so it has a message card's edges at every width.
-    let placed = writing_area.w_full().grow(if card && room > 0.0 { 1.0 } else { 0.0 });
+    let placed = writing_area.w_full();
+    let placed = if card && room > 0.0 { placed.grow(1.0) } else { placed };
     // Opening and closing are at once: no fade or slide of its own (Superhuman's).
     col().key(AREA_KEY).w_full().min_h(room).transition(rune::Transition::none()).child(placed).child(end).children(caret).drawn_rect_into(&c.drawn).on_key(cycle::<S>).on_spellcheck(spell, |s: &mut S, on: bool, tx: &mut Tx| s.send(Event::SetSpellcheck(on), tx))
 }

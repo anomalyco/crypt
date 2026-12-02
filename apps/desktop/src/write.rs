@@ -272,3 +272,29 @@ pub fn close(c: &mut Composer) {
     c.writer.problem = None;
     c.revision += 1;
 }
+
+/// Settings › OpenCode connected: "OpenCode isn't connected." is no longer so, and goes.
+pub fn connected(c: &mut Composer) {
+    if matches!(c.writer.problem, Some((WriteProblem::Off, _))) {
+        c.writer.problem = None;
+        c.revision += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connecting_clears_only_not_connected() {
+        let mut c = Composer::new(None);
+        c.writer.problem = Some((WriteProblem::Off, None));
+        let was = c.revision;
+        connected(&mut c);
+        assert_eq!(c.writer.problem, None);
+        assert!(c.revision > was, "the change line redraws without the line");
+        c.writer.problem = Some((WriteProblem::Limit, Some(1)));
+        connected(&mut c);
+        assert_eq!(c.writer.problem, Some((WriteProblem::Limit, Some(1))), "a limit still stands once connected");
+    }
+}

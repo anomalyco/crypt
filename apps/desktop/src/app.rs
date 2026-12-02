@@ -4530,7 +4530,12 @@ impl App {
             // A refusal the engine couldn't ask its server about (closed, a full disk): the
             // button is free again and the row says nothing more than it knows.
             match result {
-                Ok(Answer::OpenCode(status)) => self.mail.set_opencode(status),
+                Ok(Answer::OpenCode(status)) => {
+                    if status.on {
+                        crate::write::connected(&mut self.composer);
+                    }
+                    self.mail.set_opencode(status)
+                }
                 _ => self.mail.opencode_mut().busy = false,
             }
             return;
