@@ -884,6 +884,7 @@ pub const GOOGLE_TWO_STEP: &str = "Making one needs 2-Step Verification turned o
 /// what to ask them.
 pub const WORKSPACE_ADMIN: &str = "If Google says it isn't available, your admin may have turned app passwords off: ask them to allow app passwords and IMAP.";
 pub const NOT_AN_ADDRESS: &str = "That isn't a complete address.";
+pub const TWO_ADDRESSES: &str = "That's more than one address. Enter one.";
 pub const YOURE_OFFLINE: &str = "You're offline.";
 pub const NO_SERVER_FOUND: &str = "Couldn't find the mail server for {domain}.";
 /// The address step's line when a typed domain is one letter from a provider's own: almost always a typo.

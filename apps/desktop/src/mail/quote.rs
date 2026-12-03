@@ -225,7 +225,11 @@ fn has_year(s: &str) -> bool {
 
 fn separator(s: &str) -> bool {
     let s = s.trim();
-    (s.len() >= 10 && s.chars().all(|c| c == '_' || c == '-')) || s.eq_ignore_ascii_case("-----Original Message-----") || s.eq_ignore_ascii_case("----- Original Message -----")
+    (s.len() >= 10 && s.chars().all(|c| c == '_' || c == '-'))
+        || s.eq_ignore_ascii_case("-----Original Message-----")
+        || s.eq_ignore_ascii_case("----- Original Message -----")
+        // Samsung Email's "-------- Original message --------".
+        || (s.len() >= 10 && s.starts_with('-') && s.trim_matches(['-', '_', ' ']).eq_ignore_ascii_case("original message"))
 }
 
 fn forward_marker(s: &str) -> bool {
@@ -297,6 +301,24 @@ const NOTICES: [&str; 14] = [
     "this communication",
     "notice: this",
 ];
+
+/// Lines a mail program writes under a message ("Sent from my iPhone", "Get Outlook for iOS").
+const FOOTERS: [&str; 9] = [
+    "sent from my ",
+    "sent from mail for windows",
+    "sent from outlook for ",
+    "get outlook for ",
+    "sent with proton mail",
+    "sent from proton mail",
+    "sent from yahoo mail",
+    "sent from aol",
+    "sent via the samsung email",
+];
+
+fn footer(s: &str) -> bool {
+    let l = s.trim().to_lowercase();
+    FOOTERS.iter().any(|f| l.starts_with(f))
+}
 
 /// Lines in range as blocks, a block per quote level, blank runs kept as one paragraph break.
 fn blocks(ls: &[Line], range: Range<usize>) -> Vec<Block> {
@@ -534,6 +556,21 @@ fn letters(s: &str) -> String {
     s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
 }
 
+/// Where a short trailer of the person's own after a quoted history starts: a "--" signature
+/// or a mail program's footer ("Sent from my iPhone"), over one to fifteen unquoted lines of at
+/// most 120 characters. Anything else after the quote is the person's answer, not a trailer.
+fn trailer_at(ls: &[Line]) -> Option<usize> {
+    let q = ls.iter().rposition(|l| l.level > 0)?;
+    let at = (q + 1..ls.len()).find(|&i| !ls[i].blank())?;
+    let end = ls[at..].iter().rposition(|l| !l.blank()).map_or(at, |i| at + i + 1);
+    let below = &ls[at..end];
+    let texts: Vec<&str> = below.iter().filter(|l| !l.blank()).map(Line::t).collect();
+    let first = ls[at].t();
+    // A footer is the last paragraph: a blank line after it starts something else (an answer).
+    let opens = first == "--" || (footer(first) && !below[1..].iter().any(Line::blank));
+    (below.iter().all(|l| l.level == 0) && opens && trailer_lines(&texts)).then_some(at)
+}
+
 /// Reads a message's text: what shows and what folds.
 pub fn split(text: &str) -> Split {
     let mut ls = lines(text);
@@ -544,6 +581,9 @@ pub fn split(text: &str) -> Split {
     }
     let refs = Vec::new();
     let n = ls.len();
+    // A trailer after the history (a "--" signature or a mail program's footer) folds with it
+    // and doesn't count as an answer written under the quote.
+    let own_end = trailer_at(&ls).unwrap_or(n);
     let authored_before = |at: usize| ls[..at].iter().any(|l| !l.blank() && l.level == 0);
 
     // The quoted history: the earliest of an attribution over the rest, an Outlook header, and
@@ -552,7 +592,7 @@ pub fn split(text: &str) -> Split {
     let mut i = 0;
     while i < n && history.is_none() {
         if let Some(span) = attribution(&ls, i) {
-            let after = &ls[i + span..];
+            let after = &ls[i + span..own_end.max(i + span)];
             let quoted = after.iter().any(|l| l.level > 0);
             // The person's own text set between the quoted lines (an answer under each
             // question) keeps the quote in place.
@@ -569,14 +609,14 @@ pub fn split(text: &str) -> Split {
         i += 1;
     }
     // A trailing run where every line is quoted, with the attribution just over it.
-    let mut tail = n;
+    let mut tail = own_end;
     while tail > 0 && (ls[tail - 1].blank() || ls[tail - 1].level > 0) {
         tail -= 1;
     }
-    while tail < n && ls[tail].blank() {
+    while tail < own_end && ls[tail].blank() {
         tail += 1;
     }
-    if tail < n && ls[tail..].iter().filter(|l| l.level > 0 && !l.blank()).count() >= 2 {
+    if tail < own_end && ls[tail..own_end].iter().filter(|l| l.level > 0 && !l.blank()).count() >= 2 {
         let mut at = tail;
         let mut j = tail;
         while j > 0 && ls[j - 1].blank() {
@@ -642,10 +682,11 @@ pub use inbox_api::links::linkify;
 
 /// Cuts a reply's HTML where its mail program marked the quoted history (docs/html.md section
 /// 11: Gmail, Apple Mail, Outlook in its three forms, Thunderbird, Yahoo, Proton, Fastmail,
-/// Samsung, Spark, Zoho, GMX), with the attribution line over it ("On …, X wrote:"): the HTML up
-/// to there, or None when there's no mark or the cut could lose the person's own words. With the
-/// same message's text (`split`) showing quoted history, the HTML before the cut must end with
-/// the person's text; without it, nothing but a line of signature may follow a quote that has an
+/// Samsung, Spark, Zoho, GMX, and a bare `<blockquote>` under an attribution), with the
+/// attribution line over it ("On …, X wrote:"): the HTML up to there, or None when there's no
+/// mark or the cut could lose the person's own words. With the same message's text (`split`)
+/// showing quoted history, the HTML before the cut must end with the person's text; without it,
+/// nothing but a short trailer (a signature, a "sent from" line) may follow a quote that has an
 /// end (an answer under the quote keeps the message whole).
 pub fn trim_html(html: &[u8], split: Option<&Split>) -> Option<Vec<u8>> {
     // When the plain text already says there's no quoted history, skip the full HTML lowercase scan.
@@ -654,7 +695,7 @@ pub fn trim_html(html: &[u8], split: Option<&Split>) -> Option<Vec<u8>> {
     }
     let s = std::str::from_utf8(html).ok()?;
     let lower = s.to_ascii_lowercase();
-    let (mut cut, to_end) = quote_mark(&lower)?;
+    let (mut cut, to_end) = quote_mark(&lower).or_else(|| bare_quote(s, &lower))?;
     let mark = cut;
     // The wrapper's end (and of the quotes right after it: iPhone Mail sends its attribution and
     // the quote as two), before the attribution moves the cut up.
@@ -706,12 +747,15 @@ pub fn trim_html(html: &[u8], split: Option<&Split>) -> Option<Vec<u8>> {
                 return None;
             }
         }
-        // No text to agree with: only a quote with an end, and nothing at all after it (an
-        // answer under the quote, however short, keeps the message whole). A mark that runs to
-        // the end of the message can't show there's no answer inside it: no fold.
+        // No text to agree with: only a quote with an end, and nothing after it but the
+        // person's short trailer (an answer under the quote keeps the message whole). A mark
+        // that runs to the end of the message can't show there's no answer inside it: no fold.
         None => {
             let Some(end) = end.filter(|_| !to_end) else { return None };
-            if !letters(&visible_text(&s[end.min(s.len())..])).is_empty() {
+            let after = &s[end.min(s.len())..];
+            let lines = visible_lines(after);
+            let texts: Vec<&str> = lines.iter().map(String::as_str).collect();
+            if !letters(&visible_text(after)).is_empty() && !tail_trailer(&texts) {
                 return None;
             }
         }
@@ -731,18 +775,30 @@ fn answers_inside(lower: &str, s: &str, mark: usize, end: usize) -> bool {
     }
     let Some(first) = lower[mark..end].find("<blockquote").map(|i| mark + i) else { return false };
     let mut outside = String::new();
+    let mut tail = String::new();
+    let mut answered = false;
     let mut at = first;
     while at < end {
         match lower[at..end].find("<blockquote").map(|i| at + i) {
             Some(q) => {
-                outside.push_str(&s[at..q]);
+                // Words between the quoted parts are the person's own; only the block after the
+                // last of them may be a trailer folding with the history.
+                let gap = &s[at..q];
+                answered |= !letters(&visible_text(gap)).is_empty();
+                outside.push_str(gap);
                 at = element_end(lower, q).unwrap_or(end).max(q + 1);
             }
             None => {
-                outside.push_str(&s[at..end]);
+                tail = s[at..end].to_owned();
+                outside.push_str(&tail);
                 break;
             }
         }
+    }
+    let lines = visible_lines(&tail);
+    let texts: Vec<&str> = lines.iter().map(String::as_str).collect();
+    if !answered && tail_trailer(&texts) {
+        return false;
     }
     !letters(&visible_text(&outside)).is_empty()
 }
@@ -826,6 +882,25 @@ fn quote_mark(lower: &str) -> Option<(usize, bool)> {
         from = at + 11;
     }
     best
+}
+
+/// A bare `<blockquote>` under an attribution ("On … wrote:"): the quote a mailer writes with
+/// no class or id of its own. A blockquote with no attribution above it is the person's own
+/// quotation (or a forward's), not their history.
+fn bare_quote(s: &str, lower: &str) -> Option<(usize, bool)> {
+    let mut from = 0;
+    while let Some(at) = lower[from..].find("<blockquote").map(|i| from + i) {
+        // Only a blockquote with an attribution just above it: "wrote" in the few bytes before.
+        let near = lower.floor_char_boundary(at.saturating_sub(1000));
+        if lower[near..at].contains("wrote") {
+            let above = attribution_start(s, lower, at);
+            if above < at && wrote(visible_text(&s[above..at]).trim().trim_end_matches(['-', ' ']).trim()) {
+                return Some((at, false));
+            }
+        }
+        from = at + 1;
+    }
+    None
 }
 
 /// The nearest box around `at` (up to four boxes up) whose own tag draws a left border.
@@ -996,8 +1071,9 @@ impl Known {
     }
 }
 
-/// A line as letters and digits, any case, without what Outlook adds to the history it quotes
-/// (`<mailto:…>`, `<https://…>`, `[cid:image001.png@…]`).
+/// A line as letters and digits, any case, without what a mail program adds to the history it
+/// quotes: a link's address (`<mailto:…>`, `<https://…>`, `[cid:image001.png@…]`) or a phone
+/// link's `<(555)%555-0100>`.
 fn norm(line: &str) -> String {
     let mut s = String::with_capacity(line.len());
     let mut rest = line;
@@ -1006,9 +1082,15 @@ fn norm(line: &str) -> String {
         let tail = &rest[i..];
         let lower = tail[..tail.floor_char_boundary(8)].to_ascii_lowercase();
         let close = if tail.starts_with('<') { '>' } else { ']' };
-        if (lower.starts_with("<mailto:") || lower.starts_with("<http") || lower.starts_with("[cid:"))
-            && let Some(e) = tail.find(close)
-        {
+        let close_at = tail.find(close);
+        let inside = close_at.map_or("", |e| &tail[1..e]);
+        let address = lower.starts_with("<mailto:")
+            || lower.starts_with("<http")
+            || lower.starts_with("<tel:")
+            || lower.starts_with("<sip:")
+            || lower.starts_with("[cid:")
+            || (tail.starts_with('<') && inside.contains('%'));
+        if address && let Some(e) = close_at {
             rest = &tail[e + 1..];
         } else {
             s.push_str(&tail[..1]);
@@ -1024,16 +1106,111 @@ fn norm(line: &str) -> String {
 /// that isn't (an answer typed between the quoted lines, the person's own words under a block
 /// that looks like a header) keeps the message whole.
 pub fn history_in(folded: &[Block], known: &Known) -> bool {
-    let lines = folded.iter().filter(|b| matches!(b.kind, Kind::Text | Kind::Pre | Kind::Attribution | Kind::Forward)).flat_map(|b| b.text.lines());
-    lines_known(lines, known)
+    let lines: Vec<(u8, &str)> = folded
+        .iter()
+        .filter(|b| matches!(b.kind, Kind::Text | Kind::Pre | Kind::Attribution | Kind::Forward))
+        .flat_map(|b| b.text.lines().map(move |l| (b.level, l)))
+        .collect();
+    let end = history_end(&lines);
+    lines_known(lines[..end].iter().map(|(_, l)| *l), known)
 }
 
 /// `history_in` for an HTML cut: the visible lines of what `full` loses in `shown`.
 pub fn cut_history_in(full: &[u8], shown: &[u8], known: &Known) -> bool {
     let at = full.iter().zip(shown).take_while(|(a, b)| a == b).count();
     let Ok(f) = std::str::from_utf8(full) else { return true };
-    let lines = visible_lines(&f[f.floor_char_boundary(at)..]);
-    lines_known(lines.iter().map(String::as_str), known)
+    let hidden = &f[f.floor_char_boundary(at)..];
+    let lower = hidden.to_ascii_lowercase();
+    let lines = visible_lines(hidden);
+    let texts: Vec<&str> = lines.iter().map(String::as_str).collect();
+    // A trailer after the quoted block: the lines after its first blockquote (or its wrapper),
+    // one to fifteen short lines that are the person's own.
+    let end = match first_quote_end(hidden, &lower) {
+        Some(end) => {
+            let after_lines = visible_lines(&hidden[end..]);
+            let after: Vec<&str> = after_lines.iter().map(String::as_str).collect();
+            if tail_trailer(&after) {
+                // The trailer's last lines: skip them, and any blank lines after them.
+                let mut at = texts.len();
+                let mut tail = after.iter().filter(|l| !l.trim().is_empty()).count();
+                while at > 0 && tail > 0 {
+                    at -= 1;
+                    if !texts[at].trim().is_empty() {
+                        tail -= 1;
+                    }
+                }
+                at
+            } else if after.iter().any(|l| !l.trim().is_empty()) {
+                // Substantial text after the quote is the person's answer: check all of it.
+                texts.len()
+            } else {
+                // No text past the wrapper: a trailer inside it, of either kind.
+                trailer_start(&texts).unwrap_or(texts.len())
+            }
+        }
+        None => trailer_start(&texts).unwrap_or(texts.len()),
+    };
+    lines_known(texts[..end].iter().copied(), known)
+}
+
+/// The end of the first quoted block in some HTML (its closing tag), or of the quote's wrapper
+/// when it has no blockquote of its own.
+fn first_quote_end(html: &str, lower: &str) -> Option<usize> {
+    if let Some(q) = lower.find("<blockquote") {
+        return element_end(lower, q);
+    }
+    let (mark, to_end) = quote_mark(lower).or_else(|| bare_quote(html, lower))?;
+    (!to_end).then(|| element_end(lower, mark)).flatten()
+}
+
+/// Whether these non-blank lines are a trailer of the person's own after a quote: a "--" line
+/// over one to fifteen lines, or a mail program's footer ("Sent from my iPhone") over that many,
+/// each at most 120 characters.
+fn trailer_lines(lines: &[&str]) -> bool {
+    let Some(first) = lines.first() else { return false };
+    let n = lines.len();
+    let opens = if first.trim() == "--" { (2..=16).contains(&n) } else { footer(first) && (1..=15).contains(&n) };
+    opens && lines.iter().all(|l| l.chars().count() <= 120)
+}
+
+/// Where the history a fold would hide ends, before a short trailer of the person's own after it
+/// (a "--" signature or a mail program's footer). Levels say which lines are quoted; where there
+/// are none (Outlook's header and body), the block is known by its shape.
+fn history_end(lines: &[(u8, &str)]) -> usize {
+    let Some(q) = lines.iter().rposition(|(level, _)| *level > 0) else {
+        let texts: Vec<&str> = lines.iter().map(|(_, t)| *t).collect();
+        return trailer_start(&texts).unwrap_or(lines.len());
+    };
+    let tail = &lines[q + 1..];
+    let texts: Vec<&str> = tail.iter().map(|(_, t)| *t).collect();
+    if tail_trailer(&texts) { q + 1 } else { lines.len() }
+}
+
+/// Where a short trailer of the person's own at the end of these lines starts: a "--" signature
+/// or a mail program's footer, over one to fifteen lines of at most 120 characters. A footer is
+/// only the last paragraph, so an answer typed under one isn't taken for part of it.
+fn trailer_start(lines: &[&str]) -> Option<usize> {
+    let end = lines.iter().rposition(|l| !l.trim().is_empty())? + 1;
+    let from = end.saturating_sub(20);
+    if let Some(at) = (from..end).rev().find(|&at| {
+        let below: Vec<&str> = lines[at..end].iter().copied().filter(|l| !l.trim().is_empty()).collect();
+        below.first().is_some_and(|l| l.trim() == "--") && trailer_lines(&below)
+    }) {
+        return Some(at);
+    }
+    let mut at = end;
+    while at > 0 && !lines[at - 1].trim().is_empty() {
+        at -= 1;
+    }
+    let below: Vec<&str> = lines[at..end].iter().copied().filter(|l| !l.trim().is_empty()).collect();
+    (below.first().is_some_and(|l| footer(l)) && trailer_lines(&below)).then_some(at)
+}
+
+/// Whether these lines are a short trailer of the person's own after a quote: a "--" signature
+/// or a mail program's footer, over one to fifteen lines of at most 120 characters.
+fn tail_trailer(lines: &[&str]) -> bool {
+    let texts: Vec<&str> = lines.iter().copied().filter(|l| !l.trim().is_empty()).collect();
+    trailer_lines(&texts)
 }
 
 fn lines_known<'a>(lines: impl Iterator<Item = &'a str>, known: &Known) -> bool {

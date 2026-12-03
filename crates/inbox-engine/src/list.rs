@@ -51,11 +51,10 @@ struct Groups {
     days: BTreeMap<i64, Count>,
     total: Count,
 }
-fn groups(st: &Store, q: &ViewQuery) -> Result<Groups, Fault> {
+fn groups(st: &Store, q: &ViewQuery, sc: p::ListScope<'_>) -> Result<Groups, Fault> {
     if !q.preset.is_layout() {
         return Err(Fault::Invalid);
     }
-    let sc = scope(q);
     let mut out = Groups {
         groups: q
             .preset
@@ -325,7 +324,7 @@ struct Bucket {
 /// rows each heading fetches are the ones it counts.
 fn buckets(
     st: &Store,
-    sc: &str,
+    sc: p::ListScope<'_>,
     f: Option<&[Facet]>,
     clock: &LocalClock,
     days: &BTreeMap<i64, Count>,
@@ -395,7 +394,7 @@ fn tally_day(days: &BTreeMap<i64, Count>, clock: &LocalClock, t: i64) -> i64 {
     let offset = days.keys().next().map_or(i64::from(clock.offset_s) * 1000, |k| (-k).rem_euclid(DAY_MS));
     t - (t + offset).rem_euclid(DAY_MS)
 }
-fn stack(st: &Store, sc: &str, g: &Group, demo: bool) -> Result<Stack, Fault> {
+fn stack(st: &Store, sc: p::ListScope<'_>, g: &Group, demo: bool) -> Result<Stack, Fault> {
     let kind = &g.facets.first().ok_or(Fault::Invalid)?.kind;
     let top = st.top_cards(sc, kind, 6)?;
     let newest = top.first().ok_or(Fault::Stale)?.date;
@@ -447,14 +446,14 @@ pub(crate) fn view(
     } else {
         0
     };
-    let sc = scope(q);
-    let g = groups(st, q)?;
+    let sc = st.list_scope(scope(q), clock.now_ms)?;
+    let g = groups(st, q, sc)?;
     let cat = st.catalog()?;
     let demo = cat.accounts.iter().all(|a| a.kind == "synthetic");
     let owners = owners(st, &cat.accounts)?;
-    let mailbox = cat.boxes.iter().find(|b| b.id == sc);
-    let sent_scope = matches!(sc, "@sent" | "@drafts") || mailbox.is_some_and(|b| matches!(b.role.as_str(), "sent" | "drafts"));
-    let unified = cat.unified.iter().find(|b| b.id == sc);
+    let mailbox = cat.boxes.iter().find(|b| b.id == sc.id);
+    let sent_scope = matches!(sc.id, "@sent" | "@drafts") || mailbox.is_some_and(|b| matches!(b.role.as_str(), "sent" | "drafts"));
+    let unified = cat.unified.iter().find(|b| b.id == sc.id);
     let scope_title = match &q.route.scope {
         MailScope::Inboxes => "All inboxes".into(),
         MailScope::Starred => "Starred".into(),
@@ -491,7 +490,7 @@ pub(crate) fn view(
     let mut seg = vec![];
     // Sections, splits and bundles sort an inbox. Every other mailbox, and an inbox whose
     // bundles are switched off (`route.all`), is one plain list, newest first, by day.
-    let inbox = sc == p::INBOXES || mailbox.is_some_and(|b| b.role == "inbox");
+    let inbox = sc.id == p::INBOXES || mailbox.is_some_and(|b| b.role == "inbox");
     let plain = !inbox || q.route.all;
     let by_day = q.preset.spec().group_by == GroupBy::Date;
     let dated = |seg: &mut Vec<Segment>| {
@@ -563,7 +562,7 @@ pub(crate) fn view(
                     seg.push(many(f.clone(), Some((b.from, b.to)), b.n, None));
                 }
             } else {
-                if sc == p::INBOXES {
+                if sc.id == p::INBOXES {
                     title = "Inbox".into();
                 }
                 let mut last = None;
@@ -789,12 +788,13 @@ pub(crate) fn targets(
     st: &Store,
     t: &Target,
     q: &ViewQuery,
-    _clock: LocalClock,
+    clock: LocalClock,
 ) -> Result<Vec<Key>, Fault> {
     match t {
         Target::Thread(k) => Ok(vec![k.clone()]),
         Target::Stack(id) => {
-            let g = groups(st, q)?;
+            let sc = st.list_scope(scope(q), clock.now_ms)?;
+            let g = groups(st, q, sc)?;
             let x = g
                 .groups
                 .iter()
@@ -802,7 +802,7 @@ pub(crate) fn targets(
                 .ok_or(Fault::Invalid)?;
             Ok(st
                 .group_keys(
-                    scope(q),
+                    sc,
                     &x.facets
                         .iter()
                         .map(|f| f.kind.clone())
@@ -818,7 +818,7 @@ pub(crate) fn targets(
 /// spam, then trash).
 /// The rows for some conversations as one mailbox shows them (keys not in it are left out).
 pub(crate) fn summaries(st: &Store, scope: &str, keys: &[Key]) -> Result<Vec<Summary>, Fault> {
-    let owners = owners(st, &st.catalog()?.accounts)?;
+    let owners = owners(st, &st.shown_accounts()?)?;
     let pairs: Vec<(String, String)> = keys.iter().take(500).map(|k| (k.account.clone(), k.id.clone())).collect();
     let cards: Vec<_> = st.cards_for(scope, &pairs)?.into_iter().map(|c| { let u = c.unread; (c, u) }).collect();
     let mut addr = st.page_addresses(&cards)?;
@@ -832,15 +832,23 @@ pub(crate) fn summaries(st: &Store, scope: &str, keys: &[Key]) -> Result<Vec<Sum
         .collect()
 }
 fn hit_rows(st: &Store, hits: &[inbox_store::search::Hit]) -> Result<Vec<Summary>, Fault> {
-    let owners = owners(st, &st.catalog()?.accounts)?;
+    let owners = owners(st, &st.shown_accounts()?)?;
+    // All mail first, then what isn't there from spam, then from trash: a statement per scope.
+    let mut found: std::collections::HashMap<(String, String), Card> = std::collections::HashMap::new();
+    for scope in ["@live", "@junk", "@trash"] {
+        let missing: Vec<(String, String)> = hits.iter().map(|h| (h.account.clone(), h.conversation.clone())).filter(|k| !found.contains_key(k)).collect();
+        if missing.is_empty() {
+            break;
+        }
+        for c in st.cards_for(scope, &missing)? {
+            found.insert((c.account.clone(), c.id.clone()), c);
+        }
+    }
     let mut cards = vec![];
     for h in hits {
-        for scope in ["@live", "@junk", "@trash"] {
-            if let Some(c) = st.cards_for(scope, &[(h.account.clone(), h.conversation.clone())])?.into_iter().next() {
-                let u = c.unread;
-                cards.push((c, u));
-                break;
-            }
+        if let Some(c) = found.remove(&(h.account.clone(), h.conversation.clone())) {
+            let u = c.unread;
+            cards.push((c, u));
         }
     }
     let mut addr = st.page_addresses(&cards)?;
@@ -853,13 +861,40 @@ fn hit_rows(st: &Store, hits: &[inbox_store::search::Hit]) -> Result<Vec<Summary
         })
         .collect()
 }
-pub(crate) fn search(st: &Store, text: &str, clock: LocalClock) -> Result<Vec<Summary>, Fault> {
+pub(crate) fn search(st: &Store, cache: &mut inbox_store::intent::Cache, text: &str, clock: LocalClock) -> Result<Vec<Summary>, Fault> {
     if text.trim().is_empty() || text.len() > 1024 {
         return Err(Fault::Invalid);
     }
     let p = inbox_store::search::parse(text, clock.now_ms, i64::from(clock.offset_s) * 1000);
-    let page = st.search_page(&p, "@live", 0, 6, clock.now_ms)?;
+    cache.refresh(st, clock.now_ms)?;
+    let page = st.search_page_with(&p, "@live", 0, 6, clock.now_ms, cache)?;
     hit_rows(st, &page.hits)
+}
+/// Who the words name, as the app shows them above the conversations: the plain words of a
+/// search without from: or to: (those already say who), not the person's own name, not a split.
+fn entities(st: &Store, cache: &inbox_store::intent::Cache, p: &inbox_store::search::Parsed, scope: &str, now_ms: i64) -> Result<Vec<EntityHit>, Fault> {
+    let words: Vec<String> = p.terms.iter().map(|t| t.0.clone()).collect();
+    if words.iter().all(|w| w.chars().filter(|c| c.is_alphanumeric()).count() < 2) || !p.filters.from.is_empty() || !p.filters.to.is_empty() || scope.starts_with(inbox_api::SPLIT_SCOPE) || st.names_the_person(p)? {
+        return Ok(vec![]);
+    }
+    let typing = p.terms.last().is_some_and(|t| t.2);
+    Ok(cache
+        .lookup(&words, typing, 3, now_ms)
+        .entities
+        .into_iter()
+        .map(|e| EntityHit {
+            kind: match e.kind {
+                inbox_store::intent::EntityKind::Person => EntityKind::Person,
+                inbox_store::intent::EntityKind::Organisation => EntityKind::Organisation,
+            },
+            name: e.name,
+            address: e.address,
+            ranges: e.ranges,
+            conversations: e.conversations,
+            written: e.written > 0,
+            last_ms: e.last_ms,
+        })
+        .collect())
 }
 /// A search's whole ordered result, taken at its first page, so later pages slice the same
 /// order (the ranking moves with the clock and with background indexing).
@@ -871,6 +906,8 @@ pub(crate) struct Snapshot {
     hits: Vec<inbox_store::search::Hit>,
     capped: bool,
     rejected: Vec<Rejected>,
+    ranked: bool,
+    entities: Vec<EntityHit>,
 }
 #[derive(Default)]
 pub(crate) struct Snapshots {
@@ -881,6 +918,7 @@ pub(crate) struct Snapshots {
 pub(crate) fn search_page(
     st: &Store,
     snaps: &mut Snapshots,
+    cache: &mut inbox_store::intent::Cache,
     text: &str,
     scope: &str,
     limit: usize,
@@ -895,10 +933,14 @@ pub(crate) fn search_page(
     let p = inbox_store::search::parse(text, clock.now_ms, i64::from(clock.offset_s) * 1000);
     let (n, offset) = match after {
         None => {
-            let all = st.search_all(&p, scope, clock.now_ms)?;
+            // The people index caught up first (nothing to do when no mail came in since).
+            cache.refresh(st, clock.now_ms)?;
+            let entities = entities(st, cache, &p, scope, clock.now_ms)?;
+            // A split is an inbox tab of the person's own: newest first, as the inbox lists.
+            let all = if scope.starts_with(inbox_api::SPLIT_SCOPE) { st.search_all(&p, scope, clock.now_ms)? } else { st.search_all_with(&p, scope, clock.now_ms, cache)? };
             snaps.next += 1;
             let rejected = p.rejected.iter().chain(&all.rejected).map(|(t, r)| Rejected { token: t.clone(), reason: r }).collect();
-            snaps.kept.push_back(Snapshot { id: snaps.next, text: text.into(), scope: scope.into(), revision, hits: all.hits, capped: all.capped, rejected });
+            snaps.kept.push_back(Snapshot { id: snaps.next, text: text.into(), scope: scope.into(), revision, hits: all.hits, capped: all.capped, rejected, ranked: all.ranked, entities });
             // A few searches stay pageable (the app's current one and a back step or two).
             while snaps.kept.len() > 8 {
                 snaps.kept.pop_front();
@@ -924,48 +966,10 @@ pub(crate) fn search_page(
     let subject_words = with(&[&p.filters.subject]);
     let sender_words = with(&[&p.filters.from]);
     let people_words = with(&[&p.filters.from, &p.filters.to]);
-    let mut rows = hit_rows(st, slice)?;
-    // Top results on the first page (at most 3, before the date-ordered ones, which still list
-    // them in their place): an exact subject, an exact sender, then mail from the people the
-    // person writes to most. Picked among the 100 newest matches.
-    let mut top = 0;
-    // The person's own name or address is on all their mail: newest first, nothing above it. So
-    // is a search of filters alone (the app's ⇧U, "is:unread"): there's nothing to rank by.
-    let filters_only = plain.is_empty() && p.filters.from.is_empty() && p.filters.to.is_empty() && p.filters.subject.is_empty();
-    if offset == 0 && snap.hits.len() > 1 && !filters_only && !st.names_the_person(&p)? {
-        let words = text.trim().to_lowercase();
-        let plain_text = p.filters.from.is_empty() && p.filters.subject.is_empty() && p.filters.to.is_empty() && !words.contains(':');
-        let strip = |s: &str| {
-            let mut s = s.trim().to_lowercase();
-            while let Some(r) = ["re:", "fwd:", "fw:", "aw:", "sv:"].iter().find_map(|pre| s.strip_prefix(pre).map(|r| r.trim_start().to_owned())) {
-                s = r;
-            }
-            s
-        };
-        let mut favourites: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        let candidates = hit_rows(st, &snap.hits[..snap.hits.len().min(100)])?;
-        let mut scored: Vec<(u8, i64, Summary)> = vec![];
-        for c in candidates {
-            let fav = favourites.entry(c.key.account.clone()).or_insert_with(|| st.most_written(&c.key.account, 3).unwrap_or_default());
-            let addr = c.facts.sender_address.clone().unwrap_or_default().to_lowercase();
-            let score = if plain_text && strip(&c.facts.subject) == words {
-                3
-            } else if plain_text && (c.facts.sender.to_lowercase() == words || addr == words) {
-                2
-            } else if !addr.is_empty() && fav.contains(&addr) {
-                1
-            } else {
-                0
-            };
-            if score > 0 {
-                scored.push((score, c.facts.date, c));
-            }
-        }
-        scored.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
-        let picked: Vec<Summary> = scored.into_iter().take(3).map(|(_, _, c)| c).collect();
-        top = picked.len();
-        rows.splice(0..0, picked);
-    }
+    // Ranked results are best first already (who the words name, who the mail is with, the
+    // split, then the date): no "Top results" picked again over them, which read a hundred more
+    // rows on every keystroke.
+    let rows = hit_rows(st, slice)?;
     let own = st.every_own_address()?;
     let hits = rows
         .into_iter()
@@ -994,9 +998,11 @@ pub(crate) fn search_page(
         more: snap.capped,
         next: (end < snap.hits.len()).then(|| format!("search:{}:{end}", snap.id)),
         indexing: st.search_backlog()?,
-        top,
+        top: 0,
         changed: snap.revision != revision,
         rejected: snap.rejected.clone(),
+        entities: if offset == 0 { snap.entities.clone() } else { vec![] },
+        ranked: snap.ranked,
     })
 }
 
@@ -1010,14 +1016,16 @@ pub(crate) fn preview(
     if q.at_revision.is_some_and(|r| r != revision) {
         return Err(Fault::Stale);
     }
-    let g = groups(st, q)?;
+    let now = LocalClock::now().now_ms;
+    let sc = st.list_scope(scope(q), now)?;
+    let g = groups(st, q, sc)?;
     let section = g
         .groups
         .iter()
         .find(|s| s.spec.kind == SectionKind::Stack && s.spec.id == id)
         .ok_or(Fault::Invalid)?;
     let cards = st.segment(
-        scope(q),
+        sc,
         filter(&section.facets, &g.all).as_deref(),
         None,
         0,
@@ -1026,7 +1034,6 @@ pub(crate) fn preview(
     )?;
     let owners = owners(st, &st.catalog()?.accounts)?;
     let mut addr = st.page_addresses(&cards)?;
-    let now = LocalClock::now().now_ms;
     let members = cards
         .into_iter()
         .map(|(c, f)| {

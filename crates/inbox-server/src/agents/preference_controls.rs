@@ -140,7 +140,7 @@ pub(super) fn commands() -> Vec<Spec> {
             tier: Tier::Read,
             confirm: false,
             schema: object(json!({}), &[]),
-            action: Action::Preference { key: "theme", default: json!("slate"), write: false },
+            action: Action::Preference { key: "theme", default: json!("opencode"), write: false },
         },
         Spec {
             group: "Appearance",
@@ -159,7 +159,7 @@ pub(super) fn commands() -> Vec<Spec> {
                 }),
                 &["value"],
             ),
-            action: Action::Preference { key: "theme", default: json!("slate"), write: true },
+            action: Action::Preference { key: "theme", default: json!("opencode"), write: true },
         },
         Spec {
             group: "Appearance",

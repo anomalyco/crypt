@@ -182,6 +182,22 @@ pub fn suggestions(q: &str, people: &[(String, String)], labels: &[String]) -> O
     Some((t.range, choices))
 }
 
+/// The words with an entity chosen (Enter or Tab on it, or a click): its plain words give way
+/// to `from:VALUE`, put first, and every operator stays as typed ("cyber is:unread" with
+/// "example.org" → "from:example.org is:unread "). Ends with a space, so the next word typed
+/// is a word of its own.
+pub fn scope_to(q: &str, value: &str) -> String {
+    let mut out = format!("from:{}", if value.contains(char::is_whitespace) { format!("\"{value}\"") } else { value.to_owned() });
+    for t in tokens(q) {
+        if t.op.is_some() {
+            out.push(' ');
+            out.push_str(&q[t.range.clone()]);
+        }
+    }
+    out.push(' ');
+    out
+}
+
 /// The query with choice in place of the bytes range.
 pub fn replace(q: &str, range: Range<usize>, choice: &str) -> String {
     format!("{}{}{}", &q[..range.start], choice, q[range.end..].trim_start())

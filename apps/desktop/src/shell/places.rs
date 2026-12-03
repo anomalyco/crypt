@@ -45,7 +45,8 @@ pub fn find_field(s: &App, k: &Kit) -> El {
     let mail = &s.mail;
     let i = theme::ink(k.dark);
     // With suggestions under the field, the arrows move through them and Tab or Enter takes
-    // one; otherwise Down, Tab and Enter take the keys into the results.
+    // one; else who the words name come first: Down moves into them, Tab or Enter scopes the
+    // search to one, and with none highlighted Down, Tab and Enter take the keys to the results.
     let keys = |s: &mut App, ev: &rune::KeyEvent, tx: &mut Tx| -> bool {
         use rune::Key as K;
         if crate::app::search_cycle(s, ev, tx) {
@@ -53,13 +54,22 @@ pub fn find_field(s: &App, k: &Kit) -> El {
         }
         let suggesting = s.mail.find_suggestions().is_some();
         let pick = s.mail.finder().map_or(0, |f| f.pick);
+        let picked = s.mail.find_entity_pick();
+        let named = !s.mail.find_entities().is_empty();
         let e = match ev.key {
             // One level at a time: the suggestions, then search itself.
             K::Escape if suggesting => Event::FindHush,
+            // A highlighted entity goes before the search itself, the words and results staying.
+            K::Escape if let Some(n) = picked => Event::FindEntityStep(-(n as i32) - 1),
             K::Escape => Event::FindClose,
             K::Down if suggesting => Event::FindSuggest(1),
             K::Up if suggesting => Event::FindSuggest(-1),
             K::Tab | K::Enter if suggesting => Event::FindPick(pick),
+            // Down moves through who the words name; Up takes the highlight back, and Tab or
+            // Enter scopes the search to that one.
+            K::Down if named => Event::FindEntityStep(1),
+            K::Up if picked.is_some() => Event::FindEntityStep(-1),
+            K::Tab | K::Enter if let Some(n) = picked => Event::FindEntity(n),
             // Down or Tab: the keys go into the results, where E, S, # and the rest act (with
             // no results they stay in the field; nothing reaches the mailbox behind the search).
             K::Down | K::Tab => Event::FindToResults,
@@ -382,6 +392,47 @@ pub fn find_results(s: &App, k: &Kit) -> El {
         if !q.is_empty() {
             head = head.child(divider("find-suggestions-divider"));
         }
+    }
+    // Who the words name, above the conversations: Down from the field highlights one, Enter
+    // or Tab scopes the search to it.
+    if !split && !q.is_empty() && !mail.find_entities().is_empty() {
+        let picked = mail.find_entity_pick();
+        head = head.child(row().key("people-heading").h(36.0).pl(f::text_x()).items_end().pb(6.0).child(text("People").font(ty::HEADING).color(i.muted)).role("heading").label("People"));
+        let mut people = col().key("find-people").role("listbox").label("People").w_full();
+        for (n, e) in mail.find_entities().iter().enumerate() {
+            let count = match e.conversations {
+                1 => "1 conversation".to_owned(),
+                c => format!("{} conversations", crate::mail::dir::grouped(c)),
+            };
+            let mut r = row()
+                .key(format!("entity-{n}"))
+                .role("option")
+                .label(format!("{}, {}", e.name, e.address))
+                .w_full()
+                .h(36.0)
+                // On the results' grid: the mark over their unread dots, the name on their senders.
+                .pl(f::dot_x() - f::inset() - 8.0)
+                .gap(f::dot() / 2.0 - 8.0)
+                .center_y()
+                .radius(8.0)
+                .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+                .cursor(rune::Cursor::Pointer)
+                .child(crate::parts::mark::avatar(k, &e.name, 16.0))
+                .child(text(e.name.clone()).spans(crate::parts::rows::column::ranged(k, &e.name, &e.ranges, 0)).font(ty::ROW).color(i.text).truncate().a11y_hidden())
+                .child(text(e.address.clone()).font(ty::UI).color(i.muted).truncate().shrink().a11y_hidden())
+                .child(el().grow(1.0).a11y_hidden())
+                .child(text(count).font(ty::UI).color(i.muted).pr(f::end() - f::inset()).a11y_hidden())
+                .on_press_tx(move |s: &mut App, tx: &mut Tx| s.send(Event::FindEntity(n), tx));
+            r = k.interactive(r);
+            if picked == Some(n) {
+                r = r.fill(i.selection);
+            }
+            people = people.child(col().w_full().px(f::inset()).child(r));
+        }
+        // The room the entities had while the words only grew, so the results under it hold still
+        // as typing narrows three people to one.
+        let room = f.entity_room.saturating_sub(mail.find_entities().len());
+        head = head.child(people.child(el().h(36.0 * room as f32).a11y_hidden()));
     }
     for (n, (_, why)) in mail.find_problems().into_iter().enumerate() {
         head = head.child(line(&format!("find-problem-{n}"), why, k.c.danger.fg));

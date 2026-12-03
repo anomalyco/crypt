@@ -8,7 +8,7 @@
 //! [`ink`]; memos that cache drawn parts key on [`look`] so a change redraws them (the look also
 //! carries the day and the clock's settings, so a list's dates redraw at midnight).
 //!
-//! A built-in theme ([`Theme`]: Slate, the default, and OpenCode) sets the surfaces, the greys and
+//! A built-in theme ([`Theme`]: OpenCode, the default, and Slate) sets the surfaces, the greys and
 //! its own accent's tuning for light and dark ([`tones`]); everything else is derived the same way
 //! for each. A person's theme file (`crate::themes`, docs/themes.md) extends one and sets any of the
 //! [`Ink`] tokens by name: page, sidebar and raised feed the derivation, the rest replace the
@@ -63,7 +63,7 @@ pub struct Look {
 }
 
 thread_local! {
-    static LOOK: Cell<Look> = const { Cell::new(Look { dark: false, theme: ThemeRef::built_in(Theme::Slate), accent: Accent::Blue, contrast: false, dates: (0, 0) }) };
+    static LOOK: Cell<Look> = const { Cell::new(Look { dark: false, theme: ThemeRef::built_in(Theme::OpenCode), accent: Accent::Blue, contrast: false, dates: (0, 0) }) };
 }
 
 /// Sets the look the parts draw in; the view calls it before building anything.

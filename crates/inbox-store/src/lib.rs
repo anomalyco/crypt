@@ -24,6 +24,7 @@ mod journal;
 pub mod outbox;
 pub mod people;
 pub mod search;
+pub mod intent;
 pub mod submission;
 pub mod text;
 pub mod unsubscribe;

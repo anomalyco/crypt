@@ -92,7 +92,7 @@ pub(crate) struct Wire {
     stream: Stream,
     client: Client,
     reply_items: usize,
-    _gmail_slot: Option<tokio::sync::OwnedSemaphorePermit>,
+    _slot: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 fn options(discard: bool, preview: bool) -> Options {
     let mut o = Options::default();
@@ -406,15 +406,47 @@ impl imap_next::State for Metered<'_> {
         self.client.next().map(Ok)
     }
 }
+fn code_word<'a>(code: Option<&'a Code<'_>>) -> Option<&'a [u8]> {
+    match code {
+        Some(Code::Other(c)) => c.inner().split(|b| *b == b' ').next(),
+        _ => None,
+    }
+}
 fn throttle(code: Option<&Code<'_>>, text: &str) -> bool {
-    let code = matches!(code, Some(Code::Other(c)) if c.inner().split(|b| *b == b' ').next()
-        .is_some_and(|c| c.eq_ignore_ascii_case(b"THROTTLED") || c.eq_ignore_ascii_case(b"LIMIT")));
+    let code = code_word(code)
+        .is_some_and(|c| c.eq_ignore_ascii_case(b"THROTTLED") || c.eq_ignore_ascii_case(b"LIMIT"));
     let text = text.to_ascii_lowercase();
-    code || text.contains("too many connections") || text.contains("too many simultaneous connections")
-        || text.contains("connection limit") || text.contains("rate limit") || text.contains("throttl")
+    code
+        || text.contains("too many connections")
+        || text.contains("too many simultaneous connections")
+        || text.contains("maximum number of connections")
+        || text.contains("connection limit")
+        || text.contains("rate limit")
+        || text.contains("throttl")
+        || (text.contains("exceeded") && (text.contains("connection") || text.contains("limit")))
+}
+fn unavailable(code: Option<&Code<'_>>, text: &str) -> bool {
+    let code = code_word(code).is_some_and(|c| {
+        c.eq_ignore_ascii_case(b"UNAVAILABLE")
+            || c.eq_ignore_ascii_case(b"SERVERBUG")
+            || c.eq_ignore_ascii_case(b"INUSE")
+            || c.eq_ignore_ascii_case(b"TEMPORARY")
+    });
+    let text = text.to_ascii_lowercase();
+    code
+        || text.contains("temporarily unavailable")
+        || text.contains("server unavailable")
+        || text.contains("service unavailable")
+        || text.contains("try again later")
+        || text.contains("server busy")
+        || text.contains("system error")
+        || text.contains("internal server error")
 }
 fn slow_down() -> Error {
     Error::Provider(inbox_source::ProviderFailure::local(inbox_source::FailureKind::RateLimited, "rateLimited"))
+}
+fn server_unavailable() -> Error {
+    Error::Provider(inbox_source::ProviderFailure::local(inbox_source::FailureKind::Unavailable, "serverUnavailable"))
 }
 
 const SEARCH_DOMAIN: &str = "client at IMAP SEARCH Message-ID";
@@ -473,30 +505,87 @@ fn esearch_uids(raw: &[u8]) -> Option<Data<'static>> {
 }
 
 impl Wire {
-    async fn welcome(&mut self) -> Result<()> {
+    fn caps_from_code(code: Option<&Code<'_>>) -> Option<Vec<String>> {
+        match code {
+            Some(Code::Capability(v)) => Some(
+                v.as_ref()
+                    .iter()
+                    .map(|x| x.to_string().to_ascii_uppercase())
+                    .collect(),
+            ),
+            _ => None,
+        }
+    }
+    fn caps_from_reply(reply: &Reply) -> Option<Vec<String>> {
+        reply
+            .codes
+            .iter()
+            .find_map(|c| Self::caps_from_code(Some(c)))
+            .or_else(|| {
+                reply.data.iter().find_map(|d| match d {
+                    Data::Capability(v) => Some(
+                        v.as_ref()
+                            .iter()
+                            .map(|x| x.to_string().to_ascii_uppercase())
+                            .collect(),
+                    ),
+                    _ => None,
+                })
+            })
+    }
+    async fn welcome(&mut self) -> Result<Option<Vec<String>>> {
         match self
             .stream
             .next(&mut self.client)
             .await
             .map_err(transport)?
         {
-            Event::GreetingReceived { greeting } if greeting.kind == GreetingKind::Ok => Ok(()),
-            Event::GreetingReceived { greeting } if crate::INVENTORY_READ.try_with(|_| ()).is_ok()
-                && throttle(greeting.code.as_ref(), greeting.text.inner()) => Err(slow_down()),
+            Event::GreetingReceived { greeting } if greeting.kind == GreetingKind::Ok => {
+                Ok(Self::caps_from_code(greeting.code.as_ref()))
+            }
+            Event::GreetingReceived { greeting } => {
+                if throttle(greeting.code.as_ref(), greeting.text.inner()) {
+                    Err(slow_down())
+                } else if greeting.kind == GreetingKind::Bye
+                    || unavailable(greeting.code.as_ref(), greeting.text.inner())
+                {
+                    Err(server_unavailable())
+                } else {
+                    Err(Error::Protocol)
+                }
+            }
             _ => Err(Error::Protocol),
         }
     }
     pub async fn connect(c: &Config, password: &str, preview: bool) -> Result<(Self, Vec<String>)> {
-        // Gmail permits 15 simultaneous IMAP connections per account. Bound the whole
-        // client's use of its two documented hosts (inventory, IDLE, previews and writes).
-        static SLOTS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
-            std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(6)));
-        let slot = if ["imap.gmail.com", "imap.googlemail.com"].iter().any(|h| c.host.trim_end_matches('.').eq_ignore_ascii_case(h)) {
-            Some(timeout(Duration::from_secs(15), SLOTS.clone().acquire_owned()).await.map_err(|_| slow_down())?.map_err(|_| Error::Offline)?)
-        } else { None };
+        // Bound concurrent IMAP connections per (host, user) so IDLE, periodic sync, previews,
+        // hydration and writes cannot pile onto a server's connection cap (e.g. iCloud, Dovecot,
+        // Gmail). Gmail permits 15 simultaneous IMAP connections; general IMAP servers often cap
+        // closer to 10 across all devices, so keep one Crypt instance at most 4 per account.
+        type SlotMap = std::collections::HashMap<(String, String), Arc<tokio::sync::Semaphore>>;
+        static SLOTS: std::sync::LazyLock<std::sync::Mutex<SlotMap>> =
+            std::sync::LazyLock::new(|| std::sync::Mutex::new(SlotMap::new()));
+        let host = c.host.trim_end_matches('.').to_ascii_lowercase();
+        let gmail = host == "imap.gmail.com" || host == "imap.googlemail.com";
+        let key = (host, c.user.to_ascii_lowercase());
+        let sem = {
+            let mut map = SLOTS.lock().unwrap_or_else(|p| p.into_inner());
+            map.entry(key)
+                .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(if gmail { 6 } else { 4 })))
+                .clone()
+        };
+        let slot = Some(
+            timeout(Duration::from_secs(15), sem.acquire_owned())
+                .await
+                .map_err(|_| slow_down())?
+                .map_err(|_| Error::Offline)?,
+        );
         let connected = std::sync::atomic::AtomicBool::new(false);
         match timeout(Duration::from_secs(15), Self::open(c, password, preview, &connected)).await {
-            Ok(result) => result.map(|(mut w,caps)| { w._gmail_slot = slot; (w,caps) }),
+            Ok(result) => result.map(|(mut w, caps)| {
+                w._slot = slot;
+                (w, caps)
+            }),
             // The server took the connection, then said nothing (no greeting, TLS or reply):
             // not "offline", and worth saying apart.
             Err(_) if connected.load(std::sync::atomic::Ordering::Relaxed) => {
@@ -522,12 +611,15 @@ impl Wire {
         if upgrade {
             let mut clear = Wire {
                 stream: Stream::insecure(tcp),
-                _gmail_slot: None,
-            reply_items: if preview { 128 } else { 100_000 },
+                _slot: None,
+                reply_items: if preview { 128 } else { 100_000 },
                 client: Client::new(options(false, preview)),
             };
-            clear.welcome().await?;
-            if !clear.capabilities().await?.iter().any(|x| x == "STARTTLS") {
+            let clear_caps = match clear.welcome().await? {
+                Some(caps) => caps,
+                None => clear.capabilities().await?,
+            };
+            if !clear_caps.iter().any(|x| x == "STARTTLS") {
                 return Err(Error::Tls);
             }
             clear.command(CommandBody::StartTLS).await?;
@@ -572,32 +664,41 @@ impl Wire {
         secure.get_mut().1.set_buffer_limit(None);
         let mut w = Wire {
             stream: Stream::tls(secure.into()),
-            _gmail_slot: None,
+            _slot: None,
             reply_items: if preview { 128 } else { 100_000 },
             client: Client::new(options(upgrade, preview)),
         };
-        if !upgrade {
-            w.welcome().await?;
-        }
+        let pre_caps = if !upgrade {
+            w.welcome().await?
+        } else {
+            None
+        };
         // Round 12: an OAuth account (Microsoft) signs in with its access token, SASL XOAUTH2.
         if c.xoauth2 {
             w.xoauth2(&c.user, password).await?;
             let caps = w.capabilities().await?;
             return Ok((w, caps));
         }
-        if w.capabilities().await?.iter().any(|x| x == "LOGINDISABLED") {
+        let pre_caps = match pre_caps {
+            Some(caps) => caps,
+            None => w.capabilities().await?,
+        };
+        if pre_caps.iter().any(|x| x == "LOGINDISABLED") {
             return Err(Error::Authorization);
         }
         let login = CommandBody::login(c.user.clone(), password.to_owned())
             .map_err(|_| Error::Authorization)?;
-        w.command(login).await.map_err(|e| {
+        let login_reply = w.command(login).await.map_err(|e| {
             if matches!(e, Error::Refused) {
                 Error::Authorization
             } else {
                 e
             }
         })?;
-        let caps = w.capabilities().await?;
+        let caps = match Self::caps_from_reply(&login_reply) {
+            Some(caps) => caps,
+            None => w.capabilities().await?,
+        };
         Ok((w, caps))
     }
     /// AUTHENTICATE XOAUTH2 with the initial response (RFC 4959 SASL-IR; Exchange Online and
@@ -615,6 +716,10 @@ impl Wire {
                     Event::AuthenticateStatusReceived { status: Status::Tagged(t), .. } => {
                         return if t.body.kind == StatusKind::Ok {
                             Ok(())
+                        } else if t.body.kind == StatusKind::No && throttle(t.body.code.as_ref(), t.body.text.inner()) {
+                            Err(slow_down())
+                        } else if t.body.kind == StatusKind::No && unavailable(t.body.code.as_ref(), t.body.text.inner()) {
+                            Err(server_unavailable())
                         } else {
                             Err(Error::Provider(inbox_source::ProviderFailure::local(inbox_source::FailureKind::Permission, "msImapRefused")))
                         };
@@ -772,8 +877,26 @@ impl Wire {
     pub async fn search_uids(&mut self, q: &str) -> Result<Vec<u32>> {
         self.query(q).await?.uids()
     }
+    /// Best-effort graceful LOGOUT so the server releases this session slot immediately instead
+    /// of keeping an abruptly dropped socket counted against per-user connection limits.
+    pub(super) async fn logout(&mut self) {
+        let Ok(cmd) = Command::new("Z", CommandBody::Logout) else { return };
+        self.client.enqueue_command(cmd);
+        let _done = timeout(Duration::from_secs(2), async {
+            loop {
+                match self.stream.next(&mut self.client).await {
+                    Ok(Event::StatusReceived { status: Status::Tagged(t) }) if t.tag.inner() == "Z" => break,
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+        })
+        .await;
+    }
     /// IDLE in the selected mailbox until the server reports a change or `max` passes, then
-    /// DONE. True when something changed (new mail, a removal, flags).
+    /// DONE. True when something changed (new mail, a removal, flags). Untagged keepalives
+    /// (e.g. `* OK Still here`) stay in IDLE; `* BYE` exits immediately so the caller drops
+    /// the dead socket instead of writing DONE to it.
     pub(super) async fn idle(&mut self, max: Duration) -> Result<bool> {
         let cmd = Command::new("I", CommandBody::Idle).map_err(|_| Error::Protocol)?;
         self.client.enqueue_command(cmd);
@@ -783,6 +906,13 @@ impl Wire {
                 match self.stream.next(&mut self.client).await.map_err(transport)? {
                     Event::IdleAccepted { .. } => return Ok(()),
                     Event::IdleRejected { .. } => return Err(Error::Unsupported),
+                    Event::StatusReceived { status: Status::Bye(b) } => {
+                        return Err(if throttle(b.code.as_ref(), b.text.inner()) {
+                            slow_down()
+                        } else {
+                            Error::Offline
+                        });
+                    }
                     Event::DataReceived { .. } => changed = true,
                     _ => {}
                 }
@@ -790,14 +920,27 @@ impl Wire {
         })
         .await
         .map_err(|_| Error::Offline)??;
-        if !changed {
+        let deadline = tokio::time::Instant::now() + max;
+        while !changed {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                break;
+            }
             // The stream is cancellation safe: a timeout leaves it ready for DONE.
-            if let Ok(ev) = timeout(max, self.stream.next(&mut self.client)).await {
-                match ev.map_err(transport)? {
+            match timeout(rem, self.stream.next(&mut self.client)).await {
+                Err(_) => break,
+                Ok(ev) => match ev.map_err(transport)? {
                     Event::DataReceived { .. } => changed = true,
-                    Event::StatusReceived { status: Status::Untagged(_) } => {}
+                    Event::StatusReceived { status: Status::Bye(b) } => {
+                        return Err(if throttle(b.code.as_ref(), b.text.inner()) {
+                            slow_down()
+                        } else {
+                            Error::Offline
+                        });
+                    }
+                    Event::StatusReceived { status: Status::Untagged(_) } | Event::CommandSent { .. } => {}
                     _ => {}
-                }
+                },
             }
         }
         self.client.set_idle_done();
@@ -805,6 +948,15 @@ impl Wire {
             loop {
                 match self.stream.next(&mut self.client).await.map_err(transport)? {
                     Event::StatusReceived { status: Status::Tagged(t) } if t.tag.inner() == "I" => return Ok(()),
+                    Event::StatusReceived { status: Status::Bye(b) } => {
+                        return if changed {
+                            Ok(())
+                        } else if throttle(b.code.as_ref(), b.text.inner()) {
+                            Err(slow_down())
+                        } else {
+                            Err(Error::Offline)
+                        };
+                    }
                     Event::DataReceived { .. } => changed = true,
                     _ => {}
                 }
@@ -940,11 +1092,21 @@ impl Wire {
                     Err(e) => return Err(transport(e)),
                 };
                 match ev {
-                    Event::StatusReceived { status: Status::Bye(_) } if sync.is_some() => return Err(slow_down()),
-                    Event::StatusReceived { status: Status::Tagged(t) } if sync.is_some() && t.body.kind == StatusKind::No
+                    Event::StatusReceived { status: Status::Bye(b) } => {
+                        return Err(if sync.is_some() || throttle(b.code.as_ref(), b.text.inner()) {
+                            slow_down()
+                        } else {
+                            Error::Offline
+                        });
+                    }
+                    Event::StatusReceived { status: Status::Tagged(t) } if t.body.kind == StatusKind::No
                         && throttle(t.body.code.as_ref(), t.body.text.inner()) => return Err(slow_down()),
-                    Event::StatusReceived { status: Status::Untagged(b) } if sync.is_some() && b.kind == StatusKind::No
+                    Event::StatusReceived { status: Status::Tagged(t) } if t.body.kind == StatusKind::No
+                        && unavailable(t.body.code.as_ref(), t.body.text.inner()) => return Err(server_unavailable()),
+                    Event::StatusReceived { status: Status::Untagged(b) } if b.kind == StatusKind::No
                         && throttle(b.code.as_ref(), b.text.inner()) => return Err(slow_down()),
+                    Event::StatusReceived { status: Status::Untagged(b) } if b.kind == StatusKind::No
+                        && unavailable(b.code.as_ref(), b.text.inner()) => return Err(server_unavailable()),
                     Event::DataReceived { data: Data::Search(ids, _) } if search => {
                         search_lines += 1;
                         if search_lines > self.reply_items { return Err(Error::Limit) }
@@ -1012,5 +1174,37 @@ mod gmail_tests {
         assert!(!m.unread && m.starred);
         assert!(gmail_fetch(b"* 1 FETCH (UID 7 X-GM-MSGID 1 FLAGS ())\r\n").is_none());
         assert_eq!(gmail_labels(b"()"), Some(vec![]));
+    }
+
+    #[test]
+    fn classifies_throttle_and_unavailable_separately_from_auth_refusal() {
+        let decode_code = |line: &[u8]| -> (Option<Code<'static>>, String) {
+            let Ok((tail, imap_next::imap_types::response::Response::Status(Status::Tagged(t)))) =
+                imap_codec::ResponseCodec::new().decode(line)
+            else {
+                panic!("expected tagged status");
+            };
+            assert!(tail.is_empty());
+            (t.body.code.map(IntoStatic::into_static), t.body.text.inner().to_owned())
+        };
+        let (c, t) = decode_code(b"G NO [LIMIT] Busy\r\n");
+        assert!(throttle(c.as_ref(), &t));
+        let (c, t) = decode_code(b"G NO [THROTTLED] Slow down\r\n");
+        assert!(throttle(c.as_ref(), &t));
+        let (c, t) = decode_code(b"G NO Maximum number of connections from user+IP exceeded\r\n");
+        assert!(throttle(c.as_ref(), &t));
+        let (c, t) = decode_code(b"G NO Too many simultaneous connections\r\n");
+        assert!(throttle(c.as_ref(), &t));
+        let (c, t) = decode_code(b"G NO [AUTHENTICATIONFAILED] Invalid credentials\r\n");
+        assert!(!throttle(c.as_ref(), &t) && !unavailable(c.as_ref(), &t));
+
+        let (c, t) = decode_code(b"G NO [UNAVAILABLE] Temporary failure\r\n");
+        assert!(unavailable(c.as_ref(), &t));
+        let (c, t) = decode_code(b"G NO [SERVERBUG] Backend error\r\n");
+        assert!(unavailable(c.as_ref(), &t));
+        let (c, t) = decode_code(b"G NO [INUSE] Mailbox busy\r\n");
+        assert!(unavailable(c.as_ref(), &t));
+        let (c, t) = decode_code(b"G NO Server temporarily unavailable, please try again later\r\n");
+        assert!(unavailable(c.as_ref(), &t));
     }
 }

@@ -13,6 +13,16 @@ pub enum MailScope {
     Mailbox(MailboxId),
 }
 
+impl MailScope {
+    pub fn mailbox_id(&self) -> &str {
+        match self {
+            Self::Inboxes => "@inboxes",
+            Self::Starred => "@starred",
+            Self::Mailbox(id) => id.as_str(),
+        }
+    }
+}
+
 /// Accounts and mailboxes by id, built once from the data.
 #[derive(Clone, Debug)]
 pub struct Directory {

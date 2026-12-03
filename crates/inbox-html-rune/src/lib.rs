@@ -168,8 +168,11 @@ impl TileState {
 
     fn pixels_for_tile(&mut self, idx: usize) -> Pixels {
         // Built though far outside the window (a long conversation's other messages, mounted
-        // wherever they sit): what's painted shows, nothing new is painted, and it doesn't count
-        // as drawn, so its tiles can go (Html keeps a long conversation's tiles where the reader is).
+        // wherever they sit): what's painted shows, it isn't painted again, and it doesn't count
+        // as drawn, so its tiles can go (Html keeps a long conversation's tiles where the reader
+        // is). A tile with nothing painted yet is painted wherever it is built: a scroll re-runs
+        // no view (the layout handler is `live_only`), so this build is its one chance to be
+        // painted before it comes into view.
         let far = self.window_y.is_some_and(|top| {
             let y = top + idx as f32 * TILE_HEIGHT_PT;
             y > OFF_SCREEN_BELOW || y + TILE_HEIGHT_PT < -OFF_SCREEN_ABOVE
@@ -179,8 +182,8 @@ impl TileState {
         }
         // A layout on its way: the old pictures show (cut at the column's edge) and nothing is
         // painted, which would wait behind it and be at the old geometry. Released: nothing to
-        // paint from (it's prepared again before it's near).
-        if far || self.doc.relayout_pending() || self.doc.released() {
+        // paint from (it's prepared again before it's near); far: what it painted shows.
+        if self.doc.relayout_pending() || self.doc.released() || (far && self.tiles.contains_key(&idx)) {
             return self.tiles.get(&idx).map_or_else(Pixels::new, |t| t.pixels.clone());
         }
         self.tick = self.tick.wrapping_add(1);

@@ -553,7 +553,8 @@ The "before" column is measured at 300 and scaled (the look-alike paces like Goo
 
 ### Search and completion
 
-- `SearchPage.top`: the first page's first `top` hits (at most 3) are top results: an exact subject, an exact sender, mail from the three people written to most, among the 100 newest matches. Show them as such; the date-ordered hits after them list them again in their place.
+- `SearchPage.ranked`: words worth ranking (not filters alone, not one or two letters, not the person's own name) come best first, `top` 0: each conversation by who it is with (written to, written back, how often and lately: `intent::Cache`), its split (Important, then Feed, then the rest, promotions last), where the words matched (a sender they name, the subject, the text) and how recent it is. The words also match their other forms ("invoices" for "invoice") and, when a word is rare in the index, its near spellings. Otherwise newest first, `ranked` false. Nothing is stored for it: the people index is derived in the reader's memory.
+- `SearchPage.entities`: up to three people and organisations the plain words name (by name, address or domain: a word's start, inside a word, or a letter or two off), the people written to above those who only send in bulk, an organisation standing for its people; first page only, none with from: or to:. `from:` and `EntityHit.address` scopes the search to one.
 - People completion offers people who only ever wrote in, below the people written to; only header evidence (List-Id, List-Unsubscribe, Precedence, Feedback-ID), Gmail's Promotions or a role mailbox leaves someone out. An address matches on a prefix of any part between dots, @, + or - ("smith" finds jo.smith@; "mith" doesn't: letters from the middle of a part are left out on purpose, they match too much).
 - To, Cc, Bcc and Reply-To fold at 78 octets between addresses.
 
@@ -1196,7 +1197,7 @@ The person answers Accepted, Maybe or Declined, and that goes back to the organi
   with TRASH (or SPAM) and INBOX both lists in Trash (or Spam) only, as in Gmail.
 - **Search.** `Matches.addresses` never holds one of the person's own addresses; who wrote in the
   conversation comes first (`AddressMatch.sender`), then who it went to. A query of only the
-  person's own names or addresses lists newest first, with no top results.
+  person's own names or addresses lists newest first, unranked, with no entities.
 - **Drafts.** A provider draft doesn't date, name, count in or move its conversation (the feed says
   `Changed`, not `Moved`); its place in Drafts is its own date. A sent reply moves it, as before.
 

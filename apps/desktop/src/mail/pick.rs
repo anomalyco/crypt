@@ -109,6 +109,11 @@ impl Mail {
         self.pick_all
     }
 
+    /// Exceptions to the entire-mailbox selection, including rows no longer on screen.
+    pub fn pick_exceptions(&self) -> &[Key] {
+        &self.pick_except
+    }
+
     /// The conversations the cursor moves over (search's results while searching).
     pub(super) fn thread_keys(&self) -> Vec<Key> {
         self.cursor_items()

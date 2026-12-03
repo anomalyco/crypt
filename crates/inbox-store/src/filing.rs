@@ -232,11 +232,11 @@ fn owners(tx: &Transaction<'_>) -> Result<HashMap<String, BTreeSet<String>>> {
     }
     Ok(out)
 }
-/// File every dirty provider conversation again. Runs inside the publishing transaction.
+/// File recent dirty provider conversations newest first, inside the publishing transaction.
 pub(crate) fn file_dirty(tx: &Transaction<'_>) -> Result<()> {
     let keys = tx
-        .prepare("SELECT k.a,k.id,c.category,c.title FROM projection_dirty k JOIN conversations c ON (c.a,c.id)=(k.a,k.id) JOIN accounts ac ON ac.id=k.a WHERE ac.kind IN ('google','imap')")?
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))?
+        .prepare("SELECT k.a,k.id,c.category,c.title FROM projection_dirty k CROSS JOIN conversations c ON (c.a,c.id)=(k.a,k.id) JOIN accounts ac ON ac.id=k.a WHERE ac.kind IN ('google','imap') AND c.last_ms>=?1 ORDER BY c.last_ms DESC,k.a,k.id")?
+        .query_map([crate::projection::inbox_cutoff(inbox_api::LocalClock::now().now_ms)], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     if keys.is_empty() {
         return Ok(());

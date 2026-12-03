@@ -931,6 +931,10 @@ pub trait Source: Send + Sync {
     fn next_hint(&self, _: HintRequest) -> Call<'_, ChangeHint> {
         Box::pin(async { Err(SourceError::Unsupported) })
     }
+    /// Best-effort graceful disconnect (e.g. IMAP LOGOUT) before dropping a session.
+    fn close(&self) -> Call<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// The observed base, never the optimistic membership overlay.

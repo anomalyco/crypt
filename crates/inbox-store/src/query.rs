@@ -47,12 +47,13 @@ impl Store {
             [],
             |r| r.get(0),
         )?;
+        let sc = self.list_scope(scope, inbox_api::LocalClock::now().now_ms)?;
         let mut q = if indexed {
-            self.db.prepare("SELECT c.a,c.id,c.last_ms,c.title FROM scope_slot x JOIN conversations c ON (c.a,c.id)=(x.a,x.id) WHERE x.scope=?1 AND c.a IN(SELECT id FROM accounts WHERE kind!='synthetic') AND (?2 IS NULL OR c.last_ms<?2 OR (c.last_ms=?2 AND (c.a,c.id)>(?3,?4))) ORDER BY c.last_ms DESC,c.a,c.id LIMIT ?5")?
+            self.db.prepare("SELECT c.a,c.id,c.last_ms,c.title FROM scope_slot x JOIN conversations c ON (c.a,c.id)=(x.a,x.id) WHERE x.scope=?1 AND x.date>=?6 AND c.last_ms>=?6 AND c.a IN(SELECT id FROM accounts WHERE kind!='synthetic') AND (?2 IS NULL OR c.last_ms<?2 OR (c.last_ms=?2 AND (c.a,c.id)>(?3,?4))) ORDER BY c.last_ms DESC,c.a,c.id LIMIT ?5")?
         } else {
             self.db.prepare("SELECT DISTINCT c.a,c.id,c.last_ms,c.title FROM collections b
             JOIN entries e ON e.a=b.a JOIN conversations c ON (c.a,c.id)=(e.a,e.conversation)
-            WHERE b.id=?1 AND (c.a IN (SELECT id FROM accounts WHERE kind!='synthetic') OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic')) AND (
+            WHERE b.id=?1 AND c.last_ms>=?6 AND (c.a IN (SELECT id FROM accounts WHERE kind!='synthetic') OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic')) AND (
               (b.role='all' AND (SELECT filing FROM accounts WHERE id=b.a)='labels' AND NOT EXISTS(SELECT 1 FROM effective m JOIN collections t ON (t.a,t.id)=(m.a,m.box)
                 WHERE (m.a,m.entry)=(e.a,e.id) AND t.role='trash'))
               OR EXISTS(SELECT 1 FROM effective m WHERE (m.a,m.entry,m.box)=(e.a,e.id,b.id)))
@@ -65,7 +66,8 @@ impl Store {
                 after.map(|r| r.last_ms),
                 after.map(|r| &r.account),
                 after.map(|r| &r.id),
-                limit.min(100)
+                limit.min(100),
+                sc.since
             ],
             row,
         )?

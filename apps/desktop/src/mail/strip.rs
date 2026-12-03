@@ -32,8 +32,6 @@ impl Mail {
             _ => None,
         };
         let on_pin = pins.iter().any(|b| Some(b.id.as_str()) == here);
-        // While an account's first download is under way counts are still climbing: none.
-        let counts = !self.dir.unsettled(&self.route.scope);
         let mut out: Vec<Tabbed> = if self.splits_here() {
             let splits = self.splits();
             if splits.is_empty() {
@@ -51,7 +49,7 @@ impl Mail {
                 }
             } else {
                 let marked = self.marked_tab();
-                splits.into_iter().map(|s| Tabbed { key: format!("split-{}", s.id), name: s.name.to_owned(), active: Some(s.id) == marked, unread: if counts { s.count.unread } else { 0 }, event: Event::SetTab(s.id) }).collect()
+                splits.into_iter().map(|s| Tabbed { key: format!("split-{}", s.id), name: s.name.to_owned(), active: Some(s.id) == marked, unread: s.count.unread, event: Event::SetTab(s.id) }).collect()
             }
         } else if on_pin {
             // The Feed is named where it holds something, and from a label that's unknown.
@@ -59,7 +57,7 @@ impl Mail {
         } else {
             return Vec::new();
         };
-        self.own_tabs(&mut out, counts && self.splits_here());
+        self.own_tabs(&mut out, self.splits_here());
         for b in pins {
             let scope = MailScope::Mailbox(m::MailboxId::new(b.id.clone()));
             let name = if b.leaf.trim().is_empty() { b.name.clone() } else { b.leaf.clone() };

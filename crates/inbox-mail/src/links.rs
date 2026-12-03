@@ -42,20 +42,145 @@ fn email_at(s: &str, at: usize) -> Option<Range<usize>> {
     (a < at && domain.contains('.') && !domain.starts_with('.')).then_some(a..z)
 }
 
-/// Finds the links in plain text: "[label](https://…)" and "[label][1]" from an HTML
-/// converter (shown as their label), bare web addresses, and email addresses ("name@x.com
-/// (mailto:name@x.com)" loses the repeat).
+/// Strips trailing spaces/tabs or a single line break (never a blank line) from the end of `text`,
+/// returning the byte index where the label before `<url>` ends, if any.
+fn angle_label_range(text: &str, links: &[(Range<usize>, String)]) -> Option<(Range<usize>, usize)> {
+    let trimmed_same = text.trim_end_matches([' ', '\t']);
+    let sep_start = if let Some(before_nl) = trimmed_same.strip_suffix('\n') {
+        let before_nl = before_nl.trim_end_matches([' ', '\t']);
+        // Never cross a paragraph break (blank line).
+        if before_nl.is_empty() || before_nl.ends_with('\n') {
+            return None;
+        }
+        before_nl.len()
+    } else if trimmed_same.len() < text.len() {
+        trimmed_same.len()
+    } else {
+        return None;
+    };
+
+    let line_start = text[..sep_start].rfind('\n').map_or(0, |p| p + 1);
+    let prev_link_end = links.last().map_or(0, |(r, _)| r.end);
+    let mut start = line_start.max(prev_link_end);
+
+    // Stop after clause/sentence boundaries within the same line.
+    let slice = &text[start..sep_start];
+    for delim in [". ", "! ", "? ", ": ", "; ", "• ", "· ", "| ", "— ", "– ", " - ", " (", " ["] {
+        if let Some(pos) = slice.rfind(delim) {
+            start = start.max(line_start.max(prev_link_end) + pos + delim.len());
+        }
+    }
+    // Trim leading spaces and conjunctions left right after a previous link on the same line.
+    while start < sep_start && matches!(text.as_bytes()[start], b' ' | b'\t' | b',' | b';' | b'(' | b'[') {
+        start += 1;
+    }
+    if prev_link_end > line_start && start >= prev_link_end {
+        for conj in ["and ", "or ", "& "] {
+            if text[start..sep_start].to_ascii_lowercase().starts_with(conj) {
+                start += conj.len();
+                while start < sep_start && matches!(text.as_bytes()[start], b' ' | b'\t') {
+                    start += 1;
+                }
+            }
+        }
+    }
+
+    let cand = text[start..sep_start].trim_end_matches([' ', '\t']);
+    let end = start + cand.len();
+    if cand.is_empty() || !cand.chars().any(char::is_alphanumeric) {
+        return None;
+    }
+    if cand.chars().count() > 100 || cand.split_whitespace().count() > 14 {
+        return None;
+    }
+    if cand.contains("://") || cand.contains("www.") {
+        return None;
+    }
+    if cand.ends_with([':', '.', '!', '?', ',', ';', '(', '[', '—', '–', '-', '|', '•', '·']) {
+        return None;
+    }
+    let words: Vec<&str> = cand.split_whitespace().collect();
+    if words.len() >= 3 {
+        let last = words.last().unwrap_or(&"").trim_matches(|c: char| !c.is_alphanumeric()).to_ascii_lowercase();
+        if matches!(
+            last.as_str(),
+            "at" | "to" | "on" | "in" | "from" | "via" | "see" | "visit" | "check" | "open" | "is" | "are" | "was" | "of" | "for" | "with" | "or" | "and" | "by"
+        ) {
+            return None;
+        }
+    }
+    Some((start..end, end))
+}
+
+/// A Gmail/Outlook phone echo like `<(202)%20555-0147>` or `<tel:...>` right after a phone number.
+fn phone_echo(inside: &str, text: &str) -> bool {
+    let tel = inside.starts_with("tel:") && inside.len() > 4;
+    let encoded_phone = inside.contains("%20")
+        && inside.chars().any(|c| c.is_ascii_digit())
+        && inside.chars().all(|c| c.is_ascii_digit() || "()+-%. ".contains(c));
+    (tel || encoded_phone) && text.trim_end_matches([' ', '\t']).ends_with(|c: char| c.is_ascii_digit())
+}
+
+/// Finds the links in plain text: `Text <https://…>` (shown as its label, URL hidden), bare
+/// `<https://…>` (shown without angle brackets), bare web addresses, and email addresses
+/// (`addr <mailto:addr>` loses the repeat).
 pub fn linkify(s: &str, refs: &[(String, String)]) -> Linked {
     let mut text = String::with_capacity(s.len());
     let mut links = Vec::new();
     let mut i = 0;
     let b = s.as_bytes();
+    let _ = refs;
     while i < s.len() {
         let rest = &s[i..];
-        // Only what can't change the text if it's wrong: bare addresses (an angle-bracketed one
-        // keeps its brackets as written). "[label](url)" and "[1]" references stay as the sender
-        // wrote them; their URLs are links where they stand.
-        let _ = refs;
+        if b[i] == b'<'
+            && let Some(close) = rest[1..].find('>').map(|p| p + 1)
+            && !rest[1..close].contains(['\n', '\r', '<'])
+        {
+            let inside = rest[1..close].trim();
+            if (inside.starts_with("https://") || inside.starts_with("http://"))
+                && inside.len() > 8
+                && !inside.chars().any(char::is_whitespace)
+            {
+                if let Some((label, trunc_to)) = angle_label_range(&text, &links) {
+                    text.truncate(trunc_to);
+                    links.push((label, inside.to_owned()));
+                } else {
+                    let at = text.len();
+                    text.push_str(inside);
+                    links.push((at..text.len(), inside.to_owned()));
+                }
+                i += close + 1;
+                continue;
+            }
+            if let Some(addr) = inside.strip_prefix("mailto:")
+                && addr.contains('@')
+                && !addr.chars().any(char::is_whitespace)
+            {
+                let trimmed = text.trim_end_matches([' ', '\t', '\n']);
+                if trimmed.len() >= addr.len()
+                    && trimmed.is_char_boundary(trimmed.len() - addr.len())
+                    && trimmed[trimmed.len() - addr.len()..].eq_ignore_ascii_case(addr)
+                {
+                    // Duplicate `name@example.com <mailto:name@example.com>`: drop the repeat.
+                    text.truncate(trimmed.len());
+                } else if let Some((label, trunc_to)) = angle_label_range(&text, &links) {
+                    text.truncate(trunc_to);
+                    links.push((label, inside.to_owned()));
+                } else {
+                    let at = text.len();
+                    text.push_str(addr);
+                    links.push((at..text.len(), inside.to_owned()));
+                }
+                i += close + 1;
+                continue;
+            }
+            if phone_echo(inside, &text) {
+                let trunc_to = text.trim_end_matches([' ', '\t']).len();
+                text.truncate(trunc_to);
+                i += close + 1;
+                continue;
+            }
+        }
         if (rest.starts_with("https://") || rest.starts_with("http://") || rest.starts_with("www.")) && (i == 0 || !b[i - 1].is_ascii_alphanumeric()) {
             let end = url_end(rest);
             if end > 8 {

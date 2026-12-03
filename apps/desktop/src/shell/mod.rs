@@ -73,6 +73,8 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     // window's band is one row with them in its middle.
     let (head, top) = zen::head(height);
     theme::frame::set_body(height - head);
+    // Where a first click into the window, which only brings it forward, may still drag it.
+    inbox_mac::set_first_click_strip(head * zoom);
     // Windows caption buttons keep their 46 × 32 window points, independent of text zoom.
     if !cfg!(windows) {
         let strip = if top < 20.0 { head } else { theme::LIGHTS } * zoom;

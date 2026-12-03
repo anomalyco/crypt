@@ -133,7 +133,7 @@ pub fn command(req: &Req) -> Command {
         Req::Receipt { op } => Command::MailReceipt(op),
         Req::Summary { op, parts: false } => Command::MailSummary(op),
         Req::Summary { op, parts: true } => Command::BulkParts(op),
-        Req::SearchMail { text, scope, after } => Command::SearchMail { text, scope, limit: crate::mail::FIND_PAGE, after },
+        Req::SearchMail { text, scope, after } => Command::SearchMail { limit: if after.is_none() { crate::mail::FIND_FIRST } else { crate::mail::FIND_PAGE }, text, scope, after },
         Req::Person { address, to } => Command::SearchMail { text: if to { format!("to:{address}") } else { crate::mail::person::from_query(&address) }, scope: "@live".into(), limit: 16, after: None },
         Req::DraftRows { account } => Command::DraftRows { account, limit: 300 },
         Req::CloseReader => Command::CloseReader,
@@ -161,7 +161,7 @@ pub fn command(req: &Req) -> Command {
         Req::AllowImages { sender, account } => Command::AllowImages { sender, account, added_ms: None },
         Req::ForbidImages { sender } => Command::ForbidImages(sender),
         Req::Know(k) => Command::Know(k),
-        Req::SplitCount { text, scope, .. } => Command::SearchMail { text, scope, limit: 1, after: None },
+        Req::SplitCount { text, scope, .. } => Command::SearchMail { text, scope: format!("{}{scope}", inbox_api::SPLIT_SCOPE), limit: 1, after: None },
         Req::Files(a) => match a.source {
             crate::mail::browse::Source::Search { text, scope } => Command::Files { text, scope, conversation: None, after: a.after, limit: a.limit },
             crate::mail::browse::Source::Conversation(key) => Command::Files { text: String::new(), scope: String::new(), conversation: Some(key), after: a.after, limit: a.limit },

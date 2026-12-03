@@ -291,6 +291,7 @@ impl Worker {
                 }
             }
             if path == NetworkPath::Offline {
+                self.stop_idlers(Some(&a));
                 if let Some(h) = self.heads.remove(&a) {
                     h.abort.abort();
                     for id in h.wait {
@@ -307,17 +308,19 @@ impl Worker {
                     self.store.interrupt_writes(&a)?;
                     self.sync_end(&a, Err(Fault::Offline));
                 }
-            } else if self.auto
-                && let Some(w) = self.accounts.get_mut(&a)
-                && matches!(
-                    w.state,
-                    SyncState::Retry {
-                        cause: Fault::Offline,
-                        ..
+            } else {
+                if back {
+                    self.stop_idlers(Some(&a));
+                }
+                if self.auto
+                    && let Some(w) = self.accounts.get_mut(&a)
+                    && matches!(&w.state, SyncState::Retry { cause, .. } if cause.unavailable())
+                {
+                    if back {
+                        w.attempt = 0;
                     }
-                )
-            {
-                w.due = Instant::now();
+                    w.due = Instant::now();
+                }
             }
             if path != NetworkPath::Offline
                 && let Some(k) = self.opened.clone().filter(|k| k.account == a)
@@ -557,6 +560,7 @@ impl Worker {
                         let imap = connect(c, dir, fixture, vec![], true).await?;
                         let items: Vec<(String, String)> = batch.iter().map(|(_, m, part)| (m.clone(), part.clone())).collect();
                         let read = imap.snippets(&items).await;
+                        imap.logout().await;
                         pace.charge(items.len() * 4096);
                         Ok(batch.into_iter().zip(read).map(|((key, m, _), r)| (key, m, r.map_err(Fault::from))).collect::<Vec<_>>())
                     })
@@ -688,6 +692,7 @@ impl Worker {
                 let stream = discovery.collections.iter().find(|c| c.role == s::Role::Inbox).ok_or(Fault::Invalid)?.key.clone();
                 let progress = Store::open(&dir, false)?.progress(&account, &stream)?;
                 let page = src.pull(s::PullRequest { new_only: true, stream, progress, page_size: 32 }).await?;
+                let _closed = src.close().await;
                 if let s::PageEnd::Deferred(f) = page.end { return Err(Fault::Provider(f)) }
                 Ok(page)
             }).await;
@@ -774,9 +779,8 @@ impl Worker {
     pub(super) fn reachable(&mut self, a: &str) {
         let waiting_send = self.store.next_hold(a).ok().flatten().is_some();
         if let Some(w) = self.accounts.get_mut(a)
-            && waiting_send
             && w.job.is_none()
-            && matches!(w.state, SyncState::Retry { .. })
+            && matches!(&w.state, SyncState::Retry { cause, .. } if waiting_send || cause.unavailable())
         {
             w.due = Instant::now();
         }

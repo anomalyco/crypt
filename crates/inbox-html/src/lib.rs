@@ -4296,8 +4296,8 @@ fn design_width(doc: &mut HtmlDocument, scale: f32, scheme: ColorScheme) -> Opti
 /// Simple mail's text to the column's edge: the wrappers around its leftmost words (a
 /// notification's padded container, a client's indented div) lose their side padding and
 /// margins, so the text starts where the reader's header does. Only when they push it in by a
-/// little (a sender's 2 to 48 pixels); anything more is the sender's layout. Returns how many
-/// elements changed.
+/// little (a sender's 2 to 48 pixels); anything more is the sender's layout, and a box the
+/// sender drew around the words keeps its padding. Returns how many elements changed.
 fn flush_sides(doc: &mut HtmlDocument) -> usize {
     use markup5ever::{QualName, local_name, ns};
     let base: &blitz_dom::BaseDocument = doc;
@@ -4322,6 +4322,27 @@ fn flush_sides(doc: &mut HtmlDocument) -> usize {
     }
     let Some((left, id)) = leftmost else { return 0 };
     if !(2.0..=48.0).contains(&left) {
+        return 0;
+    }
+    // A box the sender drew around the words (a card's border or fill) keeps its inner
+    // padding: only a bare wrapper's indent is incidental. A border a phone rule paints
+    // transparent is still the box's edge, so its colour isn't asked.
+    let edge = |nid, side: &str| {
+        base.resolved_style_value(nid, &format!("border-{side}-width")).trim().trim_end_matches("px").trim().parse::<f32>().ok().is_some_and(|w| w > 0.0)
+            && !matches!(base.resolved_style_value(nid, &format!("border-{side}-style")).as_str(), "none" | "hidden")
+    };
+    let boxed = std::iter::successors(Some(id), |&n| base.get_node(n).and_then(|n| n.parent)).any(|nid| {
+        let Some(node) = base.get_node(nid) else { return false };
+        // The page's own background is the reader's, not a box the sender drew.
+        if node.element_data().is_some_and(|e| matches!(e.name.local.as_ref(), "html" | "body")) || node.primary_styles().is_none() {
+            return false;
+        }
+        edge(nid, "left")
+            || edge(nid, "right")
+            || crate::ground::solid(&base.resolved_style_value(nid, "background-color")).is_some()
+            || !matches!(base.resolved_style_value(nid, "background-image").as_str(), "" | "none")
+    });
+    if boxed {
         return 0;
     }
     let mut changes = Vec::new();

@@ -472,8 +472,10 @@ impl Dir {
     }
 
     pub fn shown_unread(&self, scope: &MailScope) -> usize {
-        let unsettled = self.unsettled(scope);
-        if unsettled { self.provider_unread(scope).unwrap_or(0) } else { self.unread(scope) }
+        if matches!(scope, MailScope::Inboxes) || matches!(scope, MailScope::Mailbox(id) if self.mailbox(id).is_some_and(|b| b.role == "inbox")) {
+            return self.unread(scope);
+        }
+        if self.unsettled(scope) { self.provider_unread(scope).unwrap_or(0) } else { self.unread(scope) }
     }
 
     /// The provider's own unread figure for a place, while the engine's local one is still

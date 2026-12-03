@@ -1210,6 +1210,28 @@ fn dispatch(cl: &mut Client, c: &[&str], path: &Path) -> Result<()> {
                 }
                 std::thread::sleep(Duration::from_millis(200));
             }
+            // --typing: the words typed one character at a time, each prefix asked as the app asks
+            // a keystroke (the first page), --reps times over; the time per keystroke. Counts only.
+            if args.contains(&"--typing") {
+                let reps = opt(args, "--reps").map(str::parse::<usize>).transpose()?.unwrap_or(5);
+                let typed: Vec<&str> = text.char_indices().skip(1).map(|(i, _)| &text[..i]).chain([*text]).filter(|p| !p.trim().is_empty()).collect();
+                let mut all = vec![];
+                for _ in 0..reps {
+                    for q in &typed {
+                        let sent = Instant::now();
+                        let e::Answer::SearchPage(_) = cl.ask(e::Command::SearchMail { text: q.to_string(), scope: scope.clone(), limit, after: None })? else {
+                            return Err("bad search reply".into());
+                        };
+                        all.push(sent.elapsed().as_secs_f64() * 1000.);
+                        // --raw: each keystroke's length typed and time, for percentiles by length.
+                        if args.contains(&"--raw") {
+                            println!("keystroke\t{}\t{:.3}", q.chars().count(), all[all.len() - 1]);
+                        }
+                    }
+                }
+                times("keystroke", &mut all);
+                return Ok(());
+            }
             let mut after = None;
             // Conversations seen across pages: a stable order repeats none.
             let mut seen = std::collections::BTreeSet::new();
@@ -1229,6 +1251,17 @@ fn dispatch(cl: &mut Client, c: &[&str], path: &Path) -> Result<()> {
                     p.hits.iter().filter(|h| h.matches.body.is_some()).count()
                 );
                 seen.extend(p.hits.iter().map(|h| format!("{:?}", h.row.key)));
+                // --keys: each hit's account and conversation, in the page's order (into a private
+                // folder for a real profile).
+                if args.contains(&"--keys") {
+                    println!("ranked\t{}", p.ranked);
+                    for e in &p.entities {
+                        println!("entity\t{:?}\t{}\t{}\t{}", e.kind, e.address, e.conversations, e.name);
+                    }
+                    for h in &p.hits {
+                        println!("key\t{}\t{}", h.row.key.account, h.row.key.id);
+                    }
+                }
                 if args.contains(&"--show") {
                     for h in &p.hits {
                         println!("  {} | {} | matched subject={:?} sender={:?} preview={}", h.row.facts.sender, h.row.facts.subject, h.matches.subject, h.matches.sender, h.matches.preview.len());

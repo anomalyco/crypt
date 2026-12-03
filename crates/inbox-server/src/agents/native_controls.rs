@@ -45,6 +45,7 @@ pub(super) fn commands() -> Vec<Spec> {
         ),
         command("Mail", "latest_sign_in", "Ask the person in the open Crypt window to share the newest unexpired sign-in shown in the strip. Returns the code and/or destination only after approval for this request.", Tier::Manage, false, empty()),
         command("Appearance", "reset_appearance", "Restore Crypt's appearance defaults in the open desktop.", Tier::Manage, true, empty()),
+        command("Views", "current_view", "Read the live desktop mailbox, selected split, open conversation, search, cursor and picked rows. Call this first for ‘here’, ‘this inbox’ or ‘get me to zero’.", Tier::Read, false, empty()),
         command("Views", "current_mailbox", "Read the open desktop's mailbox scope.", Tier::Read, false, empty()),
         command(
             "Views",
@@ -150,7 +151,7 @@ pub(super) async fn reply(
         return res;
     }
     let Some(agents) = super::agents() else { return http::empty(StatusCode::NOT_FOUND) };
-    let bytes = match http::read(body, 64 * 1024, Duration::from_secs(5)).await {
+    let bytes = match http::read(body, 4 * 1024 * 1024, Duration::from_secs(5)).await {
         Ok(b) => b,
         Err(res) => return res,
     };
