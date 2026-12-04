@@ -828,9 +828,11 @@ pub mod shadow {
         const S: &[Shadow] = &[s(2.0, 20.0, 0.0, 0.2)];
         S
     }
-    /// The command menu's panel: 0 15 50 black 70%, 0 19 90 black.
+    /// The command menu's panel: OpenCode's shadow-lg, deepened for the dark panel: 0 16 48 -6
+    /// black 45%, 0 6 12 -2 black 30%, 0 1 2.5 black 30%. Its edge is the panel's border
+    /// (`commands::EDGE`): a black shadow alone is lost on the dark cards under it.
     pub fn panel() -> &'static [Shadow] {
-        const S: &[Shadow] = &[s(15.0, 50.0, 0.0, 0.7), s(19.0, 90.0, 0.0, 1.0)];
+        const S: &[Shadow] = &[s(16.0, 48.0, -6.0, 0.45), s(6.0, 12.0, -2.0, 0.3), s(1.0, 2.5, 0.0, 0.3)];
         S
     }
     /// A dialog or sheet on its scrim: 0 2 0 black 10% (spec-gaps' measured dialog).

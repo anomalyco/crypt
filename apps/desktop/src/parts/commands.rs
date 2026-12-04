@@ -32,6 +32,8 @@ const ROW_H: f32 = 52.0;
 const ROW_FILL: f32 = 60.0;
 /// The panel's width (Superhuman's 680).
 const PANEL_W: f32 = 680.0;
+/// The panel's 1 pt border, white at this alpha: OpenCode's border-base in dark.
+const EDGE: f32 = 0.195;
 /// The header's, the field's and the rows' side padding (Superhuman's 36).
 const SIDE: f32 = 36.0;
 /// The list's most height before it scrolls (Superhuman's 244).
@@ -518,6 +520,8 @@ pub fn command_menu<S: Host>(_kit: &Kit, mail: &Mail, query: &TextEdit, layer: &
         .pt(16.0)
         .radius(theme::radius::CARD)
         .fill(t.fill)
+        // OpenCode's border-base (white 19.5%): the panel's edge over a card of nearly its colour.
+        .border(1.0, Color::WHITE.alpha(EDGE))
         .clip_rounded(theme::radius::CARD)
         // Whole the frame it opens, its rows landing at once as it's typed in, and gone the frame
         // it closes: what it ran shows at once, nothing fading over it (acceptance O8).
@@ -530,7 +534,9 @@ pub fn command_menu<S: Host>(_kit: &Kit, mail: &Mail, query: &TextEdit, layer: &
         // Named as search's is (68): the list inside it is "Commands".
         // As tall as its results (the bottom edge snaps to them), up to 244.
         .child(k.scroll_bar(col().key("command-scroll").label("Results").w_full().max_h(most).scroll(rune::ScrollSpec { stick_bottom: false }).child(list)));
-    let panel = theme::shadow::apply(panel, theme::shadow::panel());
+    // The shadow goes on a box of its own around the panel: `clip_rounded` clips an element's
+    // own shadow with its children, so on the panel it never showed.
+    let panel = theme::shadow::apply(col().w_full().max_w(PANEL_W).radius(theme::radius::CARD).transition(rune::Transition::none()), theme::shadow::panel()).child(panel);
     // Nothing dimmed behind it, as Superhuman's palette (the mail stays in view).
     layer.push(col().key("command-layer").absolute(0.0, 0.0).w_full().h_full().px(16.0).pt(top).items_center().transition(rune::Transition::none()).child(panel));
 }
