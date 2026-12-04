@@ -112,10 +112,15 @@ jobs:
       - uses: ./.github/actions/toolchain
       # The Google client Crypt signs Gmail accounts in with: public build inputs, like the update key.
       # A Desktop-app client's secret ships in every binary; empty values mean no built-in client.
+      # The same for Microsoft's app registration for Outlook.com, Hotmail and Live (a public client:
+      # an ID and no secret; the tenant defaults to "consumers"); unset, the first run says
+      # Outlook.com isn't ready yet.
       - run: CARGO_BUILD_JOBS=$(sysctl -n hw.logicalcpu) scripts/bundle-mac.sh --unsigned
-        env: &google-client
+        env: &sign-in-clients
           CRYPT_GOOGLE_CLIENT_ID: ${{ vars.CRYPT_GOOGLE_CLIENT_ID }}
           CRYPT_GOOGLE_CLIENT_SECRET: ${{ vars.CRYPT_GOOGLE_CLIENT_SECRET }}
+          INBOX_MICROSOFT_APP_ID: ${{ vars.INBOX_MICROSOFT_APP_ID }}
+          INBOX_MICROSOFT_TENANT: ${{ vars.INBOX_MICROSOFT_TENANT }}
       - id: upload
         uses: &upload actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -202,7 +207,7 @@ jobs:
       - uses: *checkout
         with: *source
       - uses: ./.github/actions/toolchain
-      - env: {ARCH: '${{ matrix.arch }}', CRYPT_GOOGLE_CLIENT_ID: '${{ vars.CRYPT_GOOGLE_CLIENT_ID }}', CRYPT_GOOGLE_CLIENT_SECRET: '${{ vars.CRYPT_GOOGLE_CLIENT_SECRET }}'}
+      - env: {ARCH: '${{ matrix.arch }}', CRYPT_GOOGLE_CLIENT_ID: '${{ vars.CRYPT_GOOGLE_CLIENT_ID }}', CRYPT_GOOGLE_CLIENT_SECRET: '${{ vars.CRYPT_GOOGLE_CLIENT_SECRET }}', INBOX_MICROSOFT_APP_ID: '${{ vars.INBOX_MICROSOFT_APP_ID }}', INBOX_MICROSOFT_TENANT: '${{ vars.INBOX_MICROSOFT_TENANT }}'}
         run: |
           bash scripts/bundle-linux.sh
           mkdir "$RUNNER_TEMP/dist"
@@ -229,7 +234,7 @@ jobs:
         with: *source
       - uses: ./.github/actions/toolchain
       - run: cargo build --locked --release --no-default-features -p inbox-desktop -p inboxctl
-        env: *google-client
+        env: *sign-in-clients
       - id: upload
         uses: *upload
         with:
