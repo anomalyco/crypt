@@ -141,7 +141,22 @@ pub(super) fn run(
 ) {
     let mut context = None;
     let mut snaps = list::Snapshots::default();
-    while let Ok(Some((id, c))) = rx.recv() {
+    // Search's index of the people in the mail (intent.rs): kept here between searches, caught
+    // up before each, and built or rebuilt whole when the reader has had nothing to do for a
+    // moment, so the first search after a launch doesn't wait for it.
+    let mut people = inbox_store::intent::Cache::default();
+    loop {
+        let (id, c) = match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+            Ok(Some(request)) => request,
+            Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let guard = meta.store.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(st) = guard.as_ref().filter(|_| !meta.store_repairing.load(std::sync::atomic::Ordering::Relaxed)) {
+                    crate::log::ok_or_note("search people index failed", st.snapshot(|st, _| people.rebuild_if_old(st, LocalClock::now().now_ms)));
+                }
+                continue;
+            }
+        };
         let is_directory = matches!(c, Command::Directory);
         let mut result = (|| {
             if let Command::View(q) | Command::StackPreview { view: q, .. } = &c {
@@ -195,7 +210,10 @@ pub(super) fn run(
                         Answer::Reader(reader(st, rev, &meta, key, after.as_deref())?)
                     }
                     Command::Summaries { scope, keys } => Answer::Summaries(list::summaries(st, &scope, &keys)?),
-                    Command::MonthCounts { scope } => Answer::MonthCounts(st.month_counts(&scope, i64::from(LocalClock::now().offset_s) * 1000)?),
+                    Command::MonthCounts { scope } => {
+                        let clock = LocalClock::now();
+                        Answer::MonthCounts(st.month_counts(st.list_scope(&scope, clock.now_ms)?, i64::from(clock.offset_s) * 1000)?)
+                    }
                     Command::ListChanges { scope, since, limit } => {
                         let feed = st.slot_changes(&scope, since, limit.clamp(1, 5000))?.filter(|(_, _, whole)| *whole).map(|(revision, v, _)| ChangeFeed {
                             rows: vec![],
@@ -262,9 +280,9 @@ pub(super) fn run(
                     Command::DraftRows { account, limit } => {
                         Answer::DraftRows(st.draft_rows(account.as_deref(), limit.clamp(1, 500))?)
                     }
-                    Command::Search(q) => Answer::Search(list::search(st, &q, LocalClock::now())?),
+                    Command::Search(q) => Answer::Search(list::search(st, &mut people, &q, LocalClock::now())?),
                     Command::SearchMail { text, scope, limit, after } => {
-                        Answer::SearchPage(list::search_page(st, &mut snaps, &text, &scope, limit, after.as_deref(), LocalClock::now(), rev)?)
+                        Answer::SearchPage(list::search_page(st, &mut snaps, &mut people, &text, &scope, limit, after.as_deref(), LocalClock::now(), rev)?)
                     }
                     Command::Know(k) => Answer::Know(crate::knowing::read(st, k)?),
                     Command::Files { text, scope, conversation, after, limit } => {

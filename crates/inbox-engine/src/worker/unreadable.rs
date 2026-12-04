@@ -42,6 +42,7 @@ impl Worker {
                             let r = src.reread(&entry).await;
                             out.push((entry, r));
                         }
+                        let _closed = src.close().await;
                         Ok::<_, Fault>(out)
                     })
                     .await;

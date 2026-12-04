@@ -4,6 +4,7 @@
 //! newer_than:), phrases, prefix matching for the word being typed, a total, paging and match
 //! ranges for highlighting. CJK text is indexed one character per token so any run matches;
 //! diacritics fold; emoji and other symbols separate words.
+use crate::intent::Variant;
 use crate::{Result, Store};
 use rusqlite::{OptionalExtension, params};
 
@@ -253,6 +254,160 @@ pub fn match_expr(p: &Parsed) -> Option<String> {
     let parts: Vec<String> = groups.into_iter().map(|g| if g.len() == 1 { g.into_iter().next().unwrap_or_default() } else { format!("({})", g.join(" OR ")) }).collect();
     (!parts.is_empty()).then(|| parts.join(" AND "))
 }
+/// The weights of a ranked search: where the words matched, who the conversation is with, the
+/// split it is filed in, and how recent it is (they sum to one).
+const W_FIELD: f32 = 0.30;
+const W_REL: f32 = 0.40;
+const W_SPLIT: f32 = 0.20;
+const W_RECENT: f32 = 0.10;
+/// A sender the words name about as well as the best one named (a typo away from it, not merely
+/// a word inside its name) puts its conversations first: the person typed who, not a word.
+const NAMED_FLOOR: f32 = 0.6;
+const NAMED_SPAN: f32 = 0.25;
+/// One word of a ranked search: folded, whether it is the word being typed, and the words in the
+/// index that share its stem or are a typo or two away (none for a word of a phrase, a word
+/// under four characters or CJK text: `ranked_expr` asks `Store::term_variants` for the rest).
+struct Word {
+    text: String,
+    typing: bool,
+    variants: Vec<(String, Variant)>,
+}
+/// One conversation of a ranked search as SQL returns it: its key, best bm25 rank and newest
+/// date, subject, split and senders, and the score the ranking gives it.
+struct Rank {
+    a: String,
+    c: String,
+    bm25: f64,
+    date: i64,
+    title: String,
+    kind: String,
+    senders: String,
+    score: f32,
+}
+/// The MATCH text of one term in a ranked search: its words as `match_expr` writes them (a
+/// quoted phrase, the last a prefix when typing, not a lone CJK char), plus, when there are
+/// variants, each as a quoted exact term: `("exam"* OR "exampleco")`, so a word typed a
+/// little off still matches its mail.
+fn term_expr(words: &[String], prefix: bool, variants: &[(String, Variant)]) -> String {
+    let phrase = format!("\"{}\"", words.join(" "));
+    // A prefix applies to the last word of the term being typed (not to a lone CJK char).
+    let exact = if prefix && !words.last().is_some_and(|w| w.chars().all(cjk)) { format!("{phrase}*") } else { phrase };
+    if variants.is_empty() {
+        return exact;
+    }
+    let mut alts = vec![exact];
+    alts.extend(variants.iter().map(|(v, _)| format!("\"{v}\"")));
+    format!("({})", alts.join(" OR "))
+}
+/// The MATCH text of a ranked search: `match_expr`'s, except that a term of one word of four
+/// or more characters also matches the words that share its stem and the words a typo or two
+/// away (`Store::term_variants`), so "invoce" finds an invoice and "invoice" the invoices. The
+/// words asked for, folded, are collected with their variants for scoring and lookup. None
+/// when nothing is left to match (filters only), as match_expr.
+fn ranked_expr(st: &Store, p: &Parsed) -> Result<(Option<String>, Vec<Word>)> {
+    let words_of = |v: &str| -> Vec<String> { index_text(v).split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(|w| w.replace('"', "")).collect() };
+    // from:, to: and subject: match their own column, diacritic-folded, as a prefix.
+    let column = |col: &str, v: &str| -> Option<String> {
+        let words = words_of(v);
+        (!words.is_empty()).then(|| format!("{{{col}}} : \"{}\"*", words.join(" ")))
+    };
+    // Variants are asked only for a word of the query worth matching that way: one word, not a
+    // phrase, four or more characters of something other than CJK.
+    let mut terms: Vec<Option<String>> = vec![];
+    let mut words = vec![];
+    for (i, (t, phrase, prefix)) in p.terms.iter().enumerate() {
+        let term = words_of(t);
+        let variants = if !term.is_empty() && !*phrase && term.len() == 1 && term[0].chars().count() >= 4 && !term[0].chars().all(cjk) {
+            st.term_variants(&crate::people::fold(&term[0]), *prefix)?
+        } else {
+            vec![]
+        };
+        terms.push((!term.is_empty()).then(|| term_expr(&term, *prefix, &variants)));
+        // Every word of the term, folded, in order, with the variants of a term that has them.
+        let text = crate::people::fold(t);
+        let plain: Vec<&str> = text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+        let typing = *prefix && i + 1 == p.terms.len();
+        for (n, w) in plain.iter().enumerate() {
+            words.push(Word { text: (*w).to_owned(), typing: typing && n + 1 == plain.len(), variants: variants.clone() });
+        }
+    }
+    // In the order typed, OR binding the parts it joins, AND between the groups.
+    let mut groups: Vec<Vec<String>> = vec![];
+    for (k, i, joined) in &p.order {
+        let e = match k {
+            Part::Term => terms.get(*i).cloned().flatten(),
+            Part::From => p.filters.from.get(*i).and_then(|v| column("sender", v)),
+            Part::To => p.filters.to.get(*i).and_then(|v| column("recipients", v)),
+            Part::Subject => p.filters.subject.get(*i).and_then(|v| column("subject", v)),
+        };
+        let Some(e) = e else { continue };
+        match groups.last_mut() {
+            Some(g) if *joined => g.push(e),
+            _ => groups.push(vec![e]),
+        }
+    }
+    let parts: Vec<String> = groups.into_iter().map(|g| if g.len() == 1 { g.into_iter().next().unwrap_or_default() } else { format!("({})", g.join(" OR ")) }).collect();
+    Ok(((!parts.is_empty()).then(|| parts.join(" AND ")), words))
+}
+/// How well a conversation's subject holds the words asked for: every word matched by a title
+/// word, 1.0 for the word itself (its start, for the word being typed), 0.85 for a shared stem
+/// ("invoices" for "invoice") and 0.7 for a typo or two; the mean of them, or None when a word
+/// is not there. Subjects are in the index, so the variants read from it name every form a
+/// title holds: nothing is stemmed per row (a common word matches 20,000 of them).
+fn subject_score(title: &str, words: &[Word]) -> Option<f32> {
+    let title = crate::people::fold(title);
+    let title: Vec<&str> = title.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let mut sum = 0.0;
+    for w in words {
+        let mut best: f32 = 0.0;
+        for &t in &title {
+            let score = if t == w.text.as_str() || (w.typing && t.starts_with(w.text.as_str())) {
+                1.0
+            } else if w.variants.iter().any(|(v, kind)| *kind == Variant::Stem && v == t) {
+                0.85
+            } else if w.variants.iter().any(|(v, kind)| *kind == Variant::Typo && v == t) {
+                0.7
+            } else {
+                0.0
+            };
+            best = best.max(score);
+        }
+        if best == 0.0 {
+            return None;
+        }
+        sum += best;
+    }
+    (!words.is_empty()).then(|| sum / words.len() as f32)
+}
+/// What a conversation's split is worth in a ranked search: people above newsletters, then
+/// social, then notifications, receipts and deliveries, with promotions last.
+fn split_score(kind: &str) -> f32 {
+    match kind {
+        "People" => 1.0,
+        "Newsletters" => 0.35,
+        "Social" => 0.3,
+        "Notifications" | "Receipts" | "Deliveries" => 0.25,
+        "Promotions" => 0.0,
+        _ => 0.25,
+    }
+}
+/// A conversation's ranked score (0..=1): where the words matched, who it is with, its split
+/// and how recent it is, each weighted.
+fn rank_score(field: f32, rel: f32, split: f32, recent: f32) -> f32 {
+    W_FIELD * field + W_REL * rel + W_SPLIT * split + W_RECENT * recent
+}
+/// The score of a conversation from someone the words name (above 1, so above every other):
+/// among them, the people the person is closest to first, then the split, then how recent and
+/// how well the words name them. Their invoices filed with promotions still come before a
+/// passing mention of the word in someone else's mail.
+fn named_score(quality: f32, rel: f32, split: f32, recent: f32) -> f32 {
+    1.0 + 0.5 * rel + 0.3 * split + 0.1 * recent + 0.1 * quality
+}
+/// Best first: the higher score, then the better bm25 rank (the more negative), then the newer
+/// conversation, then the key. A total order, so the same rows sort the same way every time.
+fn rank_order(a: &Rank, b: &Rank) -> std::cmp::Ordering {
+    b.score.total_cmp(&a.score).then(a.bm25.total_cmp(&b.bm25)).then(b.date.cmp(&a.date)).then(a.a.cmp(&b.a)).then(a.c.cmp(&b.c))
+}
 /// One conversation hit: its key and the best rank of its messages.
 #[derive(Clone, Debug)]
 pub struct Hit {
@@ -267,6 +422,8 @@ pub struct HitPage {
     pub total: usize,
     /// More than TOTAL_CAP match: show "more than 1,000".
     pub capped: bool,
+    /// The hits are best first (`rank`), not newest first.
+    pub ranked: bool,
 }
 /// Totals are exact up to this many conversations.
 pub const TOTAL_CAP: usize = 1000;
@@ -351,7 +508,12 @@ impl Store {
     /// Conversations matching a parsed query in a scope ("@live" for everything not in spam or
     /// trash, "@everywhere" for all mail, or any list scope), best first, one page, with the total.
     pub fn search_page(&self, p: &Parsed, scope: &str, offset: usize, limit: usize, now_ms: i64) -> Result<HitPage> {
-        self.search_query(p, scope, offset, limit, now_ms, true)
+        self.search_query(p, scope, offset, limit, now_ms, true, None)
+    }
+    /// As search_page, ranked with what the words mean (`cache`, refreshed by the caller): see
+    /// search_all_with.
+    pub fn search_page_with(&self, p: &Parsed, scope: &str, offset: usize, limit: usize, now_ms: i64, cache: &crate::intent::Cache) -> Result<HitPage> {
+        self.search_query(p, scope, offset, limit, now_ms, true, Some(cache))
     }
     /// Whether the words asked for are only the person's own: their names and addresses, in any
     /// account, whole words of them (an address being typed: its last word's beginning).
@@ -391,18 +553,33 @@ impl Store {
     /// Every matching conversation in order, up to TOTAL_CAP (capped says more match): the
     /// snapshot a search pages through, so its order cannot move between pages.
     pub fn search_all(&self, p: &Parsed, scope: &str, now_ms: i64) -> Result<HitPage> {
-        let mut page = self.search_query(p, scope, 0, TOTAL_CAP + 1, now_ms, false)?;
+        self.search_all_in(p, scope, now_ms, None)
+    }
+    /// As search_all, but a search whose words are worth ranking (not filters alone, not one
+    /// or two letters, not the person's own name) comes best first: the words matched with
+    /// their other forms and near spellings (`Store::term_variants`), each conversation ranked
+    /// by who it's with (`intent::Cache::relation`, `wrote_in`), its split (Important, then
+    /// Feed, then the rest), where the words matched (a sender they name, the subject, the
+    /// text) and how recent it is. `cache` is refreshed by the caller.
+    pub fn search_all_with(&self, p: &Parsed, scope: &str, now_ms: i64, cache: &crate::intent::Cache) -> Result<HitPage> {
+        self.search_all_in(p, scope, now_ms, Some(cache))
+    }
+    fn search_all_in(&self, p: &Parsed, scope: &str, now_ms: i64, cache: Option<&crate::intent::Cache>) -> Result<HitPage> {
+        let mut page = self.search_query(p, scope, 0, TOTAL_CAP + 1, now_ms, false, cache)?;
         page.capped = page.hits.len() > TOTAL_CAP;
         page.hits.truncate(TOTAL_CAP);
         page.total = page.hits.len();
         Ok(page)
     }
-    fn search_query(&self, p: &Parsed, scope: &str, offset: usize, limit: usize, now_ms: i64, count: bool) -> Result<HitPage> {
+    #[allow(clippy::too_many_arguments, reason = "one query, each argument a distinct part of it")]
+    fn search_query(&self, p: &Parsed, scope: &str, offset: usize, limit: usize, now_ms: i64, count: bool, cache: Option<&crate::intent::Cache>) -> Result<HitPage> {
         use rusqlite::types::Value;
         let mut rejected = vec![];
         let visible = "SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic')";
         let mut args: Vec<Value> = vec![];
         let mut cond = vec![format!("e.a IN({visible})")];
+        let split = scope.strip_prefix(inbox_api::SPLIT_SCOPE);
+        let scope = split.unwrap_or(scope);
         let account = scope.strip_prefix("@account:");
         if let Some(id) = account {
             args.push(Value::Text(id.to_owned()));
@@ -417,6 +594,11 @@ impl Store {
         // So is one that is only the person's own name or address: it is on all their mail, and
         // says nothing of which comes first.
         let short = !fts || p.terms.iter().all(|(t, _, prefix)| *prefix && t.chars().count() < 3) || self.names_the_person(p)?;
+        // Ranked only when the caller brought what the words mean (search_all_with) and there
+        // is text worth ranking: a letter or two, a filter by itself or the person's own name
+        // is not. Its match takes each word's other forms and near spellings too (ranked_expr).
+        let cache = cache.filter(|_| fts && !short);
+        let (expr, words) = if cache.is_some() { ranked_expr(self, p)? } else { (expr, vec![]) };
         // Only text decides the match (no filter or mailbox narrows it later), so the best
         // 20,000 text matches hold the first 1,000 conversations.
         let f0 = &p.filters;
@@ -491,6 +673,14 @@ impl Store {
         }
         // Scope: a list scope narrows to its conversations; "@everywhere" keeps spam and trash.
         // Drive from the FTS matches and look entries up by row (never the other way round).
+        let recent_date = if split.is_some() {
+            let since = crate::projection::inbox_cutoff(now_ms);
+            args.push(Value::Integer(since));
+            cond.push(format!("c.last_ms>=?{}", args.len()));
+            format!(" AND x.date>=?{}", args.len())
+        } else {
+            String::new()
+        };
         let filt = cond.join(" AND ");
         // A short query that few messages match is cheaper to drive from its matches.
         let few = match &expr {
@@ -505,7 +695,7 @@ impl Store {
             } else {
                 args.push(Value::Text(scope.to_string()));
                 let n = args.len();
-                format!("SELECT x.a,x.id,x.date d FROM scope_slot x INDEXED BY slot_date CROSS JOIN conversations c ON (c.a,c.id)=(x.a,x.id) WHERE x.scope=?{n} AND EXISTS(SELECT 1 FROM entries e WHERE (e.a,e.conversation)=(x.a,x.id){matched} AND {filt}) ORDER BY x.date DESC,x.a,x.id")
+                format!("SELECT x.a,x.id,x.date d FROM scope_slot x INDEXED BY slot_date CROSS JOIN conversations c ON (c.a,c.id)=(x.a,x.id) WHERE x.scope=?{n}{recent_date} AND EXISTS(SELECT 1 FROM entries e WHERE (e.a,e.conversation)=(x.a,x.id){matched} AND {filt}) ORDER BY x.date DESC,x.a,x.id")
             };
             (format!("{with}SELECT count(*) FROM ({walk} LIMIT {})", TOTAL_CAP + 1), format!("{with}{walk} LIMIT ?L OFFSET ?O"))
         } else {
@@ -515,6 +705,45 @@ impl Store {
                 cond.push(format!("EXISTS(SELECT 1 FROM scope_slot x WHERE (x.scope,x.a,x.id)=(?{},e.a,e.conversation))", args.len()));
             }
             let filt = cond.join(" AND ");
+            if let Some(cache) = cache {
+                // Ranked: the matching conversations are scored here (where the words matched,
+                // who it is with, its split, how recent) and the page is taken from that order,
+                // so a sender the words name and someone the person writes to come first.
+                let typing = p.terms.last().is_some_and(|t| t.2);
+                let named = cache.lookup(&words.iter().map(|w| w.text.clone()).collect::<Vec<_>>(), typing, 0, now_ms).named;
+                let own = cache.own();
+                let sql = format!(
+                    "{with}SELECT e.a,e.conversation,min(m.r),max(e.date_ms),c.title,coalesce((SELECT bundle FROM filing f WHERE (f.a,f.id)=(c.a,c.id)),c.category),group_concat(DISTINCT lower(trim(e.endpoint))) FROM m CROSS JOIN entries e ON e.row_id=m.id CROSS JOIN conversations c ON (c.a,c.id)=(e.a,e.conversation) WHERE {filt} GROUP BY e.a,e.conversation"
+                );
+                let mut rows: Vec<Rank> = self
+                    .db
+                    .prepare(&sql)?
+                    .query_map(rusqlite::params_from_iter(args.iter()), |r| {
+                        Ok(Rank { a: r.get(0)?, c: r.get(1)?, bm25: r.get(2)?, date: r.get(3)?, title: r.get(4)?, kind: r.get(5)?, senders: r.get::<_, Option<String>>(6)?.unwrap_or_default(), score: 0.0 })
+                    })?
+                    .collect::<rusqlite::Result<_>>()?;
+                // How well the words name each conversation's senders, and the best of them all: the
+                // senders named about as well as that come first.
+                let quality: Vec<f32> = rows.iter().map(|rank| rank.senders.split(',').filter(|s| !s.is_empty() && !own.contains(*s)).filter_map(|s| named.quality(s)).fold(0.0f32, f32::max)).collect();
+                let floor = (quality.iter().copied().fold(0.0f32, f32::max) - NAMED_SPAN).max(NAMED_FLOOR);
+                for (rank, &q) in rows.iter_mut().zip(&quality) {
+                    let senders: Vec<&str> = rank.senders.split(',').filter(|s| !s.is_empty() && !own.contains(*s)).collect();
+                    let mut field = q.max(0.25);
+                    if let Some(s) = subject_score(&rank.title, &words) {
+                        field = field.max(0.6 * s);
+                    }
+                    let mut rel = senders.iter().map(|s| cache.relation(s, now_ms)).fold(0.0f32, f32::max);
+                    if cache.wrote_in(&rank.a, &rank.c) {
+                        rel = rel.max(0.6);
+                    }
+                    let recent = 1.0 / (1.0 + (now_ms - rank.date).max(0) as f32 / 86_400_000.0 / 60.0);
+                    rank.score = if q >= floor { named_score(q, rel, split_score(&rank.kind), recent) } else { rank_score(field, rel, split_score(&rank.kind), recent) };
+                }
+                rows.sort_by(rank_order);
+                let counted = rows.len();
+                let hits = rows.into_iter().skip(offset).take(limit).map(|r| Hit { account: r.a, conversation: r.c }).collect();
+                return Ok(HitPage { rejected, hits, total: counted.min(TOTAL_CAP), capped: counted > TOTAL_CAP, ranked: true });
+            }
             args.push(Value::Integer(now_ms));
             let now = args.len();
             // Drive from the FTS matches and look entries up by row (never the other way round).
@@ -533,7 +762,7 @@ impl Store {
             .prepare(&page_sql)?
             .query_map(rusqlite::params_from_iter(args.iter()), |r| Ok(Hit { account: r.get(0)?, conversation: r.get(1)? }))?
             .collect::<rusqlite::Result<_>>()?;
-        Ok(HitPage { rejected, hits, total: counted.min(TOTAL_CAP), capped: counted > TOTAL_CAP })
+        Ok(HitPage { rejected, hits, total: counted.min(TOTAL_CAP), capped: counted > TOTAL_CAP, ranked: false })
     }
     /// Why a conversation matched beyond its row: the people whose address matches a word
     /// (name, address, ranges in the address), and a short excerpt of the first message body

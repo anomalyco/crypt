@@ -135,6 +135,38 @@ fn settings(s: &App) -> Value {
     })
 }
 
+/// The visible scope and band, plus the live selection (an unopened preview is only a cursor).
+fn current_view(mail: &Mail) -> Value {
+    use crate::mail::Item;
+    let finder = mail.finder();
+    let search = finder.filter(|f| f.split.is_none());
+    let scope = mail.band_scope();
+    let split = if search.is_some() { None } else {
+        mail.tabs().into_iter().find(|t| t.active).and_then(|t| match t.event {
+            Event::SetTab(id) => Some(id.to_owned()),
+            Event::Split(crate::mail::splits::Act::Open(id)) => Some(id),
+            _ => None,
+        })
+    };
+    let cursor = if finder.is_none() && mail.in_drafts() && mail.list_shown() {
+        mail.draft_rows().get(mail.draft_at()).map(|d| json!({"kind":"draft","account":d.account,"id":d.id}))
+    } else if finder.is_none() && mail.in_scheduled() {
+        mail.scheduled().get(mail.sched_at()).map(|s| json!({"kind":"scheduled","id":s.id}))
+    } else {
+        mail.cursor().map(|item| match item {
+            Item::Thread(key) => json!({"kind":"conversation","account":key.account,"id":key.id}),
+            Item::Stack(id) => json!({"kind":"stack","id":id}),
+            Item::More(id) => json!({"kind":"more","id":id}),
+        })
+    };
+    json!({
+        "mailbox":scope.mailbox_id(), "account":mail.directory().account_of(scope).map(|a| &a.info.id),
+        "split":split, "open":mail.open_key(), "query":search.map(|f| &f.query),
+        "search_everywhere":search.map(|f| f.everywhere), "cursor":cursor,
+        "picked":mail.picked(), "picked_all":mail.picking_everything(), "picked_except":mail.pick_exceptions()
+    })
+}
+
 /// Runs one request with the window's own state. An error is what the agent is told; a result
 /// says only what was done or asked for, never that the system agreed.
 fn run(s: &mut App, name: &str, arguments: &Value, tx: &mut rune::Tx) -> Result<Value, String> {
@@ -193,6 +225,7 @@ fn run(s: &mut App, name: &str, arguments: &Value, tx: &mut rune::Tx) -> Result<
             s.send(Event::SetScope(scope), tx);
             Ok(json!({ "mailbox": s.mail.place().mailbox }))
         }
+        "current_view" => Ok(current_view(&s.mail)),
         "current_mailbox" => Ok(json!({ "mailbox": s.mail.place().mailbox })),
         "sign_in_again" => {
             let account = arguments.get("account").and_then(Value::as_str).ok_or_else(|| "The request named no account.".to_owned())?;

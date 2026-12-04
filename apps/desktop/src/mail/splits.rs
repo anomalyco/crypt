@@ -204,9 +204,11 @@ impl Mail {
                     f.split = None;
                     f.in_field = true;
                     f.hushed = Some(f.query.clone());
+                    f.stale = true;
                     fx.push(Effect::SetFind(f.query.clone()));
                     fx.push(Effect::SelectFind);
                 }
+                self.ask_find(None);
                 self.revs.list += 1;
             }
             // Letters typed where search would take them: a search of them.
@@ -394,10 +396,9 @@ impl Mail {
         page
     }
 
-    /// The counts to ask for: each split's in the inbox in view, where its tabs show, not during
-    /// a first download, at most once a second each, never twice at once.
+    /// The counts to ask for: each split's in the inbox in view, where its tabs show, at most once a second each, never twice at once.
     pub(super) fn split_asks(&mut self) -> Vec<Req> {
-        if self.labels.splits.is_empty() || !self.splits_here() || self.dir.unsettled(&self.route.scope) {
+        if self.labels.splits.is_empty() || !self.splits_here() {
             return Vec::new();
         }
         // A search that isn't a split keeps the engine's pageable searches to itself: none while

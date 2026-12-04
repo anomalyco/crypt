@@ -724,6 +724,17 @@ impl Worker {
     /// The system said it is about to sleep (true), or has woken.
     pub(super) fn power_notice(&mut self, sleeping: bool) {
         if !sleeping {
+            // Drop any IDLE sockets that survived sleep (half-open after wake) and let
+            // unavailable accounts retry right away instead of sitting out an old backoff.
+            self.stop_idlers(None);
+            if self.auto && self.path != NetworkPath::Offline {
+                for w in self.accounts.values_mut() {
+                    if matches!(&w.state, SyncState::Retry { cause, .. } if cause.unavailable()) {
+                        w.attempt = 0;
+                        w.due = Instant::now();
+                    }
+                }
+            }
             if self.mesh.leaving.is_some() {
                 self.awoke(true);
             }
@@ -732,8 +743,12 @@ impl Worker {
                 s.told = None;
             }
             self.roles_tick();
+            if !self.mesh.on {
+                self.freshen("awake");
+            }
             return;
         }
+        self.stop_idlers(None);
         self.mesh.sleep_held = Some(Instant::now());
         self.mesh.sleep_told = false;
         self.told.sleeps.0.send_modify(|n| *n += 1);
@@ -760,8 +775,8 @@ impl Worker {
     pub(super) fn mesh_monitor_started(&mut self) {
         self.mesh.power = false;
     }
-    /// The helper is asked to tell the system's sleep, once there are others to tell of it.
-    fn watch_power(&mut self) {
+    /// The helper is asked to tell the system's sleep (for mesh handoff and IDLE/wake recovery).
+    pub(super) fn watch_power(&mut self) {
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         if !self.mesh.power
             && let Some(m) = self.monitor.as_mut()

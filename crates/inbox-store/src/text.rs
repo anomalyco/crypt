@@ -73,17 +73,43 @@ impl Out {
 }
 /// A list row's preview: leftover tags and character references removed, invisible padding
 /// dropped, whitespace collapsed to single spaces, at most max characters, never cut inside
-/// a character. No ellipsis: the client decides how to end a line.
+/// a character. No ellipsis: the client decides how to end a line. Links read as their words:
+/// a web address is dropped, unless it is all the message has, and then its host stands for it.
 pub fn preview(s: &str, max: usize) -> String {
+    if let Some(host) = only_url(s) {
+        return host.chars().take(max).collect();
+    }
     let mut o = Out { text: String::with_capacity(s.len().min(max * 4)), space: false, prev: None, n: 0 };
+    scan(&mut o, s, max);
+    o.text
+}
+fn scan(o: &mut Out, s: &str, max: usize) {
     let mut chars = s.char_indices().peekable();
     while let Some((i, c)) = chars.next() {
         if o.n >= max {
             break;
         }
         match c {
+            '[' => {
+                // A link, a reference's definition or an image placeholder: none leaves markup
+                // in a row.
+                if let Some(end) = placeholder(s, i) {
+                    skip(&mut chars, end);
+                    o.space = false;
+                } else if let Some(end) = definition(s, i) {
+                    skip(&mut chars, end);
+                    o.space = false;
+                } else if let Some((end, text)) = link(s, i) {
+                    scan(o, text, max);
+                    skip(&mut chars, end);
+                } else {
+                    // Keep literal brackets in order references and ticket numbers.
+                    o.push(c);
+                }
+            }
             '<' => {
-                // A tag: "<" then a letter, "/" or "!", closed within 400 bytes.
+                // A tag: "<" then a letter, "/" or "!", closed within 400 bytes. An
+                // angle-bracketed address ("<https://…>", "<mailto:…>") reads as a tag.
                 let rest = &s[i + 1..];
                 let tagish = rest.chars().next().is_some_and(|f| f.is_ascii_alphabetic() || f == '/' || f == '!');
                 if tagish && let Some(end) = rest.find('>').filter(|&e| e < 400 && !rest[..e].contains('<')) {
@@ -111,10 +137,99 @@ pub fn preview(s: &str, max: usize) -> String {
                 }
                 o.push(c);
             }
+            'h' | 'H' | 'w' | 'W' if web(&s[i..]) && word_start(s, i) => {
+                let end = i + url_end(&s[i..]);
+                skip(&mut chars, end);
+                o.space = false;
+            }
             _ => o.push(c),
         }
     }
-    o.text
+}
+/// Steps over the rest of what was just read, up to `end`.
+fn skip(chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>, end: usize) {
+    while chars.peek().is_some_and(|(i, _)| *i < end) {
+        chars.next();
+    }
+}
+/// Whether `s` starts with a web address's scheme or "www.".
+fn web(s: &str) -> bool {
+    ["http://", "https://", "www."].iter().any(|p| s.get(..p.len()).is_some_and(|h| h.eq_ignore_ascii_case(p)))
+}
+/// Whether an address at `at` starts a word: a URL-like substring inside a word is not a separate URL.
+fn word_start(s: &str, at: usize) -> bool {
+    s[..at]
+        .chars()
+        .next_back()
+        .is_none_or(|p| !(p.is_alphanumeric() || matches!(p, '_' | '@' | '.' | '-')))
+}
+/// Where a web address at the start of `s` ends: white space or a quote, without the sentence's
+/// punctuation after it.
+fn url_end(s: &str) -> usize {
+    let mut end = s.find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'')).unwrap_or(s.len());
+    while let Some(c) = s[..end].chars().next_back() {
+        let unopened = |o: char, cl: char| s[..end].matches(o).count() < s[..end].matches(cl).count();
+        if ".,;:!?".contains(c) || (c == ')' && unopened('(', ')')) || (c == ']' && unopened('[', ']')) {
+            end -= c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    end
+}
+/// The host of a message that is only a web address (a shared link, a newsletter's "view
+/// online"): the one thing such a row can say.
+fn only_url(s: &str) -> Option<&str> {
+    let s = s.trim().trim_end_matches(|c: char| c.is_whitespace() || ".,;:!?)]}".contains(c));
+    if !web(s) || s.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let rest = s.split_once("://").map_or(s, |(_, r)| r);
+    let rest = rest.rsplit_once('@').map_or(rest, |(_, h)| h);
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    (!host.is_empty()).then_some(host)
+}
+/// A Markdown link at `at` ("[text](https://…)") or a converter's reference ("[text][1]"), as
+/// where it ends and the text a row keeps. Only a web or mail address is a link: brackets
+/// around prose stay words.
+fn link(s: &str, at: usize) -> Option<(usize, &str)> {
+    let open = at + 1;
+    let rest = s.get(open..)?;
+    let close = rest.find(']').filter(|&n| n < 400 && !rest[..n].contains('\n'))?;
+    let text = &rest[..close];
+    let after = &rest[close + 1..];
+    if let Some(url) = after.strip_prefix('(') {
+        let n = url.find(')').filter(|&n| n < 400 && !url[..n].contains('\n'))?;
+        let target = &url[..n];
+        return (web(target) || target.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("mailto:")))
+            .then_some((open + close + n + 3, text));
+    }
+    let label = after.strip_prefix('[')?;
+    let n = label.find(']').filter(|&n| (1..=8).contains(&n) && !label[..n].contains('\n') && label[..n].bytes().all(|b| b.is_ascii_digit()))?;
+    Some((open + close + n + 3, text))
+}
+/// A converter's reference definition at `at` ("[1]: https://…"), where it ends.
+fn definition(s: &str, at: usize) -> Option<usize> {
+    let rest = &s[at + 1..];
+    let close = rest.find(']').filter(|&n| (1..=8).contains(&n) && !rest[..n].contains('\n') && rest[..n].bytes().all(|b| b.is_ascii_digit()))?;
+    let colon = rest[close + 1..].strip_prefix(':')?;
+    let lead = colon.len() - colon.trim_start().len();
+    let url = &colon[lead..];
+    if !web(url) {
+        return None;
+    }
+    Some(at + close + lead + url_end(url) + 3)
+}
+/// An image placeholder at `at` ("[cid:image001.png@…]", "[image: …]"), where it ends.
+fn placeholder(s: &str, at: usize) -> Option<usize> {
+    let rest = &s[at + 1..];
+    if !(rest.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("cid:"))
+        || rest.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("image:")))
+    {
+        return None;
+    }
+    let n = rest.find(']').filter(|&n| n < 400 && !rest[..n].contains('\n'))?;
+    Some(at + n + 2)
 }
 /// Quotes around a name dropped, however they were nested or left unbalanced: "'Name'",
 /// "\"Name\"", “Name”, a stray opening or closing quote alone.

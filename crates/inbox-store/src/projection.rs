@@ -19,6 +19,27 @@ pub(crate) fn newest(c: &str, what: &str) -> String {
 }
 pub const INBOXES: &str = "@inboxes";
 pub const STARRED: &str = "@starred";
+/// The local Inbox shows conversations whose latest message is at most 30 days old.
+pub(crate) fn inbox_cutoff(now_ms: i64) -> i64 {
+    now_ms.saturating_sub(30 * 86_400_000)
+}
+
+#[derive(Clone, Copy)]
+pub struct ListScope<'a> {
+    pub id: &'a str,
+    pub(crate) since: i64,
+}
+
+impl ListScope<'_> {
+    // slot_date can skip the archive; a returned reminder may sort above its actual last message.
+    fn slots(self, parameter: &str, index: &str) -> String {
+        let last = if self.since == i64::MIN { String::new() } else {
+            format!(" AND EXISTS(SELECT 1 FROM conversations c WHERE (c.a,c.id)=(s.a,s.id) AND c.last_ms>={parameter})")
+        };
+        format!("(SELECT s.* FROM scope_slot s {index} WHERE s.scope=?1 AND s.date>={parameter}{last})")
+    }
+}
+
 /// Bumped when every conversation must be published again (new scopes, new filing).
 const PROJECTION_SCHEMA: i64 = 3;
 /// After it: one step of its own, for the conversations it is about (below).
@@ -222,11 +243,31 @@ impl Store {
         )?;
         Ok(())
     }
+    pub fn list_scope<'a>(&self, id: &'a str, now_ms: i64) -> Result<ListScope<'a>> {
+        let inbox = id == INBOXES || self.db.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM collections WHERE id=?1 AND role='inbox')"
+        )?.query_row([id], |r| r.get::<_, bool>(0))?;
+        Ok(ListScope { id, since: if inbox { inbox_cutoff(now_ms) } else { i64::MIN } })
+    }
+    /// The accounts shown, as the catalog lists them, without its counts (a row needs only whose
+    /// addresses are the person's: the whole catalog takes 20 ms on a large profile).
+    pub fn shown_accounts(&self) -> Result<Vec<AccountInfo>> {
+        Ok(self.db.prepare_cached("SELECT id,name,kind,identity_name,endpoint,hue,filing FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic') ORDER BY rowid")?
+        .query_map([],|r|Ok(AccountInfo{id:r.get(0)?,name:r.get(1)?,kind:r.get(2)?,owner:r.get(3)?,address:r.get(4)?,hue:r.get(5)?,filing:r.get(6)?}))?.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
     pub fn catalog(&self) -> Result<Catalog> {
-        let accounts=self.db.prepare_cached("SELECT id,name,kind,identity_name,endpoint,hue,filing FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic') ORDER BY rowid")?
-        .query_map([],|r|Ok(AccountInfo{id:r.get(0)?,name:r.get(1)?,kind:r.get(2)?,owner:r.get(3)?,address:r.get(4)?,hue:r.get(5)?,filing:r.get(6)?}))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let accounts=self.shown_accounts()?;
         let mut counts=self.db.prepare_cached("SELECT scope,sum(n),sum(n*u) FROM scope_tally WHERE a IN(SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic')) GROUP BY scope")?
         .query_map([],|r|Ok((r.get::<_,String>(0)?,Count{total:r.get(1)?,unread:r.get(2)?})))?.collect::<rusqlite::Result<std::collections::HashMap<_,_>>>()?;
+        let since = inbox_cutoff(inbox_api::LocalClock::now().now_ms);
+        let scope = ListScope { id: INBOXES, since };
+        let sql = format!("SELECT count(*),coalesce(sum(u),0) FROM {} WHERE a IN(SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic'))", scope.slots("?2", ""));
+        let mut recent = self.db.prepare_cached(&sql)?;
+        let inboxes = self.db.prepare_cached("SELECT id FROM collections WHERE role='inbox'")?
+            .query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        for scope in inboxes.into_iter().chain(std::iter::once(INBOXES.to_owned())) {
+            counts.insert(scope.clone(), recent.query_row(params![scope, since], |r| Ok(Count { total: r.get(0)?, unread: r.get(1)? }))?);
+        }
         let mut boxes = Vec::new();
         let mut q=self.db.prepare_cached(if accounts.iter().any(|a|a.kind=="google"){
              "SELECT id,name,role FROM collections b WHERE a=?1 AND NOT EXISTS(SELECT 1 FROM retired_google_label l WHERE l.a=b.a AND l.id=b.id) ORDER BY rowid"
@@ -317,33 +358,38 @@ impl Store {
             starred: counts.remove(STARRED).unwrap_or_default(),
         })
     }
-    /// Cards for given conversations as they appear in one scope (primary-key lookups).
+    /// Cards for given conversations as they appear in one scope, in the order asked (keys not
+    /// in it are left out): one statement for up to 500 at a time (a statement and the account's
+    /// own addresses per key cost half a millisecond each, 30 ms for a page of search results).
     pub fn cards_for(&self, scope: &str, keys: &[(String, String)]) -> Result<Vec<Card>> {
-        let mut out = vec![];
-        for (a, id) in keys {
-            out.extend(self.read_cards_in(scope, Some(a), Some(id))?);
+        let mut found: std::collections::HashMap<(String, String), Card> = std::collections::HashMap::new();
+        for chunk in keys.chunks(500) {
+            let list = serde_json::to_string(&chunk.iter().map(|(a, id)| [a, id]).collect::<Vec<_>>()).map_err(|_| Error::Invalid("card keys"))?;
+            for c in self.read_cards_where(scope, None, None, Some(&list))? {
+                found.insert((c.account.clone(), c.id.clone()), c);
+            }
         }
-        Ok(out)
+        Ok(keys.iter().filter_map(|k| found.remove(k)).collect())
     }
     pub fn matching_cards(&self, scope: &str, id: Option<&str>) -> Result<Vec<Card>> {
         self.read_cards_in(scope, None, id)
     }
-    pub fn stack_senders(&self, scope: &str, kind: &str) -> Result<Vec<String>> {
-        Ok(self.db.prepare_cached(&format!("SELECT last.author FROM scope_slot x CROSS JOIN entries last ON last.row_id={}
+    pub fn stack_senders(&self, scope: ListScope<'_>, kind: &str) -> Result<Vec<String>> {
+        Ok(self.db.prepare_cached(&format!("SELECT last.author FROM {} x CROSS JOIN entries last ON last.row_id={}
      WHERE x.scope=?1 AND x.kind=?2 AND x.a IN (SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic'))
-     GROUP BY last.author ORDER BY max(x.date) DESC,min(x.id) LIMIT 6", newest("x.a,x.id", "e.row_id")))?.query_map([scope,kind],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?)
+     GROUP BY last.author ORDER BY max(x.date) DESC,min(x.id) LIMIT 6", scope.slots("?3", ""), newest("x.a,x.id", "e.row_id")))?.query_map(params![scope.id,kind,scope.since],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?)
     }
     /// The stack label needs only the first date and the senders. Read its prefix
     /// on slot_kind in the same order as the cards, without loading card details.
-    pub fn top_cards(&self, scope: &str, kind: &str, limit: usize) -> Result<Vec<StackHead>> {
+    pub fn top_cards(&self, scope: ListScope<'_>, kind: &str, limit: usize) -> Result<Vec<StackHead>> {
         let sql = format!("SELECT x.date,last.author,last.endpoint
-            FROM scope_slot x CROSS JOIN entries last ON last.row_id={}
+            FROM {} x CROSS JOIN entries last ON last.row_id={}
             WHERE x.scope=?1 AND x.kind=?2 AND x.a IN (
                 SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(
                     SELECT 1 FROM accounts WHERE kind!='synthetic'))
-            ORDER BY x.date DESC,x.a,x.id LIMIT ?3", newest("x.a,x.id", "e.row_id"));
+            ORDER BY x.date DESC,x.a,x.id LIMIT ?3", scope.slots("?4", ""), newest("x.a,x.id", "e.row_id"));
         Ok(self.db.prepare_cached(&sql)?
-            .query_map(params![scope, kind, limit], |r| {
+            .query_map(params![scope.id, kind, limit, scope.since], |r| {
                 Ok(StackHead {
                     date: r.get(0)?,
                     sender: r.get(1)?,
@@ -353,11 +399,20 @@ impl Store {
             .collect::<rusqlite::Result<_>>()?)
     }
     fn read_cards_in(&self, scope: &str, account: Option<&str>, id: Option<&str>) -> Result<Vec<Card>> {
-        let pred = match (id, account) {
-            (Some(_), Some(_)) => " AND x.id=?2 AND x.a=?3",
-            (Some(_), None) => " AND x.id=?2",
+        self.read_cards_where(scope, account, id, None)
+    }
+    /// read_cards_in, or with `keys` (a JSON list of [account, conversation]) those conversations.
+    fn read_cards_where(&self, scope: &str, account: Option<&str>, id: Option<&str>, keys: Option<&str>) -> Result<Vec<Card>> {
+        let sc = self.list_scope(scope, inbox_api::LocalClock::now().now_ms)?;
+        let pred = match (keys, id, account) {
+            (Some(_), _, _) => "",
+            (None, Some(_), Some(_)) => " AND x.id=?2 AND x.a=?3",
+            (None, Some(_), None) => " AND x.id=?2",
             _ => "",
         };
+        // Keys drive the join, each looked up by the slot's primary key (an IN list over the
+        // scope read the whole scope: 140 ms for a page of search results).
+        let (keyed, on) = if keys.is_some() { ("(SELECT value->>0 ka,value->>1 kid FROM json_each(?5)) k CROSS JOIN ", " ON (x.a,x.id)=(k.ka,k.kid)") } else { ("", "") };
         let sql=format!("SELECT x.a,x.id,c.title,x.date,x.kind,x.team,x.u,x.f,
      EXISTS(SELECT 1 FROM entries e CROSS JOIN parts p ON (e.a,e.id)=(p.a,p.entry) AND p.filename IS NOT NULL WHERE (e.a,e.conversation)=(c.a,c.id)) OR EXISTS(SELECT 1 FROM entries e CROSS JOIN mail_signals s ON (s.a,s.entry)=(e.a,e.id) WHERE (e.a,e.conversation)=(c.a,c.id) AND s.bits&128 AND EXISTS(SELECT 1 FROM accounts ac WHERE ac.id=e.a AND ac.kind='google')) OR EXISTS(SELECT 1 FROM entries e CROSS JOIN server_attachment g ON (g.a,g.entry)=(e.a,e.id) WHERE (e.a,e.conversation)=(c.a,c.id)),x.invite,
      (SELECT count(*) FROM entries e WHERE (e.a,e.conversation)=(c.a,c.id) AND {real}),last.author,substr(coalesce(nullif(last.preview,''),(SELECT text FROM imap_snippet WHERE (a,entry)=(last.a,last.id)),''),1,2048),last.endpoint,
@@ -365,14 +420,14 @@ impl Store {
        EXISTS(SELECT 1 FROM entries e CROSS JOIN memberships m ON (m.a,m.entry)=(e.a,e.id) CROSS JOIN collections b ON (b.a,b.id)=(m.a,m.box) WHERE (e.a,e.conversation)=(c.a,c.id) AND b.role='drafts')
         OR EXISTS(SELECT 1 FROM compose_draft d WHERE d.a=c.a AND json_extract(d.data,'$.thread')=c.id),
        coalesce((SELECT basis FROM filing f WHERE (f.a,f.id)=(c.a,c.id)),''),last.id
-     FROM scope_slot x CROSS JOIN conversations c ON (c.a,c.id)=(x.a,x.id) CROSS JOIN entries last ON last.row_id={last}
+     FROM {keyed}{slots} x{on} CROSS JOIN conversations c ON (c.a,c.id)=(x.a,x.id) CROSS JOIN entries last ON last.row_id={last}
      WHERE x.scope=?1 {pred} AND x.a IN(SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic'))
-     ORDER BY x.date DESC,x.a,x.id", real = real("e"), draft = draft("e"), last = newest("c.a,c.id", "e.row_id"));
+     ORDER BY x.date DESC,x.a,x.id", slots = sc.slots("?4", ""), real = real("e"), draft = draft("e"), last = newest("c.a,c.id", "e.row_id"));
         self
             .db
             .prepare_cached(&sql)?
             .query_map(
-                rusqlite::params_from_iter([Some(scope), id, account].into_iter().flatten()),
+                rusqlite::params_from_iter([Some(scope), id, account].into_iter().map(|v| rusqlite::types::Value::from(v.map(str::to_owned))).chain([rusqlite::types::Value::Integer(sc.since)]).chain(keys.map(|k| rusqlite::types::Value::Text(k.to_owned())))),
                 |r| {
                     Ok(Card {
                         account: r.get(0)?,
@@ -402,7 +457,9 @@ impl Store {
     }
     /// Every (conversation, member) in a scope for an account, as scoped_targets gives one.
     pub fn scoped_targets_all(&self, scope: &str, a: &str) -> Result<Vec<(String, Vec<String>)>> {
-        let convs: Vec<String> = self.db.prepare_cached("SELECT id FROM scope_slot WHERE scope=?1 AND a=?2 ORDER BY date DESC,id")?.query_map([scope, a], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        let sc = self.list_scope(scope, inbox_api::LocalClock::now().now_ms)?;
+        let sql = format!("SELECT id FROM {} WHERE a=?2 ORDER BY date DESC,id", sc.slots("?3", ""));
+        let convs: Vec<String> = self.db.prepare_cached(&sql)?.query_map(params![scope, a, sc.since], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         // One statement for every conversation (was built and prepared per conversation).
         let sql = self.targets_sql(a)?;
         let mut q = self.db.prepare_cached(&sql)?;
@@ -761,6 +818,7 @@ impl Store {
     #[allow(clippy::type_complexity)]
     pub fn slot_changes(&self, scope: &str, since: u64, limit: usize) -> Result<Option<(u64, Vec<(String, String, String, Option<i64>, Option<i64>)>, bool)>> {
         let now = self.version()?;
+        let sc = self.list_scope(scope, inbox_api::LocalClock::now().now_ms)?;
         if !self.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='slot_change')")?.query_row([], |r| r.get::<_, bool>(0))? {
             return Ok(None);
         }
@@ -774,6 +832,19 @@ impl Store {
         let mut rows = st.query(params![scope, since as i64])?;
         while let Some(r) = rows.next()? {
             let (a, id, kind, date, old): (String, String, String, Option<i64>, Option<i64>) = (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?);
+            if sc.since != i64::MIN {
+                // An old backfill arrival never entered the visible inbox. Ordinary recent
+                // updates can still be patched; reload if a row crossed the window or a
+                // reminder's sort date could be newer than the actual conversation.
+                if kind == "appeared" && date.is_some_and(|d| d < sc.since) {
+                    continue;
+                }
+                if kind == "window" || date.into_iter().chain(old).any(|d| d < sc.since)
+                    || self.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM snoozes WHERE a=?1 AND conversation=?2 AND returned_ms>=?3)")?
+                        .query_row(params![a, id, sc.since], |r| r.get::<_, bool>(0))? {
+                    return Ok(None);
+                }
+            }
             match at.get(&(a.clone(), id.clone())) {
                 None => {
                     at.insert((a.clone(), id.clone()), net.len());
@@ -799,6 +870,28 @@ impl Store {
         let more = net.len() > limit;
         net.truncate(limit);
         Ok(Some((now, net, !more)))
+    }
+    /// Invalidate open inbox views when the clock alone changes which conversations belong.
+    pub fn advance_inbox_window(&mut self, before: i64, now: i64) -> Result<bool> {
+        let (from, to) = (inbox_cutoff(before.min(now)), inbox_cutoff(before.max(now)));
+        let tx = self.db.transaction()?;
+        let crossed: bool = tx.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM conversations c INDEXED BY by_date CROSS JOIN scope_slot x
+             ON (x.scope,x.a,x.id)=('@inboxes',c.a,c.id) WHERE c.last_ms>=?1 AND c.last_ms<?2)"
+        )?.query_row(params![from, to], |r| r.get(0))?;
+        if crossed {
+            tx.execute("UPDATE projection_rev SET value=value+1", [])?;
+            // A profile without the optional change feed already reloads its lists.
+            if tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='slot_change')", [], |r| r.get::<_, bool>(0))? {
+                tx.execute("INSERT INTO slot_change(rev,scope,a,id,kind)
+                    SELECT (SELECT value FROM projection_rev),x.scope,x.a,x.id,'window'
+                    FROM conversations c INDEXED BY by_date CROSS JOIN scope_slot x ON (x.a,x.id)=(c.a,c.id)
+                    WHERE c.last_ms>=?1 AND c.last_ms<?2 AND (x.scope='@inboxes' OR
+                        x.scope IN (SELECT id FROM collections WHERE a=x.a AND role='inbox'))", params![from, to])?;
+            }
+        }
+        tx.commit()?;
+        Ok(crossed)
     }
     pub fn version(&self) -> Result<u64> {
         Ok(self
@@ -826,7 +919,19 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
-    pub fn bins(&self, scope: &str) -> Result<Vec<Bin>> {
+    pub fn bins(&self, scope: ListScope<'_>) -> Result<Vec<Bin>> {
+        if scope.since != i64::MIN {
+            let sql = format!("SELECT x.kind,x.team,x.invite,coalesce(o.u,x.u) fresh,
+                x.date-(((x.date+z.offset_ms)%86400000+86400000)%86400000) day,count(*),sum(x.u)
+                FROM {} x CROSS JOIN projection_zone z LEFT JOIN fresh_old o ON (o.a,o.id)=(x.a,x.id)
+                WHERE x.a IN(SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic'))
+                GROUP BY x.kind,x.team,x.invite,fresh,day", scope.slots("?2", "INDEXED BY slot_date"));
+            return Ok(self.db.prepare_cached(&sql)?.query_map(params![scope.id, scope.since], |r| Ok(Bin {
+                facet: Facet { kind: r.get(0)?, team: r.get(1)?, invite: r.get(2)?, fresh: r.get(3)? },
+                day: r.get(4)?, count: Count { total: r.get(5)?, unread: r.get(6)? },
+            }))?.collect::<rusqlite::Result<_>>()?);
+        }
+        let scope = scope.id;
         let mut out = std::collections::BTreeMap::<(Facet, i64), Count>::new();
         let mut q=self.db.prepare_cached("SELECT kind,team,invite,u,day,sum(n) FROM scope_tally WHERE scope=?1 AND a IN(SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic')) GROUP BY kind,team,invite,u,day")?;
         for item in q.query_map([scope], |r| {
@@ -888,9 +993,9 @@ impl Store {
     /// Select only a visible segment of the virtual list; totals come from bins, not these rows.
     /// How many of a segment's rows are dated at or after `cutoff` (UTC ms): the ordinal of
     /// the first row older than it, for "Go to date".
-    pub fn segment_newer(&self, scope: &str, facets: Option<&[Facet]>, span: Option<(i64, i64)>, cutoff: i64, unread_only: bool) -> Result<usize> {
+    pub fn segment_newer(&self, scope: ListScope<'_>, facets: Option<&[Facet]>, span: Option<(i64, i64)>, cutoff: i64, unread_only: bool) -> Result<usize> {
         use rusqlite::types::Value;
-        let mut args = vec![Value::Text(scope.into()), Value::Integer(cutoff)];
+        let mut args = vec![Value::Text(scope.id.into()), Value::Integer(cutoff), Value::Integer(scope.since)];
         let mut conditions = if unread_only { String::from(" AND x.u=1") } else { String::new() };
         let single = facets.and_then(|f| f.first().filter(|one| f.iter().all(|v| v.kind == one.kind)));
         if let Some(f) = single {
@@ -916,21 +1021,21 @@ impl Store {
             }
             conditions.push(')');
         }
-        let mut bind = 2;
+        let mut bind = 3;
         let conditions = conditions.chars().map(|c| if c == '?' { bind += 1; format!("?{bind}") } else { c.to_string() }).collect::<String>();
-        let sql = format!("SELECT count(*) FROM scope_slot x LEFT JOIN fresh_old o ON(o.a,o.id)=(x.a,x.id) WHERE x.scope=?1 AND x.date>=?2 AND x.a IN(SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic')){conditions}");
+        let sql = format!("SELECT count(*) FROM {} x LEFT JOIN fresh_old o ON(o.a,o.id)=(x.a,x.id) WHERE x.scope=?1 AND x.date>=?2 AND x.a IN(SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic')){conditions}", scope.slots("?3", ""));
         Ok(self.db.prepare_cached(&sql)?.query_row(rusqlite::params_from_iter(args), |r| r.get::<_, i64>(0))? as usize)
     }
     /// Conversations per local month in a scope, newest first: (year, month 1-12, count), for a
     /// date bubble on the scroll bar.
-    pub fn month_counts(&self, scope: &str, offset_ms: i64) -> Result<Vec<(i32, u8, usize)>> {
-        Ok(self.db.prepare_cached("SELECT CAST(strftime('%Y',(date+?2)/1000,'unixepoch') AS INTEGER),CAST(strftime('%m',(date+?2)/1000,'unixepoch') AS INTEGER),count(*) FROM scope_slot WHERE scope=?1 GROUP BY 1,2 ORDER BY 1 DESC,2 DESC")?
-            .query_map(rusqlite::params![scope, offset_ms], |r| Ok((r.get::<_, i32>(0)?, r.get::<_, i64>(1)? as u8, r.get::<_, i64>(2)? as usize)))?
+    pub fn month_counts(&self, scope: ListScope<'_>, offset_ms: i64) -> Result<Vec<(i32, u8, usize)>> {
+        Ok(self.db.prepare_cached(&format!("SELECT CAST(strftime('%Y',(date+?2)/1000,'unixepoch') AS INTEGER),CAST(strftime('%m',(date+?2)/1000,'unixepoch') AS INTEGER),count(*) FROM {} GROUP BY 1,2 ORDER BY 1 DESC,2 DESC", scope.slots("?3", "")))?
+            .query_map(rusqlite::params![scope.id, offset_ms, scope.since], |r| Ok((r.get::<_, i32>(0)?, r.get::<_, i64>(1)? as u8, r.get::<_, i64>(2)? as usize)))?
             .collect::<rusqlite::Result<_>>()?)
     }
     pub fn segment(
         &self,
-        scope: &str,
+        scope: ListScope<'_>,
         facets: Option<&[Facet]>,
         span: Option<(i64, i64)>,
         skip: usize,
@@ -939,9 +1044,10 @@ impl Store {
     ) -> Result<Vec<(Card, bool)>> {
         use rusqlite::types::Value;
         let mut args = vec![
-            Value::Text(scope.into()),
+            Value::Text(scope.id.into()),
             Value::Integer(skip as i64),
             Value::Integer(limit as i64),
+            Value::Integer(scope.since),
         ];
         let mut conditions = if unread_only { String::from(" AND x.u=1") } else { String::new() };
         let single =
@@ -975,7 +1081,7 @@ impl Store {
             }
             conditions.push(')');
         }
-        let mut bind = 3;
+        let mut bind = 4;
         let conditions = conditions
             .chars()
             .map(|c| {
@@ -988,11 +1094,11 @@ impl Store {
             })
             .collect::<String>();
         let index = if single.is_some() {
-            "slot_kind"
+            "INDEXED BY slot_kind"
         } else {
-            "slot_date"
+            "INDEXED BY slot_date"
         };
-        let sql=format!("WITH batch AS MATERIALIZED(SELECT x.*,coalesce(o.u,x.u) fresh FROM scope_slot x INDEXED BY {index}
+        let sql=format!("WITH batch AS MATERIALIZED(SELECT x.*,coalesce(o.u,x.u) fresh FROM {slots} x
       LEFT JOIN fresh_old o ON(o.a,o.id)=(x.a,x.id) WHERE x.scope=?1 AND x.a IN(SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic'))
       {conditions} ORDER BY x.date DESC,x.a,x.id LIMIT ?3 OFFSET ?2)
       SELECT x.a,x.id,c.title,x.date,x.kind,x.team,x.u,x.f,
@@ -1003,7 +1109,7 @@ impl Store {
         OR EXISTS(SELECT 1 FROM compose_draft d WHERE d.a=c.a AND json_extract(d.data,'$.thread')=c.id),
        coalesce((SELECT basis FROM filing f WHERE (f.a,f.id)=(c.a,c.id)),''),last.id
        FROM batch x JOIN conversations c ON(c.a,c.id)=(x.a,x.id) JOIN entries last ON last.row_id={last}
-       ORDER BY x.date DESC,x.a,x.id", real = real("e"), draft = draft("e"), last = newest("x.a,x.id", "e.row_id"));
+       ORDER BY x.date DESC,x.a,x.id", slots = scope.slots("?4", index), real = real("e"), draft = draft("e"), last = newest("x.a,x.id", "e.row_id"));
         self
             .db
             .prepare_cached(&sql)?
@@ -1188,12 +1294,12 @@ impl Store {
 impl Store {
     pub fn group_keys(
         &self,
-        sc: &str,
+        sc: ListScope<'_>,
         kinds: &std::collections::BTreeSet<String>,
     ) -> Result<Vec<(String, String)>> {
         let mut keys = vec![];
         for kind in kinds {
-            keys.extend(self.db.prepare_cached("SELECT a,id FROM scope_slot WHERE scope=?1 AND kind=?2 AND a IN(SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic')) ORDER BY date DESC,a,id")?.query_map([sc,kind],|r|Ok((r.get(0)?,r.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?);
+            keys.extend(self.db.prepare_cached(&format!("SELECT a,id FROM {} WHERE scope=?1 AND kind=?2 AND a IN(SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic')) ORDER BY date DESC,a,id", sc.slots("?3", "")))?.query_map(params![sc.id,kind,sc.since],|r|Ok((r.get(0)?,r.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?);
         }
         Ok(keys)
     }

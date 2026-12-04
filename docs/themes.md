@@ -1,7 +1,7 @@
 # Themes
 
-Crypt comes with two themes, each with a light and a dark form: **Slate** (the default) and
-**OpenCode**. You can make your own: a theme is one small JSON file that starts from a built-in
+Crypt comes with two themes, each with a light and a dark form: **OpenCode** (the default) and
+**Slate**. You can make your own: a theme is one small JSON file that starts from a built-in
 and changes only the colours you name. Crypt reads your theme files when it opens and again
 whenever you save one, without a restart.
 
@@ -123,7 +123,7 @@ Settings › Appearance shows one line for it, such as
 > broken.json isn't loaded: expected `,` or `}` at line 5 column 5
 
 Fix the file and save it: the line goes and the theme appears. If the theme you chose is missing or
-broken, Crypt draws Slate meanwhile and goes back to your theme once the file reads again.
+broken, Crypt draws OpenCode meanwhile and goes back to your theme once the file reads again.
 
 ## For agents and the command line
 

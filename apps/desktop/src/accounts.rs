@@ -398,9 +398,9 @@ impl Form {
     /// Whose the sheet shows the address to be: what it's recognised as. Until then (the part
     /// after the "@" being edited, or its lookup out), the provider shown stays, so one provider
     /// changes straight to another; with no domain at all (no "@" left, the field cleared too),
-    /// no one's.
+    /// or more than one "@" (two addresses run together: not one provider's), no one's.
     pub fn target(&self) -> Option<Look> {
-        if !self.address.text.contains('@') {
+        if self.address.text.matches('@').count() != 1 {
             return None;
         }
         self.recognised().unwrap_or_else(|| self.look.clone())
@@ -604,8 +604,8 @@ impl Form {
         if typed.is_empty() && user.is_empty() {
             return Err((Field::Address, "Fill in your email address."));
         }
-        if !typed.is_empty() && !looks_like_address(typed) {
-            return Err((Field::Address, crate::words::NOT_AN_ADDRESS));
+        if let Some(why) = Some(typed).filter(|t| !t.is_empty()).and_then(address_problem) {
+            return Err((Field::Address, why));
         }
         if name.is_empty() {
             return Err((Field::Name, "Give the account a name."));
@@ -807,10 +807,27 @@ fn same_domain(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b) || source_is_loopback(a) && source_is_loopback(b) || a.contains('.') && crate::mail::glance::registrable(a) == crate::mail::glance::registrable(b)
 }
 
-/// An address with a name, an @ and a domain with a dot in it.
+/// An address with a name, one @ and a domain of dotted names.
 pub fn looks_like_address(a: &str) -> bool {
-    let Some((user, domain)) = a.split_once('@') else { return false };
-    !user.is_empty() && !a.contains(char::is_whitespace) && domain.contains('.') && !domain.starts_with('.') && !domain.ends_with('.')
+    address_problem(a).is_none()
+}
+
+/// Why what was typed can't be one address, in the words the field says under it; None when it
+/// can be. Require exactly one "@", a name before it with no spaces, and a domain of two or
+/// more names joined by dots, each of
+/// letters, digits and hyphens, not starting or ending with a hyphen.
+pub fn address_problem(a: &str) -> Option<&'static str> {
+    let a = a.trim();
+    if a.matches('@').count() > 1 {
+        return Some(crate::words::TWO_ADDRESSES);
+    }
+    let Some((user, domain)) = a.split_once('@') else { return Some(crate::words::NOT_AN_ADDRESS) };
+    let label = |l: &str| !l.is_empty() && l.len() <= 63 && !l.starts_with('-') && !l.ends_with('-') && l.chars().all(|c| c.is_alphanumeric() || c == '-');
+    let names: Vec<&str> = domain.split('.').collect();
+    if user.is_empty() || user.starts_with('.') || user.ends_with('.') || a.contains(char::is_whitespace) || names.len() < 2 || !names.iter().all(|l| label(l)) {
+        return Some(crate::words::NOT_AN_ADDRESS);
+    }
+    None
 }
 
 /// A provider's own domain the address's domain is one edit away from ("outlok.com" for

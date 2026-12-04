@@ -475,13 +475,158 @@ pub fn estimate(look: RowLook) -> f32 {
     column::row_height(look.density, look.narrow)
 }
 
+/// How long the macOS display link stays warm after a trackpad/wheel scroll move so CoreVideo
+/// doesn't tear down and restart pacing between consecutive OS scroll and momentum events.
+/// Covers AppKit's ~50 ms touch-end to momentum-begin gap plus display refresh jitter.
+#[cfg(target_os = "macos")]
+const SCROLL_PACE_TAIL: std::time::Duration = std::time::Duration::from_millis(180);
+
+/// Critically-damped glide spring for discrete notched mouse-wheel ticks (`!ev.precise`).
+/// Rune snaps this to instant automatically under Reduce Motion or settled commits.
+const WHEEL_GLIDE: rune::Spring = rune::Spring::new(0.14, 0.0);
+
+/// Window (seconds on the frame clock) in which consecutive discrete mouse-wheel ticks chain
+/// onto the running glide's target.
+const WHEEL_CHAIN_SECS: f64 = 0.30;
+
+/// Rune's macOS `LINE_POINTS` multiplier for non-precise `MouseScrollDelta::LineDelta`.
+#[cfg(target_os = "macos")]
+const RUNE_MAC_LINE_POINTS: f32 = 40.0;
+
+#[derive(Clone, Copy)]
+struct WheelGoal {
+    target: f32,
+    start: f32,
+    at: f64,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ScrollTrack {
+    y: f32,
+    max: f32,
+    wheel_goal: Option<WheelGoal>,
+    #[cfg(target_os = "macos")]
+    pace_until: Option<std::time::Instant>,
+}
+
 thread_local! {
-    static SCROLLED: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
+    static SCROLL: std::cell::Cell<ScrollTrack> = const { std::cell::Cell::new(ScrollTrack {
+        y: 0.0,
+        max: 0.0,
+        wheel_goal: None,
+        #[cfg(target_os = "macos")]
+        pace_until: None,
+    }) };
 }
 
 /// How far the list is scrolled, as last drawn.
 pub fn scrolled() -> f32 {
-    SCROLLED.with(std::cell::Cell::get)
+    SCROLL.with(|s| s.get().y)
+}
+
+/// Whether the macOS display link should stay running for an active list scroll or momentum coast.
+#[cfg(target_os = "macos")]
+pub fn pacing_scroll() -> bool {
+    SCROLL.with(|s| {
+        let mut st = s.get();
+        let active = st.pace_until.is_some_and(|until| std::time::Instant::now() < until);
+        if !active && st.pace_until.is_some() {
+            st.pace_until = None;
+            s.set(st);
+        }
+        active
+    })
+}
+
+fn note_scroll_offset(at: rune::ScrollPos) {
+    let (scrolled, _instant, _now) = rune::scroll_watch_state();
+    SCROLL.with(|s| {
+        let mut st = s.get();
+        let prev_y = st.y;
+        st.y = at.offset[1];
+        st.max = at.max[1];
+        if let Some(g) = st.wheel_goal {
+            let lo = g.start.min(g.target) - 2.0;
+            let hi = g.start.max(g.target) + 2.0;
+            if (st.y - g.target).abs() < 0.25 || st.y < lo || st.y > hi {
+                st.wheel_goal = None;
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if scrolled && st.wheel_goal.is_none() && (st.y - prev_y).abs() > 0.01 {
+            st.pace_until = Some(std::time::Instant::now() + SCROLL_PACE_TAIL);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (scrolled, prev_y);
+        s.set(st);
+    });
+}
+
+/// Keeps macOS display-link pacing warm through trackpad gestures and momentum without altering
+/// precise 1:1 OS pixel deltas, and smooth-glides discrete notched mouse-wheel ticks at one row
+/// per line unit (matching `NSTableView`'s row-height `verticalLineScroll`).
+fn wheel_list<S: Host>(look: RowLook, _s: &mut S, ev: rune::WheelEvent, tx: &mut rune::Tx) -> bool {
+    if ev.precise {
+        SCROLL.with(|s| {
+            let mut st = s.get();
+            st.wheel_goal = None;
+            #[cfg(target_os = "macos")]
+            {
+                if ev.phase == rune::GesturePhase::Ended && ev.momentum {
+                    st.pace_until = None;
+                } else {
+                    st.pace_until = Some(std::time::Instant::now() + SCROLL_PACE_TAIL);
+                }
+            }
+            s.set(st);
+        });
+        #[cfg(target_os = "macos")]
+        if !(ev.phase == rune::GesturePhase::Ended && ev.momentum) {
+            tx.wake_after(std::time::Duration::ZERO);
+        }
+        return false;
+    }
+    if ev.dy == 0.0 || ev.dx.abs() > ev.dy.abs() || ev.mods.ctrl || ev.mods.cmd {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    let step = -ev.dy * (estimate(look) / RUNE_MAC_LINE_POINTS);
+    #[cfg(not(target_os = "macos"))]
+    let step = {
+        let _ = look;
+        -ev.dy
+    };
+    let now = tx.clock();
+    let target = SCROLL.with(|s| {
+        let mut st = s.get();
+        if st.max <= 0.0 {
+            return None;
+        }
+        let base = match st.wheel_goal {
+            Some(g)
+                if now - g.at <= WHEEL_CHAIN_SECS
+                    && (g.target - st.y) * step >= 0.0
+                    && st.y >= g.start.min(g.target) - 2.0
+                    && st.y <= g.start.max(g.target) + 2.0 =>
+            {
+                g.target
+            }
+            _ => st.y,
+        };
+        let target = (base + step).clamp(0.0, st.max);
+        if (target - st.y).abs() < 0.01 {
+            st.wheel_goal = None;
+            s.set(st);
+            return None;
+        }
+        st.wheel_goal = Some(WheelGoal { target, start: st.y, at: now });
+        s.set(st);
+        Some(target)
+    });
+    let Some(target) = target else { return false };
+    tx.live_only();
+    tx.scroll_to_with(KEY, 0.0, target, WHEEL_GLIDE);
+    true
 }
 
 fn step_tabs<S: Host>(s: &mut S, ev: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
@@ -643,9 +788,10 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
         // Where the list is scrolled to, for the person's place, and its tab's page's own
         // (shell/turn.rs keeps each tab's scroll).
         .on_scroll_offset(move |at: rune::ScrollPos| {
-            SCROLLED.with(|s| s.set(at.offset[1]));
+            note_scroll_offset(at);
             crate::shell::turn::note_scroll(&page, at.offset[1]);
         })
+        .on_wheel(move |s: &mut S, ev, tx| wheel_list(look, s, ev, tx))
         // Moving down, a row of what comes next stays in view (W15).
         .scroll_margin(margin(look, KEY))
         // Tab and Shift-Tab step the inbox's splits while the list has the keys.

@@ -53,6 +53,7 @@ impl Worker {
                             Err(_) => break,
                         }
                     }
+                    let _closed = source.close().await;
                     Ok((changes, gone))
                 })
                 .await;

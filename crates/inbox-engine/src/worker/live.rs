@@ -7,8 +7,9 @@ use super::*;
 pub(super) const FRESH_FOR: i64 = 15_000;
 /// How often to look for new mail while a window is active.
 pub(super) const FOREGROUND_POLL: Duration = Duration::from_secs(15);
-/// IDLE is renewed before servers drop it (RFC 2177: 29 minutes at most).
-const IDLE_MAX: Duration = Duration::from_secs(25 * 60);
+/// IDLE is renewed on the same connection well before servers or NATs silently drop it
+/// (RFC 2177 allows up to 29 minutes, but iCloud and home NATs often drop quiet sockets in ~10-15m).
+const IDLE_MAX: Duration = Duration::from_secs(10 * 60);
 /// Round 12: a Gmail account with a window active looks every 5 s (history.list, 2 units).
 pub(super) const FOREGROUND_POLL_GMAIL: Duration = Duration::from_secs(5);
 pub(super) fn interval(poll: Duration, foreground: bool, idling: bool, gmail: bool) -> Duration {
@@ -140,6 +141,21 @@ impl Worker {
         self.idlers.insert(a.into(), job);
         Ok(())
     }
+    /// Abort one account's IDLE task, or all of them (offline, sleep/wake).
+    pub(super) fn stop_idlers(&mut self, account: Option<&str>) {
+        match account {
+            Some(a) => {
+                if let Some(j) = self.idlers.remove(a) {
+                    j.abort();
+                }
+            }
+            None => {
+                for (_, j) in std::mem::take(&mut self.idlers) {
+                    j.abort();
+                }
+            }
+        }
+    }
     pub(super) fn finish_idle(&mut self, a: String, result: Result<bool>) {
         if self.idlers.remove(&a).is_none() || !self.accounts.contains_key(&a) {
             return;
@@ -158,7 +174,20 @@ impl Worker {
                 crate::log::ok_or_note("start_idle failed", self.start_idle(&a));
             }
             // The next successful round tries IDLE again; polling covers the gap.
-            Err(_) => {}
+            // While foreground, shorten the next poll to the non-idling interval at once.
+            Err(_) => {
+                let watched = self.watched(&a);
+                let gmail = self.google_clients.contains_key(&a);
+                if let Some(w) = self.accounts.get_mut(&a)
+                    && w.job.is_none()
+                    && w.state == SyncState::Idle
+                {
+                    let next = Instant::now() + interval(self.poll, self.foreground || watched, false, gmail);
+                    if next < w.due {
+                        w.due = next;
+                    }
+                }
+            }
         }
     }
 }

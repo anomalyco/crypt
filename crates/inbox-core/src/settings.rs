@@ -111,17 +111,17 @@ impl Accent {
 /// client has the numbers). A person's own theme files extend one of them (`crate::themes`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum Theme {
-    /// Cool slate greys and a sky blue, the shape of Superhuman's classic themes: the default.
-    #[default]
+    /// Cool slate greys and a sky blue.
     #[serde(rename = "slate")]
     Slate,
-    /// OpenCode's own neutral greys and blue.
+    /// OpenCode's own neutral greys and blue: the default.
+    #[default]
     #[serde(rename = "opencode")]
     OpenCode,
 }
 
 impl Theme {
-    pub const ALL: [Theme; 2] = [Theme::Slate, Theme::OpenCode];
+    pub const ALL: [Theme; 2] = [Theme::OpenCode, Theme::Slate];
 
     /// Its id in settings, files and controls.
     pub fn id(self) -> &'static str {

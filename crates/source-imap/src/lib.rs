@@ -414,17 +414,27 @@ impl Imap {
         if seen.len() != (exists-start+1) as usize || hits.is_empty() && start > 1 { return Err(cause); }
         Ok(hits.into_iter().collect())
     }
-    /// Wait in IDLE on the inbox (a connection of its own) until the server reports a change or
-    /// `max` passes (servers drop IDLE after 30 minutes; ask for less). True on a change.
+    /// Best-effort graceful LOGOUT on the underlying connection.
+    pub async fn logout(&self) {
+        self.state.lock().await.wire.logout().await;
+    }
+    /// Wait in IDLE on the inbox (a connection of its own) until the server reports a change,
+    /// renewing IDLE on the same connection every `renew` (servers and NATs drop quiet IDLEs
+    /// well under 30 minutes; renewing in-place avoids tearing down and re-logging in).
     /// Unsupported without the IDLE capability.
-    pub async fn idle_inbox(&self, max: std::time::Duration) -> Result<bool> {
+    pub async fn idle_inbox(&self, renew: std::time::Duration) -> Result<bool> {
         if !self.caps.iter().any(|c| c.eq_ignore_ascii_case("IDLE")) {
             return Err(Error::Unsupported);
         }
         let inbox = self.folders.values().find(|f| f.role == s::Role::Inbox).ok_or(Error::Unsupported)?;
         let mut st = self.state.lock().await;
         st.wire.examine(&inbox.name).await?;
-        st.wire.idle(max).await
+        loop {
+            if st.wire.idle(renew).await? {
+                st.wire.logout().await;
+                return Ok(true);
+            }
+        }
     }
     pub fn capabilities(&self) -> &[String] {
         &self.caps
@@ -733,14 +743,22 @@ impl Imap {
         if modseq == then && exists as usize == here.len() {
             return Ok(Some(empty(high)));
         }
-        // CHANGEDSINCE (and VANISHED) can otherwise return the entire folder in one
-        // reply. Keep the unchanged fast path; reconcile a large changed folder in windows.
-        if exists > 100_000 || here.len() > 100_000 {
+        // If a massive burst of >50k new arrivals happened since the last checkpoint, fall back
+        // to windowed reconciliation so UID SEARCH UID high+1:* stays well under reply_items.
+        if (exists as usize).saturating_sub(here.len()) > 50_000 {
             return Ok(None);
         }
         // New UIDs: above high (UIDs only grow in a generation). With QRESYNC an expunge may hide
         // new mail in the count, so they are always asked for when anything changed.
-        let mut new: Vec<u32> = if exists as usize > here.len() || ((self.qresync || self.gmail()) && modseq != then) { wire.search_uids(&format!("UID SEARCH UID {}:*", high.saturating_add(1))).await?.into_iter().filter(|u| *u > high).collect() } else { vec![] };
+        let mut new: Vec<u32> = if exists as usize > here.len() || ((self.qresync || self.gmail()) && modseq != then) {
+            match wire.search_uids(&format!("UID SEARCH UID {}:*", high.saturating_add(1))).await {
+                Ok(uids) => uids.into_iter().filter(|u| *u > high).collect(),
+                Err(Error::Limit) => return Ok(None),
+                Err(e) => return Err(e),
+            }
+        } else {
+            vec![]
+        };
         if !self.qresync && exists as usize != here.len() + new.len() {
             return Ok(None);
         }
@@ -748,23 +766,34 @@ impl Imap {
         let mut vanished: Vec<SequenceSet> = vec![];
         let mut changed_labels = Vec::new();
         if modseq != then && high > 0 {
-            let q = if self.qresync { format!("UID FETCH 1:{high} (UID FLAGS) (CHANGEDSINCE {then} VANISHED)") } else { format!("UID FETCH 1:{high} (UID FLAGS) (CHANGEDSINCE {then})") };
-            for d in wire.query(&q).await?.data {
-                match d {
-                    Data::Fetch { items, .. } => {
-                        if let Some((uid, unread, starred)) = mime::flags(items.as_ref())
-                            && let Some((key, before)) = here.get(&uid)
-                        {
-                            if self.gmail() {
-                                // MODSEQ advances on a label edit even if FLAGS are unchanged.
-                                changed_labels.push(uid);
-                            } else if *before != (unread, starred) {
-                                corrections.push_back(s::Change::Flags { entry: key.clone(), unread, starred });
+            // Partition 1..=high into disjoint UID ranges covering at most 50,000 known UIDs
+            // each so CHANGEDSINCE / VANISHED works on >100k-message folders (e.g. large iCloud
+            // inboxes) without exceeding Wire's 100k reply_items cap or falling back to a full
+            // multi-minute folder rescan on every new message.
+            for (lo, hi) in quick_ranges(here.keys().copied(), high, 50_000) {
+                let q = if self.qresync {
+                    format!("UID FETCH {lo}:{hi} (UID FLAGS) (CHANGEDSINCE {then} VANISHED)")
+                } else {
+                    format!("UID FETCH {lo}:{hi} (UID FLAGS) (CHANGEDSINCE {then})")
+                };
+                for d in wire.query(&q).await?.data {
+                    match d {
+                        Data::Fetch { items, .. } => {
+                            if let Some((uid, unread, starred)) = mime::flags(items.as_ref())
+                                && (lo..=hi).contains(&uid)
+                                && let Some((key, before)) = here.get(&uid)
+                            {
+                                if self.gmail() {
+                                    // MODSEQ advances on a label edit even if FLAGS are unchanged.
+                                    changed_labels.push(uid);
+                                } else if *before != (unread, starred) {
+                                    corrections.push_back(s::Change::Flags { entry: key.clone(), unread, starred });
+                                }
                             }
                         }
+                        Data::Vanished { earlier: true, known_uids } => vanished.push(known_uids),
+                        _ => {}
                     }
-                    Data::Vanished { earlier: true, known_uids } => vanished.push(known_uids),
-                    _ => {}
                 }
             }
         }
@@ -1616,6 +1645,12 @@ impl s::Source for Imap {
             Err(Error::Gone)
         })
     }
+    fn close(&self) -> s::Call<'_, ()> {
+        Box::pin(async {
+            self.logout().await;
+            Ok(())
+        })
+    }
     fn write_folders(&self) -> s::Call<'_, Vec<s::WritableFolder>> {
         Box::pin(self.writable_folders())
     }
@@ -1903,6 +1938,34 @@ fn in_set(set: &SequenceSet, uid: u32, high: u32) -> bool {
     })
 }
 
+/// Partition `1..=high` into disjoint inclusive UID ranges covering at most `chunk` known UIDs
+/// each (expects `known` sorted ascending). Every UID in `1..=high` belongs to exactly one range.
+fn quick_ranges(known: impl IntoIterator<Item = u32>, high: u32, chunk: usize) -> Vec<(u32, u32)> {
+    if high == 0 || chunk == 0 {
+        return vec![];
+    }
+    let mut ranges = Vec::new();
+    let mut lo = Some(1u32);
+    let mut count = 0usize;
+    for u in known {
+        if u > high {
+            break;
+        }
+        count += 1;
+        if count >= chunk {
+            if let Some(start) = lo {
+                ranges.push((start, u));
+            }
+            lo = u.checked_add(1).filter(|&next| next <= high);
+            count = 0;
+        }
+    }
+    if let Some(start) = lo {
+        ranges.push((start, high));
+    }
+    ranges
+}
+
 /// An IMAP SEARCH date ("26-Nov-2026") for a UTC time in milliseconds, the day before to allow
 /// for the server's zone (round 11).
 fn imap_day(ms: i64) -> String {
@@ -1919,4 +1982,19 @@ fn imap_day(ms: i64) -> String {
     let y = yoe + era * 400 + i64::from(m <= 2);
     const M: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     format!("{d:02}-{}-{y}", M[(m - 1).clamp(0, 11) as usize])
+}
+
+#[cfg(test)]
+mod quick_plan_tests {
+    use super::quick_ranges;
+
+    #[test]
+    fn partitions_large_uid_space_without_gaps_or_overlap() {
+        assert_eq!(quick_ranges(1..=10, 10, 50_000), vec![(1, 10)]);
+        assert_eq!(quick_ranges(1..=117_955, 144_290, 50_000), vec![(1, 50_000), (50_001, 100_000), (100_001, 144_290)]);
+        assert_eq!(quick_ranges([2, 5, 10, 20], 20, 2), vec![(1, 5), (6, 20)]);
+        assert_eq!(quick_ranges([2, 5, 10, 20], 25, 2), vec![(1, 5), (6, 20), (21, 25)]);
+        assert_eq!(quick_ranges(std::iter::empty(), 100, 50_000), vec![(1, 100)]);
+        assert_eq!(quick_ranges([u32::MAX], u32::MAX, 1), vec![(1, u32::MAX)]);
+    }
 }

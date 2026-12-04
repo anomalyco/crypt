@@ -2,6 +2,9 @@
 use crate::{Card, Count, Impostor, LocalClock, PresetId, Route, Tab};
 use serde::{Deserialize, Serialize};
 
+/// Search scope prefix for a saved inbox split. Ordinary mailbox searches include its history.
+pub const SPLIT_SCOPE: &str = "@split:";
+
 #[derive(Clone, Debug, PartialEq, Eq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub struct Key {
     pub account: String,
@@ -249,6 +252,40 @@ pub struct SearchPage {
     /// is left out. Search again to see new matches.
     pub changed: bool,
     pub rejected: Vec<Rejected>,
+    /// Who the words name: people and organisations (at most three, the first page only),
+    /// shown above the conversations. Empty when the words hold from: or to:.
+    #[serde(default)]
+    pub entities: Vec<EntityHit>,
+    /// The hits are best first (who they're with, the split, where the words matched, then how
+    /// recent), not newest first: no day headings among them, and `top` is 0.
+    #[serde(default)]
+    pub ranked: bool,
+}
+/// A person or an organisation the words name: matched by name, address or domain (a word's
+/// start, inside a word, or a letter or two off), the people the person writes to above those
+/// who only send. Choosing one scopes the search to it: `from:` and `address`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EntityHit {
+    pub kind: EntityKind,
+    /// As shown: a person's name, or an organisation's as its people write it ("ExampleCo"),
+    /// else its domain.
+    pub name: String,
+    /// A person's address, or an organisation's domain ("example.org"), lowercase.
+    pub address: String,
+    /// Byte ranges in `name` that match a word typed (its start); none for a match a typo away.
+    pub ranges: Vec<(usize, usize)>,
+    /// Conversations with them: theirs, and the person's to them.
+    pub conversations: usize,
+    /// The person has written to them.
+    pub written: bool,
+    /// Their newest message, or the person's newest to them, UTC ms.
+    pub last_ms: i64,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EntityKind {
+    Person,
+    Organisation,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Stack {

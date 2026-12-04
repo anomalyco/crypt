@@ -396,7 +396,7 @@ pub(super) async fn call(served: &Served, agents: &Agents, caller: &Caller, spec
                 Value::Null
             } else {
                 match agents.preferences.snapshot().await {
-                    Ok(snapshot) => snapshot["values"].get("theme").cloned().unwrap_or_else(|| json!("slate")),
+                    Ok(snapshot) => snapshot["values"].get("theme").cloned().unwrap_or_else(|| json!("opencode")),
                     Err(why) => return Ok(refusal(why)),
                 }
             };

@@ -141,6 +141,8 @@ struct Watch {
     /// When a round or a look for new mail last ended well (UTC ms, 0: none yet): the window
     /// coming forward within live::FRESH_FOR of it looks no further.
     fresh_ms: i64,
+    /// When IMAP writable-folder rights were last refreshed (avoid SELECTing every folder on every poll).
+    rights_checked: Option<Instant>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DialMode {
@@ -786,6 +788,7 @@ attach::clean_partial(&o.profile);
     w.send_setup_soon();
 
     let mut autopilot_due=Instant::now();
+    let mut inbox_checked=clock.now_ms;
     loop {if *stop.borrow(){break;}
       if w.peers.is_some(){w.mesh_look();}
       // The day tally follows the zone: after travel or a daylight-saving change, its days are
@@ -839,7 +842,12 @@ attach::clean_partial(&o.profile);
         _=tokio::time::sleep_until(open_due.unwrap_or_else(Instant::now).into()),if open_due.is_some()=>w.open_turn(None,false).await,
         ask=roles::turn(&mut asks,w.roles_due()),if w.peers.is_some()=>w.mesh_turn(ask),
         _=stop.changed()=>break,
-        _=tokio::time::sleep_until(autopilot_due.into())=>{w.autopilot_turn();autopilot_due=Instant::now()+Duration::from_secs(60);},
+        _=tokio::time::sleep_until(autopilot_due.into())=>{
+            let now=LocalClock::now().now_ms;
+            if w.store.advance_inbox_window(inbox_checked,now)? { w.changed(vec![],vec![],true,true,false,false)?; }
+            inbox_checked=now;
+            w.autopilot_turn();autopilot_due=Instant::now()+Duration::from_secs(60);
+        },
         req=commands.recv()=>if let Some((id,c,asker,key))=req{w.last_command=Instant::now();if key.is_some_and(|k|w.request_seen(id,k)){}else if let Err(f)=w.command(id,c,asker).await{w.reply(id,Err(f));}}else{break;},
         p=incoming.recv()=>if let Some(p)=p{match p{Push::CheckStep{command,reply}=>{
           let id=w.step_id;w.step_id+=1;w.check_steps.lock().unwrap_or_else(|p|p.into_inner()).insert(id,reply);
@@ -874,6 +882,9 @@ impl Worker {
             self.monitor = network::Monitor::start(self.push.clone());
             // A new helper is asked again to tell the system's sleep.
             self.mesh_monitor_started();
+            if self.auto {
+                self.watch_power();
+            }
         }
     }
     fn event(&self, e: Event) {
@@ -972,6 +983,7 @@ impl Worker {
                 front_due: true,
                 head_ms: 0,
                 fresh_ms: 0,
+                rights_checked: None,
             },
         );
     }
@@ -1129,7 +1141,9 @@ impl Worker {
         self.jobs.spawn(async move {
             let result = async {
                 let (src, _, _) = remote.open_source(&dir, false).await?;
-                Ok::<_, Fault>(src.place_counts(std::slice::from_ref(&inbox)).await?)
+                let counts = src.place_counts(std::slice::from_ref(&inbox)).await?;
+                let _closed = src.close().await;
+                Ok::<_, Fault>(counts)
             }
             .await;
             Done::StepCounts { request, a: a1, epoch, result }
@@ -1216,7 +1230,7 @@ impl Worker {
         if self.store.version()? != revision {
             return Err(Fault::Stale);
         }
-        let keys = list::targets(&self.store, &target, &q, self.clock)?;
+        let keys = list::targets(&self.store, &target, &q, LocalClock::now())?;
         if keys.iter().any(|k| self.accounts.contains_key(&k.account)) {
             return Err(Fault::ReadOnly);
         }
@@ -2944,7 +2958,23 @@ impl Worker {
         let send = self.push.clone();
         let a1 = a.to_owned();
         let refresh_aliases = gmail && self.store.aliases_due(a, submission::now())?;
-        let check_rights = !gmail && self.store.policy_enabled(a)?;
+        let policy_on = !gmail && self.store.policy_enabled(a)?;
+        let rights_known: BTreeSet<String> = if policy_on {
+            self.store
+                .write_rights(a)?
+                .flag_folders
+                .into_iter()
+                .map(|f| f.id)
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        let rights_force = policy_on
+            && (id.is_some()
+                || self
+                    .accounts
+                    .get(a)
+                    .is_none_or(|w| w.rights_checked.is_none_or(|t| t.elapsed() >= Duration::from_secs(6 * 3600))));
         let cooldown = self.accounts[a].cooldown.clone();
         let gmail_imap = matches!(&remote, google::Remote::Imap(c, _) if c.caps.split_whitespace().any(|v| v.eq_ignore_ascii_case("X-GM-EXT-1")) || matches!(c.host.as_str(), "imap.gmail.com" | "imap.googlemail.com"));
         let pace = Arc::new(pacing::Backfill::new(self.link.clone(), gmail_imap));
@@ -2982,7 +3012,18 @@ impl Worker {
                 let (mut src, folders, d, caps) = foreground.run(remote.clone().open(&dir, true)).await?;
                 let (tx, rx) = oneshot::channel();
                 let mut folder_problem = None;
-                let writable = if check_rights {
+                let folders_changed = policy_on
+                    && (d
+                        .collections
+                        .iter()
+                        .filter(|c| c.role != s::Role::All)
+                        .any(|c| !rights_known.contains(&c.key))
+                        || rights_known.iter().any(|k| {
+                            !d.collections
+                                .iter()
+                                .any(|c| c.role != s::Role::All && c.key == *k)
+                        }));
+                let writable = if policy_on && (rights_force || folders_changed) {
                     match src.write_folders().await {
                         Ok(folders) => Some(folders),
                         // A malformed SELECT during the rights refresh must not prevent
@@ -3212,6 +3253,7 @@ impl Worker {
                         }
                     }
                 }
+                let _closed = src.close().await;
                 match folder_problem {
                     Some(p) => Err(Fault::Provider(p)),
                     None => Ok(!paused),
@@ -3233,14 +3275,21 @@ impl Worker {
                 result,
             }
         });
-        let w = self.accounts.get_mut(a).ok_or(Fault::Invalid)?;
-        w.job = Some(handle);
-        w.deep = !gmail
-            || self
+        let imap_backfilling = !gmail
+            && self
+                .store
+                .imap_inventory(a, false)
+                .map(|(n, started, done)| started == 0 || done < n)
+                .unwrap_or(true);
+        let gmail_backfilling = gmail
+            && self
                 .store
                 .progress(a, source_gmail::STREAM)
                 .map(|p| p.checkpoint.is_none() || p.continuation.is_some())
                 .unwrap_or(false);
+        let w = self.accounts.get_mut(a).ok_or(Fault::Invalid)?;
+        w.job = Some(handle);
+        w.deep = imap_backfilling || gmail_backfilling;
         w.run = epoch;
         w.limit = page_limit;
         // Round 12: the first look for new mail soon after a pass starts, then every few seconds.
@@ -3332,6 +3381,9 @@ impl Worker {
                         .map(|b| (b.id, b.name, b.role))
                         .collect::<Vec<_>>();
                     let rights_changed = if let Some(b) = writable {
+                        if let Some(w) = self.accounts.get_mut(&a) {
+                            w.rights_checked = Some(Instant::now());
+                        }
                         self.store.refresh_write_folders(&a, &b)?
                     } else {
                         false
@@ -4155,6 +4207,9 @@ impl Worker {
                         trash.as_deref(),
                         &result?,
                     )?;
+                    if let Some(w) = self.accounts.get_mut(&a) {
+                        w.rights_checked = Some(Instant::now());
+                    }
                     self.changed(vec![a], vec![], true, true, false, true)?;
                     Ok(Answer::Configured)
                 })();

@@ -93,6 +93,13 @@ impl Store {
                     ));
                 }
                 // A list scope narrows to its conversations; "@everywhere" keeps spam and trash.
+                let scope = if let Some(id) = scope.strip_prefix(inbox_api::SPLIT_SCOPE) {
+                    args.push(Value::Integer(crate::projection::inbox_cutoff(inbox_api::LocalClock::now().now_ms)));
+                    cond.push(format!("EXISTS(SELECT 1 FROM conversations c WHERE (c.a,c.id)=(e.a,e.conversation) AND c.last_ms>=?{})", args.len()));
+                    id
+                } else {
+                    scope
+                };
                 if scope != "@everywhere" {
                     args.push(Value::Text(scope.to_string()));
                     cond.push(format!("EXISTS(SELECT 1 FROM scope_slot x WHERE (x.scope,x.a,x.id)=(?{},e.a,e.conversation))", args.len()));

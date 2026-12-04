@@ -929,6 +929,11 @@ pub enum Event {
     /// A suggestion for the token being typed: move the highlight, or take one.
     FindSuggest(i32),
     FindPick(usize),
+    /// The highlight among the entities over the results (Down and Up in the field): by this
+    /// much; off the last one the keys go to the results, off the first back to none.
+    FindEntityStep(i32),
+    /// The entity at this index chosen (Enter or Tab on it, or a click): the search scoped to it.
+    FindEntity(usize),
     // The reader's own (ui/reader-craft).
     /// Show or hide a message's sender, recipients and exact date in full.
     ToggleDetails(String),
@@ -2227,11 +2232,21 @@ pub struct Finder {
     top: Vec<Key>,
     /// One of the person's own splits, shown in the list's place (mail/splits.rs).
     pub split: Option<String>,
+    /// Who the answered words name (people and organisations, at most three), shown above the
+    /// conversations; kept with `hits` until newer ones land.
+    pub entities: Vec<inbox_api::EntityHit>,
+    /// The hits are best first (the engine's order, kept): no day headings among them.
+    pub ranked: bool,
+    /// The entity highlighted from the field (Down onto it): Enter or Tab scopes the search to it.
+    pub entity_pick: Option<usize>,
+    /// Rows the entities take: as many as there are, or as many as there were while the words only
+    /// grew, so the results hold still as typing narrows three people to one.
+    pub entity_room: usize,
 }
 
 impl Finder {
     fn new(query: String, before: Selection) -> Finder {
-        Finder { query, everywhere: false, hits: Vec::new(), answered: String::new(), total: 0, more: false, next: None, indexing: 0, stale: false, pick: 0, in_field: true, everywhere_answered: false, generation: 0, touched: Default::default(), hushed: None, paging: false, before, gone: Vec::new(), top: Vec::new(), split: None }
+        Finder { query, everywhere: false, hits: Vec::new(), answered: String::new(), total: 0, more: false, next: None, indexing: 0, stale: false, pick: 0, in_field: true, everywhere_answered: false, generation: 0, touched: Default::default(), hushed: None, paging: false, before, gone: Vec::new(), top: Vec::new(), split: None, entities: Vec::new(), ranked: false, entity_pick: None, entity_room: 0 }
     }
 }
 
@@ -2316,6 +2331,9 @@ impl PlaceKey {
 
 /// A page of search results.
 pub const FIND_PAGE: usize = 60;
+/// A search's first page: a screen's rows and a little more, so it lands within a frame of the
+/// keystroke (half the rows to read and mark); the list asks for the next as it draws them.
+pub const FIND_FIRST: usize = 30;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LoadKind {
@@ -3565,7 +3583,13 @@ impl Mail {
     /// Where search looks: the mailbox in view, or everywhere but Spam and Trash.
     fn find_scope(&self) -> String {
         // Scheduled has no mail of the engine's to look in: search there looks everywhere.
-        if self.finder.as_ref().is_some_and(|f| f.everywhere) || self.in_scheduled() { "@live".to_owned() } else { self.scope_string() }
+        if self.finder.as_ref().is_some_and(|f| f.split.is_some()) {
+            format!("{}{}", inbox_api::SPLIT_SCOPE, self.scope_string())
+        } else if self.finder.as_ref().is_some_and(|f| f.everywhere) || self.in_scheduled() {
+            "@live".to_owned()
+        } else {
+            self.scope_string()
+        }
     }
 
     /// The labels in: takes, as the sidebar names them.
@@ -3583,6 +3607,24 @@ impl Mail {
             return None;
         }
         find::suggestions(&f.query, &self.people, &self.label_names()).or_else(|| self.natural_suggestion(&f.query))
+    }
+
+    /// Who the words name (people and organisations), shown above the results: none while a
+    /// suggestion for the token being typed is open (it takes that room).
+    pub fn find_entities(&self) -> &[inbox_api::EntityHit] {
+        let Some(f) = &self.finder else { return &[] };
+        if f.split.is_some() || f.query.trim().is_empty() || f.answered.is_empty() || self.find_suggestions().is_some() {
+            return &[];
+        }
+        &f.entities
+    }
+
+    /// The entity highlighted from the field, while the entities show.
+    pub fn find_entity_pick(&self) -> Option<usize> {
+        if self.find_entities().is_empty() {
+            return None;
+        }
+        self.finder.as_ref().and_then(|f| f.entity_pick)
     }
 
     /// The search words the engine would quietly ignore, and why.
@@ -3616,9 +3658,15 @@ impl Mail {
     }
     /// The matches with where they matched.
     /// Search's rows as drawn: "Top results" over the first few, then the rest under their
-    /// day headings (Today, Yesterday, then by month); `Hit(i)` is `found_hits()[i]`.
+    /// day headings (Today, Yesterday, then by month); `Hit(i)` is `found_hits()[i]`. Ranked
+    /// results (best first, the engine's order) are under one heading, "Best matches".
     pub fn found_rows(&self) -> Vec<FoundRow> {
         let hits = self.found_hits();
+        // Best first: the engine's order, under one heading where newest-first results have their
+        // first day's, so the first row holds its place as typing turns one into the other.
+        if self.finder.as_ref().is_some_and(|f| f.ranked) {
+            return std::iter::once(FoundRow::Heading("Best matches".to_owned())).chain((0..hits.len()).map(FoundRow::Hit)).collect();
+        }
         // The top results are the leading hits that were the first page's top ones.
         let top = self.finder.as_ref().map_or(0, |f| hits.iter().take_while(|h| f.top.contains(&h.row.key)).count());
         let mut out = Vec::with_capacity(hits.len() + 16);
@@ -8764,7 +8812,7 @@ impl Mail {
         }
         // A new search (words, scope, a filter, a suggestion) isn't the one whose results were
         // being picked page by page: that picking, and an action waiting on it, end.
-        if self.find_pick_all && matches!(event, Event::FindQuery(_) | Event::FindRecent(_) | Event::FindScope(_) | Event::FindToggle(_) | Event::FindPick(_) | Event::FindWith(_) | Event::FindClose) {
+        if self.find_pick_all && matches!(event, Event::FindQuery(_) | Event::FindRecent(_) | Event::FindScope(_) | Event::FindToggle(_) | Event::FindPick(_) | Event::FindEntity(_) | Event::FindWith(_) | Event::FindClose) {
             self.find_pick_all = false;
             self.bulk_when_held = None;
         }
@@ -9520,6 +9568,42 @@ impl Mail {
                     fx.push(Effect::SetFind(text.clone()));
                     self.find(text, &mut fx);
                     fx.push(Effect::Focus(FocusTarget::Find));
+                }
+            }
+            Event::FindEntityStep(by) => {
+                let n = self.find_entities().len();
+                if n == 0 {
+                    // Nothing to step onto: down from the field goes to the results.
+                    if by > 0 {
+                        fx.extend(self.step_inner(Event::FindToResults, now));
+                    }
+                } else {
+                    let was = self.finder.as_ref().and_then(|f| f.entity_pick);
+                    let next = was.map_or(-1, |i| i as i32) + by;
+                    let pick = if next < 0 || next >= n as i32 { None } else { Some(next as usize) };
+                    if pick != was {
+                        if let Some(f) = &mut self.finder {
+                            f.entity_pick = pick;
+                        }
+                        self.revs.list += 1;
+                    }
+                    // Off the last one: the keys go on to the results.
+                    if next >= n as i32 {
+                        fx.extend(self.step_inner(Event::FindToResults, now));
+                    }
+                }
+            }
+            Event::FindEntity(i) => {
+                if let Some(f) = &self.finder
+                    && let Some(entity) = self.find_entities().get(i)
+                {
+                    let text = find::scope_to(&f.query, &entity.address);
+                    fx.push(Effect::SetFind(text.clone()));
+                    self.find(text, &mut fx);
+                    fx.push(Effect::Focus(FocusTarget::Find));
+                    if let Some(f) = &mut self.finder {
+                        f.entity_pick = None;
+                    }
                 }
             }
             Event::FindClose => self.close_finder(&mut fx),
@@ -10546,10 +10630,14 @@ impl Mail {
         }
         f.query = text.clone();
         f.pick = 0;
+        // The highlight belonged to the last words.
+        f.entity_pick = None;
         // "from:" with nothing after it asks for nothing, as an empty field.
         if find::engine_text(&text).is_empty() {
             self.want_find = None;
             f.hits.clear();
+            f.entities.clear();
+            f.ranked = false;
             f.answered.clear();
             f.total = 0;
             f.next = None;
@@ -10587,17 +10675,35 @@ impl Mail {
             let have: std::collections::HashSet<Key> = f.hits.iter().map(|h| h.row.key.clone()).collect();
             let before = f.hits.len();
             f.hits.extend(page.hits.into_iter().filter(|h| !have.contains(&h.row.key)));
-            f.hits[before..].sort_by_key(|h| std::cmp::Reverse(h.row.facts.date));
+            // Best first: the engine's order is kept.
+            if !f.ranked {
+                f.hits[before..].sort_by_key(|h| std::cmp::Reverse(h.row.facts.date));
+            }
             dry = f.hits.len() == before;
         } else {
+            // The highlight stays while the same entities come back (a page read again); a new
+            // list lets it go.
+            let same = f.entities.len() == page.entities.len()
+                && f.entities.iter().zip(&page.entities).all(|(had, fresh)| had.address == fresh.address);
+            // Typing on (the words answered before are where these begin) keeps the room the
+            // entities had; any other change of words, or none named, lets it go.
+            let narrowing = !f.answered.is_empty() && q.trim_start().starts_with(f.answered.trim()) && !page.entities.is_empty();
+            f.entity_room = if narrowing { f.entity_room.max(page.entities.len()) } else { page.entities.len() };
+            f.entities = page.entities;
+            f.ranked = page.ranked;
+            if !same {
+                f.entity_pick = None;
+            }
             // The first `top` are top results (round 6), listed again among the rest in their
             // place: shown once, first.
             let top = page.top.min(page.hits.len());
             let firsts: std::collections::HashSet<Key> = page.hits[..top].iter().map(|h| h.row.key.clone()).collect();
             f.hits = page.hits.into_iter().enumerate().filter(|(i, h)| *i < top || !firsts.contains(&h.row.key)).map(|(_, h)| h).collect();
             f.top = f.hits[..top].iter().map(|h| h.row.key.clone()).collect();
-            // Under their days, newest first.
-            f.hits[top..].sort_by_key(|h| std::cmp::Reverse(h.row.facts.date));
+            // Under their days, newest first; ranked hits keep the engine's order.
+            if !f.ranked {
+                f.hits[top..].sort_by_key(|h| std::cmp::Reverse(h.row.facts.date));
+            }
             f.gone.clear();
             f.stale = false;
             if !again {

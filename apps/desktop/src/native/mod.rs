@@ -99,6 +99,10 @@ pub struct Native {
     framed: bool,
     /// The menu bar has been put in a Mac app's shape.
     tidied: bool,
+    /// The first click into a window that isn't key only brings it forward.
+    first_click: bool,
+    /// The pointer's shape follows the layout under a still pointer.
+    cursor_follows: bool,
     /// The Dock badge and notification choices.
     pub(crate) prefs: Prefs,
     watch: watch::Watch,
@@ -404,6 +408,15 @@ pub(crate) fn tend(s: &mut App, tx: &mut Tx) {
         }
         if !s.native.tidied {
             s.native.tidied = inbox_mac::tidy_menus();
+        }
+        // The first click into a window that isn't key only brings it forward. Install once winit's view class exists.
+        if !s.native.first_click {
+            s.native.first_click = inbox_mac::first_click_only_activates();
+        }
+        // The pointer's shape changes in the frame the layout under it does, not at the next
+        // mouse move.
+        if !s.native.cursor_follows {
+            s.native.cursor_follows = inbox_mac::cursor_follows_layout();
         }
     }
     if let Some(on) = s.native.told_foreground.take() {

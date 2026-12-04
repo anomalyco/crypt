@@ -2388,8 +2388,8 @@ impl App {
             return;
         }
         let f = &mut self.accounts.form;
-        if !crate::accounts::looks_like_address(&address) {
-            f.status = Status::Incomplete(Field::Address, crate::words::NOT_AN_ADDRESS);
+        if let Some(why) = crate::accounts::address_problem(&address) {
+            f.status = Status::Incomplete(Field::Address, why);
             return;
         }
         // Looked up already as it was typed: on at once.
@@ -6952,6 +6952,12 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     {
         // The attachment browser over the list takes it instead (parts/browse.rs).
         tx.focus(if s.mail.browse_place().is_some() { crate::parts::browse::GRID_KEY } else { list::KEY }, false);
+    }
+    // Keep the macOS display link running through active list scrolling and momentum so
+    // CoreVideo isn't stopped and restarted between consecutive OS scroll events.
+    #[cfg(target_os = "macos")]
+    if !s.headless && list::pacing_scroll() {
+        tx.wake_after(Duration::ZERO);
     }
     // At the list's top, what arrived above is in sight.
     if s.mail.arrived() > 0 && list::scrolled() < 1.0 {
