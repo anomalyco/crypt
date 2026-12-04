@@ -45,6 +45,7 @@ impl Worker {
             }
         }
         drop(self.meta.store.lock().unwrap_or_else(|p| p.into_inner()).take());
+        drop(self.meta.store_ui.lock().unwrap_or_else(|p| p.into_inner()).take());
         // Connections jobs opened for themselves close as their tasks unwind.
         std::thread::sleep(Duration::from_millis(200));
         let started = Instant::now();
@@ -58,6 +59,7 @@ impl Worker {
         crate::api::clear_damage();
         setup(&self.store)?;
         *self.meta.store.lock().unwrap_or_else(|p| p.into_inner()) = Some(Store::open(&self.dir, false)?);
+        *self.meta.store_ui.lock().unwrap_or_else(|p| p.into_inner()) = Some(Store::open(&self.dir, false)?);
         self.store.enable_projection(self.clock.offset_s)?;
         self.revision = self.store.version()?;
         // Accounts as the repaired store has them; each syncs again now (lost mail comes back).

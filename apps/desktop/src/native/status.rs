@@ -37,8 +37,6 @@ pub struct Status {
     /// Windows' and Linux's tray icon, once made.
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     tray: Option<rune::Tray>,
-    #[cfg(windows)]
-    dark_taskbar: bool,
     /// The tray couldn't be made (its error said once): nothing more to try.
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     no_tray: bool,
@@ -77,7 +75,7 @@ pub(super) fn tend(s: &mut App) {
     let st = &s.native.status;
     // Asked once the mail is ready: before then a count would be the empty store's.
     if s.mail.ready() && st.request.is_none() && st.asked_at != Some(revision) {
-        let query = ViewQuery { route: Route { scope: MailScope::Inboxes, tab: Some("important"), ..Route::default() }, limit: 40, ..ViewQuery::new(PresetId::Splits) };
+        let query = ViewQuery { route: Route { scope: MailScope::Inboxes, tab: Some("important"), ..Route::default() }, limit: 40, passive: true, ..ViewQuery::new(PresetId::Splits) };
         let request = s.submit_native(Command::View(query));
         let st = &mut s.native.status;
         st.request = request;
@@ -158,13 +156,8 @@ pub(super) fn picked(s: &mut App, id: &str, tx: &mut Tx) {
         eprintln!("inbox: menu bar pick {id}");
     }
     match id {
-        #[cfg(windows)]
-        "quit" => super::menu::quit_with_service(s, tx),
         "new" => quick_compose(s, tx),
         "open" => {
-            #[cfg(windows)]
-            if let Some(handle) = &s.native.handle { handle.open(); }
-            #[cfg(not(windows))]
             s.native.show();
             rune_mac::notify::bring_to_front();
         }
@@ -220,8 +213,6 @@ fn model(st: &Status) -> (Option<u32>, String, Vec<inbox_mac::StatusLine>) {
         key: Some(inbox_mac::StatusKey { key: 'n', control: true, option: true, command: true, shift: false }),
     });
     menu.push(inbox_mac::StatusLine::Pick { id: "open".to_owned(), title: "Open Crypt".to_owned(), key: None });
-    #[cfg(windows)]
-    menu.push(inbox_mac::StatusLine::Pick { id: "quit".to_owned(), title: "Quit Crypt".to_owned(), key: None });
     (count, tip, menu)
 }
 
@@ -245,8 +236,6 @@ fn tray(s: &mut App, tip: &str, menu: &[inbox_mac::StatusLine]) {
         tray.set_tooltip(tip);
         return;
     }
-    #[cfg(windows)]
-    let icon = || crypt_icon(s.native.status.dark_taskbar);
     let spec = rune::TraySpec::new(crate::app::APP_ID, "Crypt", icon()).tooltip(tip).menu(items);
     match rune::Tray::new(spec, tray_event) {
         Ok(tray) => s.native.status.tray = Some(tray),
@@ -284,7 +273,7 @@ fn tray_event(event: rune::TrayEvent) {
 
 /// The tray's icon: a tray's rounded outline, 2 px, white on transparent, 32 × 32. Drawn here,
 /// so the app carries no icon of its own.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 fn icon() -> rune::TrayIcon {
     const SIDE: u32 = 32;
     // A rounded box's distance from its edge: negative inside, 0 on it. 2 px of that is drawn.
@@ -303,46 +292,4 @@ fn icon() -> rune::TrayIcon {
         }
     }
     rune::TrayIcon::rgba(SIDE, SIDE, pixels)
-}
-
-/// Windows has independent appearance choices for apps and for the taskbar.
-#[cfg(windows)]
-pub(super) fn windows_theme(app_dark: bool, taskbar_dark: bool) {
-    if let Some(handle) = HANDLE.lock().ok().and_then(|h| h.clone()) {
-        handle.update(move |s, _| {
-            s.native.system_dark = Some(app_dark);
-            if s.native.status.dark_taskbar != taskbar_dark {
-                s.native.status.dark_taskbar = taskbar_dark;
-                s.native.status.tray = None;
-                s.native.status.shown = None;
-                tend(s);
-            }
-        });
-    }
-}
-
-#[cfg(windows)]
-fn crypt_icon(dark_taskbar: bool) -> rune::TrayIcon {
-    // The arch, open doorway and step from Crypt's app icon. Sample the silhouette
-    // at 4x for a legible edge at both 16 and 32 physical pixels.
-    let ink = if dark_taskbar { 255 } else { 28 };
-    let mut rgba = Vec::with_capacity(32 * 32 * 4);
-    for y in 0..32 {
-        for x in 0..32 {
-            let mut coverage = 0;
-            for sy in 0..4 {
-                for sx in 0..4 {
-                    let dx = x as f32 + (sx as f32 + 0.5) / 4.0 - 16.0;
-                    let y = y as f32 + (sy as f32 + 0.5) / 4.0;
-                    let arch = dx * dx + (y - 13.5).min(0.0).powi(2) <= 10.5 * 10.5 && y <= 24.0;
-                    let doorway = dx * dx + (y - 15.0).min(0.0).powi(2) < 5.0 * 5.0;
-                    let step = dx.abs() <= 13.0 && (25.0..28.0).contains(&y);
-                    coverage += u16::from((arch && !doorway) || step);
-                }
-            }
-            let color = if coverage == 0 { 0 } else { ink };
-            rgba.extend_from_slice(&[color, color, color, (coverage * 255 / 16) as u8]);
-        }
-    }
-    rune::TrayIcon::rgba(32, 32, rgba)
 }

@@ -106,17 +106,17 @@ impl Pending {
 pub fn command(req: &Req) -> Command {
     match req.clone() {
         Req::Directory => Command::Directory,
-        Req::View { query, .. } => Command::View(query),
+        Req::View { query, .. } | Req::WarmSplit { query, .. } => Command::View(query),
         // The page and the formatted bodies it opens with in one read (a cold open was two).
-        Req::Reader { key, after } => Command::ReaderWithBodies { key, after, bodies: None },
-        Req::Ahead { key } => Command::ReaderWithBodies { key, after: None, bodies: None },
+        Req::Reader { key, after } => Command::ReaderWithBodies { key, after, bodies: None, passive: false },
+        Req::Ahead { key } => Command::ReaderWithBodies { key, after: None, bodies: None, passive: true },
         Req::Tail { key } => Command::ReaderTail { key },
         Req::Earlier { key, before, .. } => Command::ReaderEarlier { key, before },
         Req::FindIn { key, text } => Command::FindInConversation { key, text },
-        Req::AheadBody { key, message } => Command::RichBody { key, message },
+        Req::AheadBody { key, message } => Command::RichBody { key, message, passive: true },
         Req::Open { key, query, revision } => Command::Open { key, view: query, revision },
         Req::Hydrate { key, message } => Command::Hydrate { key, message },
-        Req::Body { key, message } => Command::RichBody { key, message },
+        Req::Body { key, message } => Command::RichBody { key, message, passive: false },
         // The demo's mail changes on this computer; an account's goes to its server.
         Req::Act { target: Target::Thread(key), until: Some(crate::mail::WAKE), .. } => Command::Unsnooze(key),
         Req::Act { target: Target::Thread(key), until: Some(until_ms), .. } => Command::Snooze { key, until_ms },
@@ -160,6 +160,7 @@ pub fn command(req: &Req) -> Command {
         }
         Req::AllowImages { sender, account } => Command::AllowImages { sender, account, added_ms: None },
         Req::ForbidImages { sender } => Command::ForbidImages(sender),
+        Req::SetAutoImages(on) => Command::SetAutoImages(on),
         Req::Know(k) => Command::Know(k),
         Req::SplitCount { text, scope, .. } => Command::SearchMail { text, scope: format!("{}{scope}", inbox_api::SPLIT_SCOPE), limit: 1, after: None },
         Req::Files(a) => match a.source {

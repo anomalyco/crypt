@@ -1,5 +1,5 @@
 //! The pointer's shape follows the window's layout in the frame it changes, not at the next
-//! mouse move.
+//! mouse move (Ryan, 2026-12-03: "Why is my cursor a typing cursor? … Oh, now it just updated").
 //!
 //! Rune works out the shape under the pointer every frame and hands it to winit, whose macOS view
 //! only stores it and invalidates the window's cursor rects (vendor/winit

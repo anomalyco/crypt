@@ -60,6 +60,9 @@ pub mod mailer;
 pub mod mail;
 pub mod microsoft;
 mod native;
+/// The first run: the welcome and each provider's steps, in place of the app until an account of
+/// the person's own is here.
+mod onboard;
 pub mod parts;
 pub mod preview;
 mod print;

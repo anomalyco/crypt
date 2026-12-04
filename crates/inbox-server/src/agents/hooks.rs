@@ -483,7 +483,7 @@ impl Session {
 
     /// The first look ever: what came before it doesn't fire, only what comes after.
     async fn begin(&mut self) {
-        let last = match ask(&self.served, Command::NewMail { after: 0, limit: 1 }).await {
+        let last = match ask(&self.served, Command::NewMail { after: 0, limit: 1, for_notification: false }).await {
             Ok(Answer::Arrivals(page)) => page.last,
             Ok(_) | Err(_) => return,
         };
@@ -495,7 +495,7 @@ impl Session {
     /// What arrived next: a firing for each hook it sets off, and the feed's place moved past it.
     async fn arrivals(&mut self) {
         let Some(after) = self.logs.lock().after else { return };
-        let page = match ask(&self.served, Command::NewMail { after, limit: 100 }).await {
+        let page = match ask(&self.served, Command::NewMail { after, limit: 100, for_notification: false }).await {
             Ok(Answer::Arrivals(page)) => page,
             Ok(_) | Err(_) => return,
         };

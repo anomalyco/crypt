@@ -42,14 +42,15 @@ pub struct Client {
     pub source: Source,
 }
 /// The registration this build of Inbox carries, if any: none for now (a build names one with
-/// INBOX_MICROSOFT_APP_ID, its tenant with INBOX_MICROSOFT_TENANT, "consumers" when unset).
+/// INBOX_MICROSOFT_APP_ID, its tenant with INBOX_MICROSOFT_TENANT, "consumers" when unset or
+/// empty: a release workflow passes an unset repository variable as an empty string).
 /// `test`: a test profile of a debug build may name one in INBOX_FIXTURE_MS_BUILT_IN
 /// ("APP-ID[/TENANT]") to prove the path on the stand-in.
 pub fn built_in(test: bool) -> Option<Client> {
     let named = if test && cfg!(debug_assertions) { inbox_source::lab_var!("INBOX_FIXTURE_MS_BUILT_IN").ok() } else { None };
     let (app, tenant) = match &named {
         Some(v) => v.split_once('/').map_or((v.as_str(), "consumers"), |(a, t)| (a, t)),
-        None => (option_env!("INBOX_MICROSOFT_APP_ID")?, option_env!("INBOX_MICROSOFT_TENANT").unwrap_or("consumers")),
+        None => (option_env!("INBOX_MICROSOFT_APP_ID")?.trim(), option_env!("INBOX_MICROSOFT_TENANT").map(str::trim).filter(|t| !t.is_empty()).unwrap_or("consumers")),
     };
     (well_formed_app(app) && well_formed_tenant(tenant)).then(|| Client { app: app.to_owned(), tenant: tenant.to_owned(), base: None, source: Source::BuiltIn })
 }

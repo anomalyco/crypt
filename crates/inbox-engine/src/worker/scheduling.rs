@@ -62,7 +62,7 @@ impl Worker {
         let abandoned = self
             .hydrating
             .iter()
-            .filter(|((k, _), j)| k == &old && !j.spec && j.wait.is_empty())
+            .filter(|((k, _), j)| k == &old && !j.spec && j.arrival.is_none() && j.wait.is_empty())
             .map(|(k, _)| k.clone())
             .collect::<Vec<_>>();
         let changed = !abandoned.is_empty();
@@ -332,6 +332,12 @@ impl Worker {
                 self.repair(&a)?;
             }
         }
+        if unmetered(self.real_path) {
+            self.prefetch_images(false);
+        } else {
+            self.image_prefetch.cancel();
+            self.stop_waiting_for_images();
+        }
         // Back online: what came meanwhile, now (IMAP's IDLE went with the connection).
         if back {
             self.freshen("network");
@@ -355,7 +361,7 @@ impl Worker {
     }
     pub(super) fn warm(&mut self, a: &str) -> Result<()> {
         // A one-shot process reads what's stored (Options::prefetch).
-        if !self.prefetch {
+        if !self.prefetch || self.arrival_body_pending(a) {
             return Ok(());
         }
         // Another server's to fetch ahead, or nobody's while this one is alone.
@@ -865,6 +871,7 @@ impl Worker {
                     // As a round's new mail: the person's rules, the screener, then the list,
                     // and the read-ahead for its previews (else they wait for the next round).
                     self.autopilot_turn();
+                    crate::log::ok_or_note("prepare arrivals", self.prepare_arrivals());
                     if self.fetches(&a) {
                         self.screen_turn();
                     }
@@ -872,6 +879,7 @@ impl Worker {
                     if self.fetches(&a) {
                         self.down.remove(&a);
                         self.warm(&a)?;
+                        self.prefetch_images(false);
                     }
                 }
                 delta.complete = true;
@@ -927,9 +935,11 @@ impl Worker {
                 // Only where this Mac fetches the account (P4's roles), as in the sync page.
                 // New mail meets the person's rules first, OpenCode or not.
                 self.autopilot_turn();
+                crate::log::ok_or_note("prepare arrivals", self.prepare_arrivals());
                 if fresh && self.fetches(&a) {
                     self.down.remove(&a);
                     self.warm(&a)?;
+                    self.prefetch_images(false);
                     // The wait is for text that is on its way (the read-ahead just asked for it):
                     // with none under way no answer can come, so the list is not held for it.
                     self.open_turn(self.reading_ahead(&a).then_some(super::opencode::ON_ARRIVAL), true).await;

@@ -1,13 +1,11 @@
 //! The tools that change mail: actions on conversations and their undo, drafts, and sending (only
 //! for a client the person allowed). Each goes through the engine's own command, as the app's do.
 
-use std::collections::HashMap;
-
-use inbox_api::{Answer, Command, ComposeMode, Draft, DraftFields, DraftServer, Fault, MailAction, Outgoing};
+use inbox_api::{Answer, Command, ComposeMode, Draft, DraftFields, DraftServer, Fault, MailAction, MailBatchOutcome, Outgoing};
 use serde_json::{Map, Value, json};
 
 use super::{Agents, Tier, ask};
-use super::tools::{CallError, Caller, fault_words, iso, locate, ok, refusal, revision};
+use super::tools::{CallError, Caller, fault_words, iso, ok, refusal};
 use crate::http::Served;
 
 /// The changing tools' definitions, in order.
@@ -16,7 +14,7 @@ pub(crate) fn definitions() -> Vec<Value> {
         json!({
             "name": "update_conversations",
             "title": "Change conversations",
-            "description": "Changes conversations: mark them done, put them back in the inbox, mark them read or unread, star or unstar them, trash them, mark them as spam or not, add or remove a label, or move them. Each change in done has an operation that undo takes back; unchanged ones were already so.",
+            "description": "Changes conversations: mark them done, put them back in the inbox, mark them read or unread, star or unstar them, trash them, mark them as spam or not, add or remove a label, or move them. For “here” or “get me to zero”, read current_view and list that mailbox and split first. Pass either 1–200 explicit ids or a local search query (up to 500 matches, optionally scoped). Query previews have count and up to ten rows; limit caps both preview count and application. One undo_id takes back the entire batch; count is the number changed (zero means no undo).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -24,9 +22,15 @@ pub(crate) fn definitions() -> Vec<Value> {
                         "type": "array",
                         "items": {"type": "string", "minLength": 1},
                         "minItems": 1,
-                        "maxItems": 100,
-                        "description": "Conversation ids from list_conversations or search_mail; 1 to 100."
+                        "maxItems": 200,
+                        "description": "Conversation ids from list_conversations or search_mail; 1 to 200."
                     },
+                    "query": {"type":"string","minLength":1,"maxLength":500,"description":"A local search_mail query. All selectors are resolved before any mail changes."},
+                    "split": {"type":"string","minLength":1,"description":"Optional inbox split id, with query."},
+                    "account": {"type":"string","minLength":1,"description":"Scope query to one account instead of mailbox."},
+                    "mailbox": {"type":"string","minLength":1,"description":"Scope query to one mailbox instead of account."},
+                    "limit": {"type":"integer","minimum":1,"maximum":500,"default":500,"description":"Maximum query matches selected."},
+                    "dry_run": {"type":"boolean","default":false,"description":"Count and preview the selection without changing mail."},
                     "action": {
                         "type": "string",
                         "enum": ["done", "inbox", "read", "unread", "star", "unstar", "trash", "spam", "not_spam", "untrash", "add_label", "remove_label", "move"],
@@ -38,10 +42,11 @@ pub(crate) fn definitions() -> Vec<Value> {
                         "description": "A mailbox id from list_mailboxes; used by add_label, remove_label and move."
                     }
                 },
-                "required": ["conversations", "action"],
+                "required": ["action"],
+                "oneOf": [{"required":["conversations"]},{"required":["query"]}],
                 "additionalProperties": false
             },
-            "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
+            "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false}
         }),
         json!({
             "name": "undo",
@@ -116,7 +121,7 @@ pub(crate) fn definitions() -> Vec<Value> {
 /// Runs one of the changing tools; None when `name` isn't one of them.
 pub(crate) async fn call(served: &Served, agents: &Agents, caller: &Caller, name: &str, arguments: &Value) -> Option<Result<Value, CallError>> {
     Some(match name {
-        "update_conversations" => update_conversations(served, arguments).await,
+        "update_conversations" => update_conversations(served, agents, arguments).await,
         "undo" => undo(served, arguments).await,
         "write_draft" => write_draft(served, arguments).await,
         "send_draft" => send_draft(served, agents, caller, arguments).await,
@@ -125,13 +130,10 @@ pub(crate) async fn call(served: &Served, agents: &Agents, caller: &Caller, name
     })
 }
 
-/// Changes every conversation one way, and answers each change's operation for undo.
-async fn update_conversations(served: &Served, arguments: &Value) -> Result<Value, CallError> {
+/// Resolve the entire selection before enqueueing: removing results while paging
+/// an inbox or a saved split would otherwise skip conversations.
+async fn update_conversations(served: &Served, agents: &Agents, arguments: &Value) -> Result<Value, CallError> {
     let args = object(arguments)?;
-    let conversations = match args.get("conversations") {
-        Some(Value::Array(items)) if (1..=100).contains(&items.len()) => items.iter().map(|v| v.as_str().map(str::to_owned).ok_or_else(|| CallError::Invalid("conversations must be an array of 1 to 100 conversation ids.".into()))).collect::<Result<Vec<_>, _>>()?,
-        _ => return Err(CallError::Invalid("conversations must be an array of 1 to 100 conversation ids.".into())),
-    };
     let name = text(args, "action")?.ok_or_else(|| CallError::Invalid("action is needed.".into()))?;
     let label = text(args, "label")?;
     // What every conversation gets; None for "inbox", which is each account's own inbox.
@@ -155,18 +157,58 @@ async fn update_conversations(served: &Served, arguments: &Value) -> Result<Valu
         }
         _ => return Err(CallError::Invalid("action must be done, inbox, read, unread, star, unstar, trash, spam, not_spam, untrash, add_label, remove_label or move.".into())),
     };
-    // Back to the inbox is a move to each account's own inbox (the app's shift-E); the engine
-    // names no box for it, so the directory says where it is.
-    let inboxes: HashMap<String, String> = if same.is_none() {
-        let page = match ask(served, Command::Directory).await {
-            Ok(Answer::Directory(page)) => page,
-            Ok(_) => return Ok(refusal(fault_words(&Fault::Invalid))),
-            Err(fault) => return Ok(refusal(fault_words(&fault))),
-        };
-        page.boxes.into_iter().filter(|b| b.role == "inbox").map(|b| (b.account, b.id)).collect()
+    let query = text(args, "query")?;
+    if query.is_some() == args.contains_key("conversations") {
+        return Err(CallError::Invalid("Specify either conversations or query.".into()));
+    }
+    let dry_run = super::tools::flag(arguments, "dry_run")?;
+    let conversations = if query.is_some() {
+        let limit = super::tools::number(arguments, "limit", 1, 500, 500)?;
+        let mut search_args = json!({"query":query, "remote":false});
+        for key in ["account", "mailbox", "split"] {
+            if let Some(value) = args.get(key) {
+                if value.as_str().is_none_or(|s| s.trim().is_empty()) {
+                    return Err(CallError::Invalid(format!("{key} must be a nonempty string.")));
+                }
+                search_args[key] = value.clone();
+            }
+        }
+        let mut ids = Vec::new();
+        loop {
+            search_args["limit"] = json!(if dry_run { limit.min(10) } else { (limit - ids.len()).min(200) });
+            let result = super::tools::search(served, agents, &search_args, false).await?;
+            let page = &result["structuredContent"];
+            let Some(rows) = page["conversations"].as_array() else { return Ok(result); };
+            if page["rejected"].as_array().is_some_and(|r| !r.is_empty()) {
+                return Ok(refusal("The query contains a rejected filter. No mail was changed."));
+            }
+            if dry_run {
+                let preview = rows.iter().map(|row| json!({
+                    "id":row["id"], "from":row.get("address").unwrap_or(&row["from"]),
+                    "subject":row["subject"], "date":row["date"]
+                })).collect::<Vec<_>>();
+                let count = page["total"].as_u64().unwrap_or(0).min(limit as u64);
+                return Ok(ok(json!({"count":count,"preview":preview})));
+            }
+            for row in rows {
+                let id = row["id"].as_str().ok_or_else(|| CallError::Invalid("Missing conversation id.".into()))?;
+                ids.push(id.to_owned());
+            }
+            if ids.len() >= limit || page["next"].is_null() { break; }
+            search_args["cursor"] = page["next"].clone();
+        }
+        ids
     } else {
-        HashMap::new()
+        if ["split","account","mailbox","limit"].iter().any(|k| args.contains_key(*k)) {
+            return Err(CallError::Invalid("split, account, mailbox and limit select a query.".into()));
+        }
+        let ids = texts(args, "conversations")?.unwrap_or_default();
+        if !(1..=200).contains(&ids.len()) || ids.iter().any(|id| id.trim().is_empty()) {
+            return Err(CallError::Invalid("Provide 1 to 200 nonempty conversation ids.".into()));
+        }
+        ids
     };
+    if conversations.is_empty() { return Ok(ok(json!({"count":0,"undo_id":null}))); }
     // The list the action is taken from: where those conversations were shown.
     let scope = match name {
         "done" => "@inboxes",
@@ -174,46 +216,45 @@ async fn update_conversations(served: &Served, arguments: &Value) -> Result<Valu
         "untrash" => "@trash",
         _ => "@live",
     };
-    let mut rev = match revision(served).await {
-        Ok(revision) => revision,
-        Err(v) => return Ok(v),
+    // One durable transaction for the whole batch (one projection publish, one change notice),
+    // including the durable undo bundle across accounts.
+    let outcomes = match ask(
+        served,
+        Command::SubmitMailBatch {
+            preview: dry_run,
+            scope: scope.to_owned(),
+            conversations: conversations.clone(),
+            action: same,
+        },
+    )
+    .await
+    {
+        Ok(Answer::MailBatchPreview {count,rows}) => {
+            let preview = rows.iter().map(|s| json!({
+                "id":s.key.id, "from":s.facts.sender_address.as_ref().unwrap_or(&s.facts.sender),
+                "subject":s.facts.subject, "date":iso(s.facts.date)
+            })).collect::<Vec<_>>();
+            return Ok(ok(json!({"count":count,"preview":preview})));
+        }
+        Ok(Answer::MailBatch(outcomes)) => outcomes,
+        Ok(_) => return Ok(refusal(fault_words(&Fault::Invalid))),
+        Err(fault) => return Ok(refusal(fault_words(&fault))),
     };
     let mut done = Vec::new();
     let mut unchanged = Vec::new();
     let mut failed = Vec::new();
-    for id in &conversations {
-        let key = match locate(served, id).await {
-            Ok(key) => key,
-            Err(v) => {
-                failed.push(json!({"id": id, "why": refused(&v)}));
-                continue;
-            }
-        };
-        let Some(action) = same.clone().or_else(|| inboxes.get(&key.account).map(|inbox| MailAction::Move { collection: inbox.clone() })) else {
-            failed.push(json!({"id": id, "why": "Its account has no inbox."}));
-            continue;
-        };
-        let mut result = ask(served, Command::SubmitMail { key: key.clone(), scope: scope.to_owned(), revision: rev, action: action.clone() }).await;
-        if matches!(result, Err(Fault::Stale)) {
-            // The mail changed since the revision was read: read it again, and this one again.
-            match revision(served).await {
-                Ok(revision) => rev = revision,
-                // What's done stays listed, so it can be undone.
-                Err(v) => {
-                    failed.push(json!({"id": id, "why": refused(&v)}));
-                    continue;
-                }
-            }
-            result = ask(served, Command::SubmitMail { key, scope: scope.to_owned(), revision: rev, action }).await;
-        }
-        match result {
-            Ok(Answer::Action(operation)) => done.push(json!({"id": id, "operation": operation})),
-            // Already as asked: nothing changed, and so nothing to undo.
-            Ok(_) => unchanged.push(json!(id)),
-            Err(fault) => failed.push(json!({"id": id, "why": fault_words(&fault)})),
+    for (id, outcome) in conversations.iter().zip(outcomes) {
+        match outcome {
+            MailBatchOutcome::Done(operation) => done.push(json!({"id": id, "operation": operation})),
+            MailBatchOutcome::Unchanged => unchanged.push(json!(id)),
+            MailBatchOutcome::NotFound => failed.push(json!({"id": id, "why": "No conversation with that id. Use an id from list_conversations or search_mail."})),
+            MailBatchOutcome::NoInbox => failed.push(json!({"id": id, "why": "Its account has no inbox."})),
+            MailBatchOutcome::Failed(fault) => failed.push(json!({"id": id, "why": fault_words(&fault)})),
         }
     }
-    let mut answer = json!({"done": done});
+    let undo_id = done.first().map(|row| &row["operation"]);
+    let mut answer = json!({"count":done.len(), "undo_id":undo_id});
+    if query.is_none() { answer["done"] = json!(done); }
     if !unchanged.is_empty() {
         answer["unchanged"] = json!(unchanged);
     }
@@ -234,7 +275,7 @@ async fn undo(served: &Served, arguments: &Value) -> Result<Value, CallError> {
 }
 
 /// Writes a draft, or changes the fields of one, and answers where Inbox keeps it.
-async fn write_draft(served: &Served, arguments: &Value) -> Result<Value, CallError> {
+pub(super) async fn write_draft(served: &Served, arguments: &Value) -> Result<Value, CallError> {
     let args = object(arguments)?;
     let body = text(args, "body")?.ok_or_else(|| CallError::Invalid("body is needed.".into()))?;
     if body.chars().count() > 200_000 {
@@ -294,9 +335,10 @@ async fn write_draft(served: &Served, arguments: &Value) -> Result<Value, CallEr
                         Ok(_) => return Ok(refusal(fault_words(&Fault::Invalid))),
                         Err(fault) => return Ok(refusal(fault_words(&fault))),
                     };
-                    let account = match reply_to {
-                        Some(parent) => page.accounts.iter().filter(|a| parent.strip_prefix(&a.info.id).is_some_and(|rest| rest.starts_with(':'))).max_by_key(|a| a.info.id.len()),
-                        None => page.accounts.iter().find(|a| a.rights.can_send).or_else(|| page.accounts.first()),
+                    let account = match (reply_to, from) {
+                        (Some(parent), _) => page.accounts.iter().filter(|a| parent.strip_prefix(&a.info.id).is_some_and(|rest| rest.starts_with(':'))).max_by_key(|a| a.info.id.len()),
+                        (None, Some(from)) => page.accounts.iter().find(|a| a.identities.iter().any(|i| i.address.eq_ignore_ascii_case(from))),
+                        (None, None) => page.accounts.iter().find(|a| a.rights.can_send).or_else(|| page.accounts.first()),
                     };
                     let Some(account) = account else { return Ok(refusal("Specify the account to write this draft in.")); };
                     account.info.id.clone()
@@ -358,11 +400,12 @@ async fn undo_send(served: &Served, arguments: &Value) -> Result<Value, CallErro
 }
 
 /// What a send's answer says: its operation, its state, and while it is held, when it goes.
-fn sent(outgoing: &Outgoing) -> Value {
+pub(super) fn sent(outgoing: &Outgoing) -> Value {
     let held = outgoing.state == "held";
-    let mut answer = json!({"operation": outgoing.id, "state": outgoing.state});
+    let mut answer = json!({"operation": outgoing.id, "undo_id": outgoing.id, "state": outgoing.state});
     if held {
         answer["sends_at"] = json!(iso(outgoing.due_ms));
+        answer["due_ms"] = json!(outgoing.due_ms);
     }
     if !outgoing.draft.fields.to.is_empty() {
         answer["to"] = json!(outgoing.draft.fields.to);
@@ -432,7 +475,3 @@ fn integer(args: &Map<String, Value>, name: &str) -> Result<Option<i64>, CallErr
     }
 }
 
-/// The sentence a refusal answer carries, for one conversation's place in a batch.
-fn refused(v: &Value) -> String {
-    v["content"][0]["text"].as_str().unwrap_or("Crypt couldn't do that.").to_owned()
-}

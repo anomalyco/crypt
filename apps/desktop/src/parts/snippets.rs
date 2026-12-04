@@ -5,11 +5,12 @@
 use rune::{El, Key as RKey, KeyEvent, TextEdit, Tx, col, el, row, text};
 use rune_kit::Kit;
 
+use super::settings::heading;
 use crate::compose::Composer;
 use crate::host::Host;
 use crate::mail::{Event, Mail};
 use crate::parts::keycap;
-use crate::theme::{self, ty, weight};
+use crate::theme::{self, ty};
 use crate::words as w;
 
 /// What the person did with a snippet: put one in the message (Tab, a press, ⌘K), moved the
@@ -83,14 +84,12 @@ pub fn offer<S: Host>(k: &Kit, mail: &Mail, c: &Composer) -> Option<El> {
             .gap(12.0)
             .max_w(560.0)
             .center_y()
-            .radius(theme::radius::ROW)
-            // The menus' chosen row: the cursor's fill, quiet words on it in `dim` (`faint` is
-            // under AA there).
-            .fill(if on { i.list_cursor } else { rune::Color::TRANSPARENT })
-            .hover_motion(theme::motion::FADE, theme::motion::FADE)
+            .radius(8.0)
+            .fill(if on { i.selection } else { rune::Color::TRANSPARENT })
+            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
             .cursor(rune::Cursor::Pointer)
             .child(text(name).font(ty::UI).color(i.text).a11y_hidden())
-            .child(text(first).font(ty::UI).color(if on { i.dim } else { i.faint }).truncate().shrink().grow(1.0).a11y_hidden())
+            .child(text(first).font(ty::UI).color(i.faint).truncate().shrink().grow(1.0).a11y_hidden())
             .children(on.then(|| keycap::words(k, "Tab")))
             .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(Event::Snippet(Act::Insert(index)), tx));
         list = list.child(item);
@@ -98,9 +97,27 @@ pub fn offer<S: Host>(k: &Kit, mail: &Mail, c: &Composer) -> Option<El> {
     Some(list)
 }
 
-/// A dialog's word button (`settings::dialog_button`): `strong` is the primary one.
+/// A quiet text button, as Settings' own (strong: the chip's fill).
 fn button<S: Host>(k: &Kit, key: String, label: &'static str, strong: bool, act: Act) -> El {
-    super::settings::dialog_button::<S>(k, &key, label, strong, true, move |s: &mut S, tx: &mut Tx| s.send(Event::Snippet(act), tx))
+    let i = theme::ink(k.dark);
+    let mut b = row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .h(30.0)
+        .px(12.0)
+        .center()
+        .radius(8.0)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, i.accent)
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+        .cursor(rune::Cursor::Pointer)
+        .child(text(label).font(if strong { ty::UI_MEDIUM } else { ty::UI }).color(i.text).a11y_hidden())
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(Event::Snippet(act), tx));
+    if strong {
+        b = b.fill(i.chip);
+    }
+    k.interactive(b)
 }
 
 /// Settings › Snippets: each one a row (its name, its first line), open in place to edit; then
@@ -108,12 +125,7 @@ fn button<S: Host>(k: &Kit, key: String, label: &'static str, strong: bool, act:
 pub fn section<S: Host>(k: &Kit, mail: &Mail, c: &Composer) -> El {
     let i = theme::ink(k.dark);
     let all = &mail.settings().snippets;
-    let mut out = col()
-        .key("snippets")
-        .w_full()
-        // Its dialog is titled Saved replies: the key stays for G ; and ⌘K to land on.
-        .child(el().key("snippets-heading").a11y_hidden())
-        .child(super::settings::note(k, "snippets-note", w::SNIPPETS_NOTE));
+    let mut out = col().key("snippets").w_full().gap(2.0).child(heading(k, "snippets-heading", w::SNIPPETS));
     for (n, s) in all.iter().enumerate() {
         let open = c.snippets.open == Some(n);
         let name = if s.name.trim().is_empty() { w::SNIPPET_UNNAMED.to_owned() } else { s.name.trim().to_owned() };
@@ -125,26 +137,22 @@ pub fn section<S: Host>(k: &Kit, mail: &Mail, c: &Composer) -> El {
             .description(first.clone().unwrap_or_default())
             .expanded(open)
             .w_full()
-            .min_h(44.0)
+            .min_h(48.0)
             .px(12.0)
-            .py(4.0)
+            .py(6.0)
             .gap(12.0)
             .center_y()
-            // A dialog row (Superhuman's `.Dialog-item`): its name 12/20 at 600, its first line 12/20
-            // a tone back; the dialog's hover fill under the pointer or the keys, no ring.
-            .radius(theme::radius::ROW)
+            .radius(8.0)
             .focusable(true)
-            .focus_fill(i.hover)
-            .no_focus_ring()
-            .hover_motion(theme::motion::FADE, theme::motion::FADE)
-            .group_color(i.glyph_on)
+            .focus_ring(2.0, 1.0, i.accent)
+            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
             .cursor(rune::Cursor::Pointer)
             .child(
-                col().grow(1.0).min_w(0.0)
-                    .child(text(name).font(weight(ty::DIALOG_ROW, 600.0)).color(i.strong).truncate().a11y_hidden())
-                    .children(first.map(|l| text(l).font(ty::DIALOG_ROW).color(i.muted).truncate().a11y_hidden())),
+                col().grow(1.0).min_w(0.0).gap(1.0)
+                    .child(text(name).font(ty::UI).color(i.text).truncate().a11y_hidden())
+                    .children(first.map(|l| text(l).font(ty::META).color(i.muted).truncate().a11y_hidden())),
             )
-            .child(rune::icon(if open { &crate::icons::CHEVRON_DOWN } else { &crate::icons::CHEVRON_RIGHT }, 12.0).color(i.glyph).a11y_hidden())
+            .child(rune::icon(if open { &crate::icons::CHEVRON_DOWN } else { &crate::icons::CHEVRON_RIGHT }, 12.0).color(i.faint).a11y_hidden())
             .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(Event::Snippet(Act::Open((!open).then_some(n))), tx))
             .on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
                 if ev.key == RKey::Enter && !ev.mods.cmd && !ev.mods.alt && !ev.mods.ctrl && !ev.mods.shift {
@@ -155,24 +163,23 @@ pub fn section<S: Host>(k: &Kit, mail: &Mail, c: &Composer) -> El {
             });
         let mut item = col().key(format!("snippet-item-{n}")).w_full().px(12.0).child(k.interactive(line));
         if open {
-            let name_field = rune::text_input(&c.snippets.name, super::remote::field_type())
+            let name_field = rune::text_input(&c.snippets.name, ty::ROW)
                 .key(NAME_KEY)
                 .single_line()
                 .w_full()
-                .color(i.strong)
+                .color(i.text)
                 .placeholder(w::SNIPPET_NAME_HINT, i.faint)
-                .caret(i.strong, k.selection())
+                .caret(i.text, k.selection())
                 .label(w::SNIPPET_NAME)
                 .on_edit(|s: &mut S| s.snippet_edit(false))
                 .on_input_change(|s: &mut S, tx: &mut Tx| s.send(Event::Snippet(Act::Edited), tx));
-            // The text is what goes in a message: 12/20 at 400, as the dialog's other values.
-            let text_field = rune::text_input(&c.snippets.text, ty::DIALOG_ROW)
+            let text_field = rune::text_input(&c.snippets.text, ty::ROW)
                 .key("snippet-text")
                 .w_full()
-                .min_h(3.0 * ty::DIALOG_ROW.line_px())
-                .color(i.strong)
+                .min_h(3.0 * ty::ROW.line_px())
+                .color(i.text)
                 .placeholder(w::SNIPPET_TEXT_HINT, i.faint)
-                .caret(i.strong, k.selection())
+                .caret(i.text, k.selection())
                 .label(w::SNIPPET_TEXT)
                 .spellcheck(mail.settings().spellcheck)
                 .on_edit(|s: &mut S| s.snippet_edit(true))
@@ -182,19 +189,15 @@ pub fn section<S: Host>(k: &Kit, mail: &Mail, c: &Composer) -> El {
                     s.send(Event::Snippet(Act::Edited), tx);
                 })
                 .dir_by_paragraph();
-            // Superhuman's dialog fields: no box, a 1 pt rule under each (`bar` while typed in).
-            let (name_on, text_on) = (c.snippets.name.focused, c.snippets.text.focused);
-            let field = |f: El, key: &str, on: bool| super::remote::underlined(k, f, on, false).key(key.to_owned());
+            let boxed = |f: El, key: &str| col().key(key.to_owned()).w_full().px(12.0).py(8.0).radius(8.0).border(1.0, i.edge).fill(i.page).child(f);
             item = item.child(
-                col().w_full().px(12.0).pt(4.0).pb(10.0).gap(12.0)
-                    .child(field(name_field, "snippet-name-box", name_on))
-                    .child(field(text_field, "snippet-text-box", text_on))
-                    // Remove at the start, Done at the end: their words on the text's edges.
-                    .child(row().w_full().pt(8.0).gap(8.0).child(button::<S>(k, format!("snippet-remove-{n}"), w::SNIPPET_REMOVE, false, Act::Remove(n)).ml(-12.0)).child(el().grow(1.0)).child(button::<S>(k, format!("snippet-done-{n}"), w::SNIPPET_DONE, true, Act::Open(None)).mr(-12.0))),
+                col().w_full().px(12.0).pt(4.0).pb(10.0).gap(8.0)
+                    .child(boxed(name_field, "snippet-name-box"))
+                    .child(boxed(text_field, "snippet-text-box"))
+                    .child(row().w_full().gap(6.0).child(button::<S>(k, format!("snippet-remove-{n}"), w::SNIPPET_REMOVE, false, Act::Remove(n))).child(el().grow(1.0)).child(button::<S>(k, format!("snippet-done-{n}"), w::SNIPPET_DONE, true, Act::Open(None)))),
             );
         }
         out = out.child(item);
     }
-    // A tertiary action at the row's start: its words where the names start.
-    out.child(row().key("snippet-new-row").w_full().px(24.0).pt(8.0).child(button::<S>(k, "snippet-new".to_owned(), w::NEW_SNIPPET, false, Act::New).ml(-12.0)))
+    out.child(row().key("snippet-new-row").w_full().px(12.0).pt(4.0).child(button::<S>(k, "snippet-new".to_owned(), w::NEW_SNIPPET, false, Act::New)))
 }

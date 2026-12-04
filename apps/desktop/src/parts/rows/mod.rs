@@ -2,7 +2,6 @@
 //! the template is `column`'s.
 
 pub mod column;
-mod elide;
 
 use inbox_core::{Density, RowTemplate};
 use inbox_api::Summary;
@@ -10,6 +9,7 @@ use rune::{El, el, row};
 use rune_kit::Kit;
 
 use crate::layout::Layout;
+use crate::theme;
 
 /// How rows look in the list that holds them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -36,10 +36,11 @@ pub enum RowState {
     Focused,
 }
 
-/// The unread dot, centred in a slot that keeps its place when there's none (it grows in and
-/// shrinks away: `column::unread_dot`).
+/// The unread dot, centred in a slot that keeps its place when there's none.
 pub fn dot(k: &Kit, on: bool, slot: [f32; 2], size: f32) -> El {
-    row().key("dot").w(slot[0]).min_w(slot[0]).h(slot[1]).center().a11y_hidden().child(column::unread_dot(k, on, size))
+    let i = theme::ink(k.dark);
+    let s = row().key("dot").w(slot[0]).min_w(slot[0]).h(slot[1]).center().a11y_hidden();
+    if on { s.child(el().key("unread-dot").size(size, size).radius(size / 2.0).fill(i.accent)) } else { s }
 }
 
 /// Which of the person's addresses the conversation's newest message came to, when the row
@@ -54,16 +55,6 @@ pub fn arrived_at(mail: &crate::mail::Mail, s: &Summary) -> Option<String> {
     let several = a.identities.len() > 1;
     let default = a.identities.iter().any(|i| i.default && i.address.eq_ignore_ascii_case(address));
     (several && !default).then(|| address.to_ascii_lowercase())
-}
-
-/// The part of that address that tells it from the account's others, for a row's narrow column:
-/// its domain, or the part before the @ where another of them is on the same domain.
-pub fn arrived_short(mail: &crate::mail::Mail, s: &Summary) -> Option<String> {
-    let address = arrived_at(mail, s)?;
-    let a = mail.directory().account(&s.key.account)?;
-    let (local, domain) = address.split_once('@')?;
-    let shared = a.identities.iter().any(|i| !i.address.eq_ignore_ascii_case(&address) && i.address.rsplit_once('@').is_some_and(|(_, d)| d.eq_ignore_ascii_case(domain)));
-    Some(if shared { local } else { domain }.to_owned())
 }
 
 /// "Unread, starred, Marcus, Q3 plan, 09:14": what a screen reader says for a conversation's row.
@@ -109,9 +100,14 @@ pub fn thread_label(mail: &crate::mail::Mail, s: &Summary, marks: bool) -> Strin
 /// The account a conversation is in, as its row's label and tooltip name it: by its address when
 /// another account has the same name (two "Gmail"s).
 pub fn account_named(mail: &crate::mail::Mail, s: &Summary) -> Option<String> {
-    let a = mail.directory().account(&s.key.account)?;
+    mail.directory().account(&s.key.account).map(|a| short_name(mail, a))
+}
+
+/// An account's name as rows say it: its name, or its address where another account has the
+/// same name.
+pub fn short_name(mail: &crate::mail::Mail, a: &inbox_api::Account) -> String {
     let shared = mail.directory().accounts.iter().filter(|x| x.info.name.trim().eq_ignore_ascii_case(a.info.name.trim())).count() > 1;
-    Some(if shared { a.info.address.clone().unwrap_or_else(|| a.info.name.clone()) } else { a.info.name.clone() })
+    if shared { a.info.address.clone().unwrap_or_else(|| a.info.name.clone()) } else { a.info.name.clone() }
 }
 
 /// What a row's preview says, for assistive technology to read on request (its description).

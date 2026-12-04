@@ -99,20 +99,20 @@ pub(super) fn tend(s: &mut App) {
             }
         }
     }
-    // New mail could notify from here on (the frame's signal): ask then (macOS shows the Dock
-    // badge only to an app allowed notifications, so a badge alone asks too), and start watching.
-    let wanted = s.native.prefs.notify != Notify::Off || s.native.prefs.badge_choice() != super::Badge::Off;
-    if !wanted || !s.mail.ready_to_notify() {
+    // New mail could notify from here on (the frame's signal): ask then, and start watching.
+    if s.native.prefs.notify == Notify::Off || !s.mail.ready_to_notify() {
         return;
     }
     if !s.native.prefs.asked {
-        ask(s);
+        s.native.prefs.asked = true;
+        s.save_mac();
+        #[cfg(target_os = "linux")]
+        inbox_platform::linux_notify_refresh();
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        inbox_mac::ask_permission();
         if std::env::var_os("INBOX_METRICS").is_some() {
             eprintln!("inbox: asked to allow notifications (the first account of the person's own has checked for new mail)");
         }
-    }
-    if s.native.prefs.notify == Notify::Off {
-        return;
     }
     // A new directory, or the unread count moving (mail read here or elsewhere).
     let revision = (s.mail.directory().revision, s.mail.directory().inbox.unread);
@@ -120,11 +120,11 @@ pub(super) fn tend(s: &mut App) {
     if w.page_request.is_some() || w.feed_request.is_some() || w.asked_at == Some(revision) {
         return;
     }
-    let query = ViewQuery { route: Route { scope: MailScope::Inboxes, all: true, ..Route::default() }, limit: PAGE, ..ViewQuery::new(PresetId::Column) };
+    let query = ViewQuery { route: Route { scope: MailScope::Inboxes, all: true, ..Route::default() }, limit: PAGE, passive: true, ..ViewQuery::new(PresetId::Column) };
     // Before the feed is known, one item is enough to learn its `last`.
     let feed = match s.native.watch.last {
-        Some(after) => Command::NewMail { after, limit: FEED },
-        None => Command::NewMail { after: 0, limit: 1 },
+        Some(after) => Command::NewMail { after, limit: FEED, for_notification: true },
+        None => Command::NewMail { after: 0, limit: 1, for_notification: false },
     };
     let page = s.submit_native(Command::View(query));
     let arrivals = page.and_then(|_| s.submit_native(feed));
@@ -134,16 +134,6 @@ pub(super) fn tend(s: &mut App) {
     if page.is_some() && arrivals.is_some() {
         w.asked_at = Some(revision);
     }
-}
-
-/// The system asks the person to allow notifications and the Dock badge, once.
-pub(super) fn ask(s: &mut App) {
-    s.native.prefs.asked = true;
-    s.save_mac();
-    #[cfg(target_os = "linux")]
-    inbox_platform::linux_notify_refresh();
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-    inbox_mac::ask_permission();
 }
 
 /// The page or the feed came back; once both have, post for what's new and take back what's been

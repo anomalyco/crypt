@@ -24,60 +24,17 @@ pub fn set_me(addresses: Vec<String>) {
     ME.with_borrow_mut(|me| *me = out);
 }
 
-/// A word with a minus before it, which other mail apps leave out of the results: the engine
-/// can't, and would look for the word itself.
-fn left_out(raw: &str) -> bool {
-    raw.len() > 1 && raw.starts_with('-')
-}
-
 /// Tokens the engine would ignore: their bytes and why.
 pub type Problems = Vec<(Range<usize>, String)>;
 /// What the token being typed could become: its bytes, and choices as (shown, inserted).
 pub type Suggestions = (Range<usize>, Vec<(String, String)>);
 
-/// One token of the query: its bytes, its operator (lowercased) and value when it has one.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Token {
-    pub range: Range<usize>,
-    pub op: Option<String>,
-    pub value: String,
-}
-
-/// The query's tokens: whitespace-separated, a quoted run kept whole.
-pub fn tokens(q: &str) -> Vec<Token> {
-    let mut out = Vec::new();
-    let chars: Vec<(usize, char)> = q.char_indices().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i].1.is_whitespace() {
-            i += 1;
-            continue;
-        }
-        let start = chars[i].0;
-        let mut quoted = false;
-        while i < chars.len() && (quoted || !chars[i].1.is_whitespace()) {
-            if chars[i].1 == '"' {
-                quoted = !quoted;
-            }
-            i += 1;
-        }
-        let end = chars.get(i).map_or(q.len(), |c| c.0);
-        let text = &q[start..end];
-        let (op, value) = match text.split_once(':') {
-            Some((k, v)) if !k.is_empty() && k.chars().all(|c| c.is_ascii_alphabetic() || c == '_') && !text.starts_with('"') => (Some(k.to_ascii_lowercase()), v.trim_matches('"').to_owned()),
-            _ => (None, text.trim_matches('"').to_owned()),
-        };
-        out.push(Token { range: start..end, op, value });
-    }
-    out
-}
+pub use inbox_core::search_text::{Token, tokens, HAS_VALUES, IS_VALUES, left_out};
 
 /// The filters ⇧U and ⇧S put in the words (`Event::Filter`), as the chips do.
 pub const UNREAD: &str = "is:unread";
 pub const STARRED: &str = "is:starred";
 
-pub const IS_VALUES: &[&str] = &["unread", "read", "starred", "unstarred", "unanswered", "waiting"];
-pub const HAS_VALUES: &[&str] = &["attachment", "attachments"];
 /// The role words in: takes besides a label's name.
 pub const ROLE_WORDS: &[&str] = &["inbox", "sent", "drafts", "starred", "trash", "spam", "archive", "all"];
 
@@ -235,23 +192,8 @@ pub fn words(q: &str) -> Vec<String> {
     tokens(q).into_iter().filter(|t| t.op.is_none() || t.op.as_deref() == Some("subject")).map(|t| t.value.to_lowercase()).filter(|w| !w.is_empty()).collect()
 }
 
-/// What goes to the engine: the words less any operator still waiting for its value ("from:"
-/// as the person picks someone), which the engine would otherwise search for as a word.
 pub fn engine_text(q: &str) -> String {
-    tokens(q)
-        .iter()
-        .filter(|t| !(t.op.is_some() && t.value.is_empty()) && !left_out(&q[t.range.clone()]))
-        .map(|t| match t.op.as_deref() {
-            // from:me and to:me: the person's own addresses, any of them (OR joins them).
-            Some(op @ ("from" | "to" | "cc")) if t.value.eq_ignore_ascii_case("me") && ME.with_borrow(|me| !me.is_empty()) => ME.with_borrow(|me| me.iter().map(|a| format!("{op}:{a}")).collect::<Vec<_>>().join(" OR ")),
-            // A value is: or has: doesn't take would be ignored and match everything; it's
-            // looked for as a word instead, as the field's mark says.
-            Some("is") if !IS_VALUES.contains(&t.value.to_lowercase().as_str()) => t.value.clone(),
-            Some("has") if !HAS_VALUES.contains(&t.value.to_lowercase().as_str()) => t.value.clone(),
-            _ => q[t.range.clone()].to_owned(),
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+    ME.with_borrow(|me| inbox_core::search_text::engine_text(q, me))
 }
 
 /// Whether the operator being typed could still become valid as it's finished.

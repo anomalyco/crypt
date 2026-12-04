@@ -30,6 +30,8 @@ pub enum Kind {
     Heading,
     /// A list item: its marker ("•", "3."), a NUL, then its words (`machine::structure`).
     Item,
+    /// A Google Drive/Docs/Sheets/Slides link on its own line(s): `title\0url\0service`.
+    DriveFile,
 }
 
 /// Consecutive lines at one quote level, blank lines between them kept as paragraph breaks.
@@ -380,14 +382,246 @@ fn blocks(ls: &[Line], range: Range<usize>) -> Vec<Block> {
     out.into_iter().flat_map(refine).collect()
 }
 
+/// Which Google Workspace file service a Drive/Docs URL belongs to, if any.
+pub fn google_drive_service(url: &str) -> Option<&'static str> {
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
+    let (host, path) = rest.split_once('/').map_or((rest, ""), |(h, p)| (h, p));
+    let host = host.to_ascii_lowercase();
+    let path_lower = path.to_ascii_lowercase();
+    if host == "drive.google.com" {
+        if path_lower.starts_with("file/")
+            || path_lower.starts_with("open?")
+            || path_lower.starts_with("uc?")
+            || path_lower.starts_with("drive/folders/")
+            || (path_lower.starts_with("drive/u/") && path_lower.contains("/folders/"))
+        {
+            return Some("Google Drive");
+        }
+    } else if host == "docs.google.com" {
+        if path_lower.starts_with("document/") {
+            return Some("Google Docs");
+        }
+        if path_lower.starts_with("spreadsheets/") {
+            return Some("Google Sheets");
+        }
+        if path_lower.starts_with("presentation/") {
+            return Some("Google Slides");
+        }
+        if path_lower.starts_with("file/") {
+            return Some("Google Drive");
+        }
+    }
+    None
+}
+
+fn unwrap_url_token(tok: &str) -> Option<&str> {
+    let t = tok.trim();
+    let u = if let Some(inner) = t.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
+        inner.trim()
+    } else {
+        t.trim_end_matches(['.', ',', ';', ')', ']'])
+    };
+    ((u.starts_with("https://") || u.starts_with("http://")) && u.len() > 8 && !u.chars().any(char::is_whitespace)).then_some(u)
+}
+
+fn drive_title_ok(title: &str) -> bool {
+    let t = title.trim();
+    if t.is_empty() || t.chars().count() > 160 || t.contains("://") || t.contains('\n') {
+        return false;
+    }
+    let lower = t.to_ascii_lowercase();
+    if lower.starts_with("[image:") || lower.starts_with("[cid:") || t.starts_with('>') {
+        return false;
+    }
+    // Filenames with an extension (e.g. `Hornung-Final-Bleed.pdf`, `file.pdf.pdf`) are always ok.
+    let has_ext = t.rsplit_once('.').is_some_and(|(stem, ext)| {
+        !stem.is_empty()
+            && (2..=5).contains(&ext.chars().count())
+            && ext.chars().all(|c| c.is_ascii_alphanumeric())
+            && ext.chars().any(|c| c.is_ascii_alphabetic())
+    });
+    if has_ext {
+        return t.split_whitespace().count() <= 14;
+    }
+    // Otherwise a concise document title (not a sentence ending with punctuation).
+    !t.ends_with(['.', '!', '?', ':', ';']) && t.split_whitespace().count() <= 12
+}
+
+/// Recognizes a filename/title followed by a Google Drive/Docs/Sheets/Slides URL, either on one
+/// line (`Name.pdf <https://drive.google.com/file/d/...>`) or wrapped across two lines as Gmail's
+/// Drive chip text part writes it.
+fn extract_drive_file(line: &str, next: Option<&str>) -> Option<(String, String, &'static str, usize)> {
+    if let Some(u_line) = next
+        && let Some(url) = unwrap_url_token(u_line)
+        && let Some(service) = google_drive_service(url)
+        && drive_title_ok(line)
+    {
+        return Some((clean_prose_line(line).trim().to_owned(), url.to_owned(), service, 2));
+    }
+    let trimmed = line.trim();
+    let split_at = trimmed.rfind(|c: char| c.is_whitespace())?;
+    let (head, tail) = trimmed.split_at(split_at);
+    let url = unwrap_url_token(tail)?;
+    let service = google_drive_service(url)?;
+    if drive_title_ok(head) {
+        return Some((clean_prose_line(head).trim().to_owned(), url.to_owned(), service, 1));
+    }
+    None
+}
+
+/// Normalizes stray plain-text whitespace that a browser collapses in HTML: trims a single stray
+/// leading space (preserving intentional 2+ space indentation) and collapses runs of multiple
+/// spaces inside a prose line (such as `  •  ` from table-cell conversion) to a single space.
+fn clean_prose_line(line: &str) -> String {
+    let expanded = line.replace('\t', "    ");
+    let lead = expanded.chars().take_while(|&c| c == ' ' || c == '\u{a0}').count();
+    let (prefix, rest) = if lead == 1 {
+        let first = expanded.chars().next().map_or(0, char::len_utf8);
+        ("", &expanded[first..])
+    } else {
+        let mut idx = 0;
+        for c in expanded.chars().take(lead) {
+            idx += c.len_utf8();
+        }
+        (&expanded[..idx], &expanded[idx..])
+    };
+    let mut out = String::with_capacity(expanded.len());
+    out.push_str(prefix);
+    let mut prev_space = false;
+    for c in rest.chars() {
+        if c == ' ' || c == '\u{a0}' {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(c);
+            prev_space = false;
+        }
+    }
+    out
+}
+
+/// A Gmail (`[image: alt]`) or Outlook (`[cid:id]`) inline image placeholder in plain text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageRef<'a> {
+    Alt(&'a str),
+    Cid(&'a str),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextSegment<'a> {
+    Text(&'a str),
+    Image(ImageRef<'a>),
+}
+
+/// Fast check for whether plain text contains a Gmail `[image: …]` or Outlook `[cid:…]` marker.
+pub fn has_image_placeholder(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            let tail = &s[i..];
+            let head = &tail[..tail.floor_char_boundary(tail.len().min(8))];
+            let low = head.to_ascii_lowercase();
+            if (low.starts_with("[image:") || low.starts_with("[image]") || low.starts_with("[cid:"))
+                && tail[1..].find(']').is_some_and(|c| c <= 220 && !tail[1..1 + c].contains(['\n', '\r', '[']))
+            {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Splits a line or paragraph into plain text and `[image: …]` / `[cid:…]` placeholders.
+pub fn split_image_placeholders(s: &str) -> Vec<TextSegment<'_>> {
+    let mut out = Vec::new();
+    let mut last = 0;
+    let mut i = 0;
+    let bytes = s.as_bytes();
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            let tail = &s[i..];
+            let head = &tail[..tail.floor_char_boundary(tail.len().min(8))];
+            let low = head.to_ascii_lowercase();
+            let matched = if let Some(close) = tail[1..].find(']').map(|c| c + 1)
+                && close <= 220
+                && !tail[1..close].contains(['\n', '\r', '['])
+            {
+                if low.starts_with("[image:") {
+                    Some((ImageRef::Alt(tail[7..close].trim()), close))
+                } else if low.starts_with("[image]") && close == 6 {
+                    Some((ImageRef::Alt(""), close))
+                } else if low.starts_with("[cid:") && !tail[5..close].trim().is_empty() && !tail[5..close].trim().chars().any(char::is_whitespace) {
+                    Some((ImageRef::Cid(tail[5..close].trim()), close))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some((img, close)) = matched {
+                if i > last {
+                    out.push(TextSegment::Text(&s[last..i]));
+                }
+                out.push(TextSegment::Image(img));
+                i += close + 1;
+                last = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if last < s.len() {
+        out.push(TextSegment::Text(&s[last..]));
+    }
+    out
+}
+
+/// Removes `[image: …]` and `[cid:…]` placeholders from preview text (e.g. "So far" digests).
+pub fn strip_image_placeholders(s: &str) -> String {
+    if !has_image_placeholder(s) {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len());
+    for seg in split_image_placeholders(s) {
+        if let TextSegment::Text(t) = seg {
+            out.push_str(t);
+        }
+    }
+    out
+}
+
 /// A text block's paragraphs, each as it should be set: a table or diagram as fixed-width
-/// lines of its own, a hard-wrapped paragraph (lines cut at 60 to 80 characters by the sender's
-/// program) joined into one, anything else as written.
+/// lines of its own, Google Drive/Docs file links as file rows, a hard-wrapped paragraph (lines
+/// cut at 60 to 80 characters by the sender's program) joined into one, anything else cleaned.
 fn refine(b: Block) -> Vec<Block> {
     if b.kind != Kind::Text {
         return vec![b];
     }
     let mut out: Vec<Block> = Vec::new();
+    let push_text = |out: &mut Vec<Block>, level: u8, lines: &[&str]| {
+        if lines.is_empty() {
+            return;
+        }
+        let text = if hard_wrapped(lines) {
+            lines.iter().map(|l| clean_prose_line(l).trim().to_owned()).collect::<Vec<_>>().join(" ")
+        } else {
+            lines.iter().map(|l| clean_prose_line(l)).collect::<Vec<_>>().join("\n")
+        };
+        if text.trim().is_empty() {
+            return;
+        }
+        match out.last_mut() {
+            Some(last) if last.kind == Kind::Text && last.level == level => {
+                last.text.push_str("\n\n");
+                last.text.push_str(&text);
+            }
+            _ => out.push(Block { level, kind: Kind::Text, text }),
+        }
+    };
     for para in b.text.split("\n\n") {
         let lines: Vec<&str> = para.split('\n').collect();
         if preformatted(&lines) {
@@ -395,13 +629,23 @@ fn refine(b: Block) -> Vec<Block> {
             out.push(Block { level: b.level, kind: Kind::Pre, text });
             continue;
         }
-        let text = if hard_wrapped(&lines) { lines.iter().map(|l| l.trim()).collect::<Vec<_>>().join(" ") } else { lines.iter().map(|l| l.replace('\t', "    ")).collect::<Vec<_>>().join("\n") };
-        match out.last_mut() {
-            Some(last) if last.kind == Kind::Text => {
-                last.text.push_str("\n\n");
-                last.text.push_str(&text);
+        if b.level == 0 {
+            let mut cur: Vec<&str> = Vec::new();
+            let mut i = 0;
+            while i < lines.len() {
+                if let Some((title, url, service, take)) = extract_drive_file(lines[i], lines.get(i + 1).copied()) {
+                    push_text(&mut out, b.level, &cur);
+                    cur.clear();
+                    out.push(Block { level: 0, kind: Kind::DriveFile, text: format!("{title}\u{0}{url}\u{0}{service}") });
+                    i += take;
+                } else {
+                    cur.push(lines[i]);
+                    i += 1;
+                }
             }
-            _ => out.push(Block { level: b.level, kind: Kind::Text, text }),
+            push_text(&mut out, b.level, &cur);
+        } else {
+            push_text(&mut out, b.level, &lines);
         }
     }
     out
@@ -867,19 +1111,6 @@ fn quote_mark(lower: &str) -> Option<(usize, bool)> {
         && let Some(start) = lower[..at].rfind('<')
     {
         consider(start, true);
-    }
-    // A help desk's reply (and other web mailers'): a plain blockquote straight under an
-    // "On …, X wrote:" line, with no mark of its own. The first such blockquote.
-    let mut from = 0;
-    for _ in 0..8 {
-        let Some(at) = lower[from..].find("<blockquote").map(|i| from + i) else { break };
-        let head = &lower[lower.floor_char_boundary(at.saturating_sub(400))..at];
-        let said = visible_text(head);
-        if WROTE.iter().any(|w| said.trim_end().ends_with(w)) {
-            consider(at, false);
-            break;
-        }
-        from = at + 11;
     }
     best
 }

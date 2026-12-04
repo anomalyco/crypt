@@ -270,12 +270,38 @@ mod samples {
 /// A named change to the initial state.
 type Scene = (&'static str, fn(&mut App));
 
+/// Every scene: the app's, then the first run's pages (onboard::scenes).
+pub fn all() -> &'static [Scene] {
+    let mut list = SCENES.to_vec();
+    list.extend_from_slice(crate::onboard::scenes::SCENES);
+    Box::leak(list.into_boxed_slice())
+}
+
 pub const SCENES: &[Scene] = &[
     // Column, as the app opens: the cursor on the first conversation.
     ("zen", |s| preset(s, PresetId::Column)),
     ("zen-search", |s| {
         preset(s, PresetId::Column);
         menu_with(s, "sasha");
+    }),
+    // Studio's Archive, the cursor on its six-message conversation (the polish gate's open-long:
+    // a long conversation opens on its newest message).
+    ("zen-long", |s| {
+        preset(s, PresetId::Column);
+        scope(s, "studio:archive");
+        let key = s.mail.list().held().iter().find_map(|r| match r {
+            Row::Thread(t) | Row::Member { row: t, .. } if t.facts.subject == "A hanging sign for Castell Bakehouse" => Some(t.key.clone()),
+            _ => None,
+        });
+        if let Some(key) = key {
+            s.step(Event::Point(Item::Thread(key)));
+        }
+    }),
+    // Column with Settings › Appearance › Opening a conversation set to Crossfade (the polish
+    // gate's open-thread-crossfade).
+    ("zen-crossfade", |s| {
+        preset(s, PresetId::Column);
+        s.step(Event::SetOpenMotion(inbox_core::settings::OpenMotion::Crossfade));
     }),
     ("zen-thread", |s| {
         preset(s, PresetId::Column);
@@ -338,33 +364,6 @@ pub const SCENES: &[Scene] = &[
     ("zen-settings", |s| {
         preset(s, PresetId::Column);
         s.step(Event::OpenSettings);
-    }),
-    // Settings › General when the person has turned Crypt's notifications off in System
-    // Settings: the line that says so, and the way there.
-    ("settings-notify-off", |s| {
-        preset(s, PresetId::Column);
-        s.native.scene_permission = Some(inbox_mac::Permission::Refused);
-        s.step(Event::OpenSettingsAt("mac-heading"));
-    }),
-    // Settings' sections as their dialogs, opened straight away (as ⌘K's "Settings: …").
-    ("settings-appearance", |s| {
-        preset(s, PresetId::Column);
-        s.step(Event::OpenSettingsAt("appearance-heading"));
-    }),
-    ("settings-inbox", |s| {
-        preset(s, PresetId::Column);
-        s.step(Event::OpenSettingsAt("inbox-heading"));
-    }),
-    ("settings-images", |s| {
-        preset(s, PresetId::Column);
-        s.step(Event::OpenSettingsAt("images"));
-    }),
-    // Settings' Accounts as a person's: the demo's accounts as a Google, an iCloud and a
-    // Fastmail account (made-up addresses), each row its logo, address and state.
-    ("settings-accounts", |s| {
-        preset(s, PresetId::Column);
-        s.mail.dress_accounts_for_scene(&[("google", "jordan@example.com", None), ("imap", "jordan.ellis@icloud.example", Some("imap.mail.me.com")), ("imap", "jordan@fastmail.example", Some("imap.fastmail.com"))]);
-        s.step(Event::OpenSettingsAt("accounts-heading"));
     }),
     // Settings › Remote access, on, and with a link to connect a device.
     ("settings-remote", |s| {
@@ -507,6 +506,21 @@ pub const SCENES: &[Scene] = &[
         s.step(Event::Archive);
         s.sample_move();
         s.step(Event::Undo);
+    }),
+    // The keys' coach of the first minutes, on its first lesson, over the list and its floating
+    // bar (a new account's own mail starts it; here the demo mail stands in).
+    ("coach", |s| {
+        preset(s, PresetId::Column);
+        s.coach = Some(crate::coach::Coach::new());
+    }),
+    // One fresh sign-in, the one with a code: the others put away from the strip, as its close
+    // does.
+    ("signin-one", |s| {
+        preset(s, PresetId::Column);
+        let all = s.mail.signins();
+        let keep = all.iter().find(|f| f.sign.code.is_some()).map(|f| f.key.clone());
+        let away: Vec<Key> = all.iter().map(|f| f.key.clone()).filter(|k| Some(k) != keep.as_ref()).collect();
+        s.step(Event::Glance(crate::mail::smart::Act::PutAway(away)));
     }),
     // The add account form, empty and with each thing it can say.
     ("add-account", |s| {
@@ -686,6 +700,16 @@ pub const SCENES: &[Scene] = &[
     ("cards-list", |s| {
         tab_with(s, "Lumen sign-in");
     }),
+    // A promotion whose HTML paints its own ground (#f4f4f2 round a 580 pt design): what the
+    // reader does with a newsletter's colour beside the reading column.
+    ("thread-promo", |s| {
+        for words in ["Winter sale", "Everything for the garden", "Get your home ready", "New in: hand tools", "New this month on Sparrow", "Your year on Sparrow", "The winter blend", "Free mug"] {
+            if let Some(key) = tab_with(s, words) {
+                s.step(Event::Activate(Item::Thread(key)));
+                return;
+            }
+        }
+    }),
     ("cards-code", |s| open_subject(s, "Lumen sign-in")),
     ("cards-package", |s| open_subject(s, "Arriving today")),
     ("cards-receipt", |s| open_subject(s, "Your receipt from")),
@@ -780,6 +804,25 @@ pub const SCENES: &[Scene] = &[
         let opencode = crate::agents::Client { id: "opencode".to_owned(), name: "OpenCode".to_owned(), send: true, manage: false, first_ms: Some(tonight - 86_400_000), seen_ms: Some(tonight) };
         s.agents = crate::agents::Agents::sample(vec![opencode]);
         s.agents.set_actions(crate::agents::Agents::sample_hover_actions());
+    }),
+    // The keys on the second row: its fill, and the agents' commands (OpenCode) in the floating
+    // bar at the list's foot, where the rows used to lay them over their time.
+    ("actions-dock", |s| {
+        preset(s, PresetId::Column);
+        s.remote.available = true;
+        let tonight = s.mail.clock().at(0, 21, 41);
+        let opencode = crate::agents::Client { id: "opencode".to_owned(), name: "OpenCode".to_owned(), send: true, manage: false, first_ms: Some(tonight - 86_400_000), seen_ms: Some(tonight) };
+        s.agents = crate::agents::Agents::sample(vec![opencode]);
+        s.agents.set_actions(crate::agents::Agents::sample_hover_actions());
+        moves(s, 2);
+    }),
+    // Two conversations picked: the floating bar is the selection's actions.
+    ("zen-picked", |s| {
+        preset(s, PresetId::Column);
+        moves(s, 1);
+        s.step(Event::TogglePick);
+        moves(s, 2);
+        s.step(Event::TogglePick);
     }),
     // Settings › This Mac when another app opens email links, and once Inbox does.
     ("settings-mail-links", |s| {

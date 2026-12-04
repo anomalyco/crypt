@@ -31,8 +31,10 @@ pub mod unsubscribe;
 pub mod senders;
 pub mod screener;
 pub mod filing;
+pub mod image_cache;
 pub mod images;
 pub mod know;
+mod watcher;
 pub use google::{GoogleAccount, PartMeta, same_google_address};
 pub mod local;
 pub mod projection;
@@ -205,7 +207,7 @@ pub const TABLES: &[(&str, TableKind)] = {
         ("slot_change", Derived), ("imap_snippet", Derived), ("attachment_cache", Derived), ("part_size_estimate", Derived),
         ("part_cut", Derived), ("mime_descriptor", Derived), ("mail_signals", Derived), ("server_attachment", Derived),
         ("filing", Derived), ("google_warm", Derived), ("google_warm_skip", Derived), ("file_facts", Derived),
-        ("inventory_estimate", Derived), ("entry_problem", Derived), ("arrival", Derived),
+        ("inventory_estimate", Derived), ("entry_problem", Derived), ("arrival", Derived), ("watcher_event", State),
         ("mail_markup", Derived), ("markup_scan", Derived), ("mail_auth", Derived), ("draft_remote", Precious), ("google_clients", Precious),
         ("google_adoption", Precious), ("google_revoke_offer", Precious), ("snoozes", Precious), ("identity_seen", State), ("identity_check", State), ("provider_count", State), ("default_from", Precious), ("step_check", State), ("invite_answer", Precious), ("send_blocked", State), ("ms_registrations", Precious),
         ("label_due", State), ("label_seen", State),
@@ -221,7 +223,7 @@ pub const TABLES: &[(&str, TableKind)] = {
 };
 /// Tables older versions made that this build drops when it opens their profile (all derived):
 /// round 2's search index (entry_fts and its shadows) and the search index's text copy before it
-/// kept none (mail_fts_content). `crypt schema` names them with rows=gone, so a migration
+/// kept none (mail_fts_content). `inboxctl schema` names them with rows=gone, so a migration
 /// check can tell them from unknown tables.
 pub const RETIRED: &[&str] = &["entry_fts", "entry_fts_data", "entry_fts_idx", "entry_fts_content", "entry_fts_docsize", "entry_fts_config", "mail_fts_content"];
 /// A table's kind: listed, or an FTS shadow of a listed one, else None (unknown).
@@ -246,11 +248,11 @@ pub fn schema_report(dir: &Path) -> Result<Option<(i32, Option<i32>, Vec<(String
     Ok(Some((v, min, out)))
 }
 /// The oldest shape that can read each version (schema_compat.min_reader): 1: 1, 2: 2, 3: 3, 4: 3.
-pub const MIN_READERS: &[(i32, i32)] = &[(1, 1), (2, 2), (3, 3), (4, 3), (5, 3), (6, 3), (7, 3), (8, 3), (9, 3), (10, 3), (11, 3), (12, 3), (13, 3), (14, 3), (15, 3), (16, 3), (17, 3), (18, 3), (19, 3), (20, 3), (21, 3), (22, 3), (23, 3), (24, 24)];
+pub const MIN_READERS: &[(i32, i32)] = &[(1, 1), (2, 2), (3, 3), (4, 3), (5, 3), (6, 3), (7, 3), (8, 3), (9, 3), (10, 3), (11, 3), (12, 3), (13, 3), (14, 3), (15, 3), (16, 3), (17, 3), (18, 3), (19, 3), (20, 3), (21, 3), (22, 3), (23, 3), (24, 24), (25, 24)];
 /// Each schema version's table set, as a fingerprint of TABLES' names (shape_fingerprint).
 /// A build whose TABLES differ from its SCHEMA's entry refuses to start in debug builds: a
 /// table added or removed must raise SCHEMA and record the new shape here.
-pub const SHAPES: &[(i32, u64)] = &[(5, 0x7810_96f3_22a7_ad40), (6, 0xe1f8_9f92_3c97_82b3), (7, 0xb397_95c4_9f89_260f), (8, 0x478e_4950_21fd_e6e9), (9, 0x526c_06f0_298a_bbe6), (10, 0xd049_6202_c656_7b7b), (11, 0x0a10_15ac_58d8_0522), (12, 0xed63_fad8_6731_7e15), (13, 0x6c0c_4211_0a65_374f), (14, 0xab64_91e1_063f_816e), (15, 0xab64_91e1_063f_816e), (16, 0xa3fe_a29b_944e_e147), (17, 0xe27d_b621_7c7b_7c2a), (18, 0x0ee2_e595_9b78_d906), (19, 0xff78_01a1_014c_6e5a), (20, 0xeeb2_6e64_8a19_3f3a), (21, 0xeeb2_6e64_8a19_3f3a), (22, 0x5c39_efdc_a7a5_5c05), (23, 0xe133_d5b0_6ee2_d1da), (24, 0x77da_7980_d0df_ae29)];
+pub const SHAPES: &[(i32, u64)] = &[(5, 0x7810_96f3_22a7_ad40), (6, 0xe1f8_9f92_3c97_82b3), (7, 0xb397_95c4_9f89_260f), (8, 0x478e_4950_21fd_e6e9), (9, 0x526c_06f0_298a_bbe6), (10, 0xd049_6202_c656_7b7b), (11, 0x0a10_15ac_58d8_0522), (12, 0xed63_fad8_6731_7e15), (13, 0x6c0c_4211_0a65_374f), (14, 0xab64_91e1_063f_816e), (15, 0xab64_91e1_063f_816e), (16, 0xa3fe_a29b_944e_e147), (17, 0xe27d_b621_7c7b_7c2a), (18, 0x0ee2_e595_9b78_d906), (19, 0xff78_01a1_014c_6e5a), (20, 0xeeb2_6e64_8a19_3f3a), (21, 0xeeb2_6e64_8a19_3f3a), (22, 0x5c39_efdc_a7a5_5c05), (23, 0xe133_d5b0_6ee2_d1da), (24, 0x77da_7980_d0df_ae29), (25, 0x7254_e4ca_c302_e70c)];
 /// FNV-1a over TABLES' names, sorted, one per line.
 pub fn shape_fingerprint() -> u64 {
     let mut names: Vec<&str> = TABLES.iter().map(|(n, _)| *n).collect();
@@ -315,7 +317,8 @@ pub fn space_probe(dir: &Path) -> bool {
 /// sender), screener (on since when, and the last arrival it looked at) and screened (the senders'
 /// conversations it holds out of the inbox): tables older builds ignore, MIN_READER stays 3.
 /// 24: Gmail IMAP entries are keyed by message rather than folder UID.
-pub const SCHEMA: i32 = 24;
+/// 25: durable watcher transitions and exact Delivered-To evidence (additive).
+pub const SCHEMA: i32 = 25;
 pub const MIN_READER: i32 = 24;
 /// A profile's schema version and the oldest version that can read it (None: no record, so
 /// only its own version can), read without taking ownership or changing it. None when the
@@ -389,15 +392,17 @@ fn stamp(db: &Connection) -> Result<()> {
     if v >= SCHEMA {
         return Ok(());
     }
-    db.execute_batch(&format!(
-        "BEGIN;
-        CREATE TABLE imap_location(a TEXT NOT NULL, location TEXT NOT NULL, entry TEXT NOT NULL, folder TEXT NOT NULL,
+    let tx = db.unchecked_transaction()?;
+    if v < 24 {
+        tx.execute_batch("CREATE TABLE imap_location(a TEXT NOT NULL, location TEXT NOT NULL, entry TEXT NOT NULL, folder TEXT NOT NULL,
           PRIMARY KEY(a,location), FOREIGN KEY(a,entry) REFERENCES entries(a,id) ON DELETE CASCADE) WITHOUT ROWID;
-        CREATE INDEX imap_location_entry ON imap_location(a,entry);
-        UPDATE accounts SET filing='labels' WHERE id IN (SELECT a FROM imap_accounts WHERE instr(' '||upper(server_caps)||' ', ' X-GM-EXT-1 ')>0);
-        DELETE FROM checkpoints WHERE a IN (SELECT a FROM imap_accounts WHERE instr(' '||upper(server_caps)||' ', ' X-GM-EXT-1 ')>0);
-        CREATE TABLE IF NOT EXISTS schema_compat(min_reader INTEGER NOT NULL); DELETE FROM schema_compat; INSERT INTO schema_compat VALUES({MIN_READER}); PRAGMA user_version={SCHEMA}; COMMIT;"
-    ))?;
+          CREATE INDEX imap_location_entry ON imap_location(a,entry);
+          UPDATE accounts SET filing='labels' WHERE id IN (SELECT a FROM imap_accounts WHERE instr(' '||upper(server_caps)||' ', ' X-GM-EXT-1 ')>0);
+          DELETE FROM checkpoints WHERE a IN (SELECT a FROM imap_accounts WHERE instr(' '||upper(server_caps)||' ', ' X-GM-EXT-1 ')>0);")?;
+    }
+    tx.execute_batch(&format!("CREATE TABLE IF NOT EXISTS schema_compat(min_reader INTEGER NOT NULL);
+        DELETE FROM schema_compat; INSERT INTO schema_compat VALUES({MIN_READER}); PRAGMA user_version={SCHEMA};"))?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -446,9 +451,9 @@ pub fn private_folder(dir: &Path) -> std::io::Result<()> {
     #[cfg(not(any(unix, target_os = "windows")))]
     fs::create_dir_all(dir)
 }
-/// Hold the profile's owner lock without opening its database (round 11: crypt
+/// Hold the profile's owner lock without opening its database (round 11: inboxctl
 /// keychain-orphans --remove, while nothing else may have the profile open). Busy when the app
-/// or another crypt has it.
+/// or another inboxctl has it.
 pub fn hold_owner(dir: &Path) -> Result<File> {
     owner(dir)
 }
@@ -983,8 +988,6 @@ fn insert_entry(tx: &Transaction<'_>, a: &str, m: &s::Entry) -> Result<()> {
         for table in ["recipients","invites"] {
             tx.execute(&format!("DELETE FROM {table} WHERE a=?1 AND entry=?2"), [a,&m.key])?;
         }
-    } else {
-        arrivals::note(tx, a, &m.key, &m.conversation, m.date_ms)?;
     }
     for (role, actors) in [("to", &m.to), ("cc", &m.cc)] {
         for (i, actor) in actors.iter().enumerate() {
@@ -1012,6 +1015,9 @@ fn insert_entry(tx: &Transaction<'_>, a: &str, m: &s::Entry) -> Result<()> {
             "INSERT INTO memberships VALUES(?1,?2,?3)",
             params![a, m.key, b],
         )?;
+    }
+    if inserted != 0 {
+        arrivals::note(tx, a, &m.key, &m.conversation, m.date_ms)?;
     }
     people::observe(tx, a, m)?;
     Ok(())

@@ -33,6 +33,7 @@ impl Worker {
                 vec![]
             }
         };
+        self.meta.read_flags.has_followups.store(true, std::sync::atomic::Ordering::Release);
         self.changed(vec![a], keys, false, false, true, false)?;
         Ok(Answer::Configured)
     }
@@ -52,6 +53,8 @@ impl Worker {
                 vec![]
             }
         };
+        let any = self.store.has_followups().unwrap_or(true);
+        self.meta.read_flags.has_followups.store(any, std::sync::atomic::Ordering::Release);
         self.changed(vec![a], keys, false, false, true, false)?;
         Ok(Answer::Configured)
     }
@@ -107,6 +110,8 @@ impl Worker {
             n += 1;
             keys.push(Key::new(&f.a, &conversation));
         }
+        let any = self.store.has_followups().unwrap_or(true);
+        self.meta.read_flags.has_followups.store(any, std::sync::atomic::Ordering::Release);
         if !keys.is_empty() {
             let accounts = keys.iter().map(|k| k.account.clone()).collect::<BTreeSet<_>>().into_iter().collect();
             self.changed(accounts, keys, false, true, true, false)?;

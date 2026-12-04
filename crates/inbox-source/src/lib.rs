@@ -58,7 +58,7 @@ pub struct ProviderFailure {
 impl ProviderFailure {
     pub fn sentence(&self) -> &'static str {
         if self.reason == "noSecretService" {
-            return "No Secret Service is available; run crypt --profile PATH credentials file on the server to store passwords in private files.";
+            return "No Secret Service is available; run inboxctl --profile PATH credentials file on the server to store passwords in private files.";
         }
         match self.kind {
             FailureKind::RateLimited => "The provider asked Crypt to slow down.",
@@ -350,7 +350,7 @@ pub struct MailHeaders {
     pub unsubscribe_post: bool,
     /// Bcc as written ("Name <a@b>" or "a@b"): a draft's blind copies, kept to continue it.
     pub bcc: Vec<String>,
-    pub delivery_addresses: Vec<String>,
+    pub delivery_addresses: DeliveryHeaders,
     pub mid: String,
     pub refs: Vec<String>,
     pub reply_to: Vec<String>,
@@ -472,12 +472,19 @@ pub enum DraftCheck {
     /// Deleted elsewhere.
     Gone,
 }
+/// Keep the actual Delivered-To fields distinct from the forwarding and blind-copy
+/// evidence used to select a sending identity.
+#[derive(Clone, Debug, Default)]
+pub struct DeliveryHeaders {
+    pub addresses: Vec<String>,
+    pub delivered_to: Vec<String>,
+}
 /// Round 12: the addresses a message was delivered to, from its header fields in message order,
 /// for choosing the identity it arrived at (never reply-all recipients): every Delivered-To from
 /// the earliest hop (the last one written) to the latest, then X-Forwarded-For's addresses (the
 /// address forwarded from, then to), X-Forwarded-To, X-Original-To, and Bcc (a sent copy's).
 /// Bare addresses, lowercased, at most 100.
-pub fn delivery_order(fields: &[(String, String)]) -> Vec<String> {
+pub fn delivery_order(fields: &[(String, String)]) -> DeliveryHeaders {
     let addrs = |v: &str| -> Vec<String> {
         v.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '<' | '>' | '"'))
             .map(|t| t.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '\'')))
@@ -494,7 +501,7 @@ pub fn delivery_order(fields: &[(String, String)]) -> Vec<String> {
             }
         }
     }
-    out
+    DeliveryHeaders { addresses: out, delivered_to: of("Delivered-To").into_iter().take(100).map(str::to_owned).collect() }
 }
 /// Round 12: the reasons a message is recorded as one that could not be read (its answer, its
 /// fields or its size), kept as an entry so the app shows it, and read again on a schedule.
@@ -775,6 +782,9 @@ pub enum Evidence {
 /// anywhere in the message, the from:, to: and subject: values, dates (UTC ms), read and starred.
 #[derive(Clone, Debug, Default)]
 pub struct RemoteQuery {
+    /// Original search text for providers with a native query language (Gmail q=).
+    pub query: String,
+    pub include_spam_trash: bool,
     /// The person selected this collection (rather than searching across folders).
     pub collection_scope: bool,
     pub text: Vec<String>,

@@ -243,10 +243,10 @@ pub enum Command {
         paste: bool,
     },
     /// Round 10: adopt every configuration file's client now, as the app's start does
-    /// (crypt account adopt). Answers Configured at once; each account's
+    /// (inboxctl account adopt). Answers Configured at once; each account's
     /// `client_adoption` then says how it went (None once done).
     AdoptClients,
-    /// Round 12: an identities check's result for one address (crypt delivery-check):
+    /// Round 12: an identities check's result for one address (inboxctl delivery-check):
     /// passed, or what differed (no message content). Answers Configured.
     NoteIdentityCheck { account: String, address: String, passed: bool, why: Option<String> },
     /// Round 12: Gmail's send-as list read now (as a sync does when it is 15 minutes old).
@@ -269,7 +269,7 @@ pub enum Command {
     /// Round 13: check the account against the provider's own counts now (its Inbox).
     /// Answers StepChecked; refused (Stale) while changes are still to reach the provider.
     CheckStep { account: String },
-    /// Round 13 tooling (crypt provider-facts): how an IMAP or Microsoft account's servers
+    /// Round 13 tooling (inboxctl provider-facts): how an IMAP or Microsoft account's servers
     /// behave, read without changing anything: capabilities, folders and their attributes,
     /// APPENDLIMIT, MOVE and UIDPLUS on a UID that doesn't exist, the exact words of a refused
     /// sign-in (one wrong attempt each, IMAP and SMTP), the token endpoint's refusal codes
@@ -345,6 +345,9 @@ pub enum Command {
     /// Stop showing a sender's images. Answers `ImageSenders`; the removed entry is not in it,
     /// so keep it to undo with AllowImages.
     ForbidImages(String),
+    /// Persist whether remote images load automatically for ordinary mail (Settings › Images),
+    /// so arrival-time image prefetching follows the user's current choice. Answers `Configured`.
+    SetAutoImages(bool),
     /// Name which IMAP folder is the account's "sent", "drafts", "archive", "trash" or "junk"
     /// (mailbox None clears it), for servers without SPECIAL-USE. Sending files into the Sent
     /// folder, Drafts lists the Drafts folder, Archive and Trash become the write policy's
@@ -456,6 +459,17 @@ pub enum Command {
         action: MailAction,
         keys: Vec<Key>,
     },
+    /// One action on up to 500 conversations in one durable transaction. All changed
+    /// conversations share one undo operation (bundled across accounts). `action: None`
+    /// moves each conversation to its account's own inbox. With preview, only count and
+    /// describe existing targets, without enqueueing anything.
+    SubmitMailBatch {
+        #[serde(default)]
+        preview: bool,
+        scope: String,
+        conversations: Vec<String>,
+        action: Option<MailAction>,
+    },
     MailReceipt(i64),
     /// How an action went, over its whole bundle (every account): "Undone for 2,381; 19 had
     /// changed elsewhere". Answers `ActionSummary`.
@@ -480,6 +494,7 @@ pub enum Command {
     },
     Directory,
     View(ViewQuery),
+    InboxSplits { mailbox: String, saved: Vec<SavedSplit>, read: SplitRead },
     StackPreview {
         view: ViewQuery,
         stack: String,
@@ -498,15 +513,18 @@ pub enum Command {
         limit: usize,
         after: Option<String>,
     },
-    /// Round 13: the same search run by the providers of the scope's IMAP and Microsoft accounts
-    /// (IMAP SEARCH): finds mail not downloaded or indexed here yet (SearchMail is this Mac's
-    /// index only, for every account). Answers ServerSearch; merge its hits with SearchMail's
-    /// by key (a hit in both is local).
+    /// Query Gmail or IMAP for mail not downloaded or indexed on this Mac.
+    /// Merge ServerSearch with the local results by account and entry identity.
     SearchServer {
         text: String,
         scope: String,
         limit: usize,
     },
+    SearchMessages {
+        text: String, scope: String, remote_hits: Vec<Key>, after: Option<(i64, String, String)>,
+        limit: usize, conversations: bool, split: Option<String>, saved: Vec<SavedSplit>,
+    },
+    WatchEvents { after: i64, limit: usize, account: Option<String>, types: Vec<String> },
     Locate(String),
     Reader {
         key: Key,
@@ -525,6 +543,8 @@ pub enum Command {
         key: Key,
         text: String,
     },
+    /// Computed mail triage for one agent page (up to 200 conversation keys).
+    ConversationTriage { keys: Vec<Key> },
     /// Some conversations' rows as a mailbox shows them (up to 500; ones not in it are left
     /// out). Answers `Summaries`.
     Summaries {
@@ -553,6 +573,10 @@ pub enum Command {
         key: Key,
         after: Option<String>,
         bodies: Option<Vec<String>>,
+        /// Speculative read-ahead: runs on the background WAL reader so long threads never block
+        /// interactive tab switches or user-initiated reader opens.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        passive: bool,
     },
     Hydrate {
         key: Key,
@@ -563,6 +587,8 @@ pub enum Command {
     RichBody {
         key: Key,
         message: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        passive: bool,
     },
     Body {
         key: Key,
@@ -581,7 +607,13 @@ pub enum Command {
     /// came in after their account was first caught up, still unread and in an inbox, never
     /// the person's own, oldest first. For notifications and an "n new" pill: keep `last` and
     /// ask again with it. Answers `Answer::Arrivals`.
-    NewMail { after: i64, limit: usize },
+    NewMail {
+        after: i64,
+        limit: usize,
+        /// Notification consumers wait briefly for newly delivered messages to be local.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        for_notification: bool,
+    },
     /// Whether a window of the app is active. While it is, new mail is checked every 15 s
     /// (Gmail: one history.list, 2 quota units; IMAP without IDLE: one sync round); otherwise
     /// at the poll interval (60 s). IMAP servers with IDLE report new mail as it arrives.
@@ -847,6 +879,7 @@ impl Command {
             | Self::ImageSenders
             | Self::AllowImages { .. }
             | Self::ForbidImages(_)
+            | Self::SetAutoImages(_)
             | Self::SetMailboxRole { .. }
             | Self::SaveDraftParts { .. }
             | Self::UndoDiscardDraft { .. }
@@ -867,6 +900,7 @@ impl Command {
             | Self::UndoMail(_)
             | Self::SubmitMailAll { .. }
             | Self::SubmitMailKeys { .. }
+            | Self::SubmitMailBatch { .. }
             | Self::MailReceipt(_)
             | Self::MailSummary(_)
             | Self::BulkParts(_)
@@ -875,16 +909,20 @@ impl Command {
             | Self::DiscardPrepared(_)
             | Self::SetImapPassword { .. }
             | Self::Directory
+            | Self::InboxSplits { .. }
             | Self::View(_)
             | Self::StackPreview { .. }
             | Self::Search(_)
             | Self::SearchMail { .. }
+            | Self::WatchEvents { .. }
+            | Self::SearchMessages { .. }
             | Self::SearchServer { .. }
             | Self::Locate(_)
             | Self::Reader { .. }
             | Self::ListChanges { .. }
             | Self::FindInConversation { .. }
             | Self::Summaries { .. }
+            | Self::ConversationTriage { .. }
             | Self::MonthCounts { .. }
             | Self::ReaderTail { .. }
             | Self::ReaderEarlier { .. }
@@ -944,9 +982,10 @@ impl Command {
     pub fn portable(&self) -> bool {
         match self {
             // A list's cursor is the server's own: after a move it is asked from its start.
+            Self::InboxSplits { read, .. } => !matches!(read, SplitRead::Page { after: Some(_), .. }),
             Self::View(q) | Self::StackPreview { view: q, .. } => q.after.is_none(),
             Self::Reader { after, .. } | Self::ReaderWithBodies { after, .. } | Self::SearchMail { after, .. } => after.is_none(),
-            Self::NewMail { after, .. } => *after <= 0,
+            Self::NewMail { after, .. } | Self::WatchEvents { after, .. } => *after <= 0,
             // With the client's own id it is made once.
             Self::BeginDraft { id, .. } | Self::AttachBytes { id, .. } => id.is_some(),
             // Reads.
@@ -954,8 +993,10 @@ impl Command {
             | Self::Files { .. }
             | Self::Directory
             | Self::Summaries { .. }
+            | Self::ConversationTriage { .. }
             | Self::MonthCounts { .. }
             | Self::Search(_)
+            | Self::SearchMessages { .. }
             | Self::SearchServer { .. }
             | Self::Locate(_)
             | Self::FindInConversation { .. }
@@ -985,10 +1026,12 @@ impl Command {
             // Changes that say how it is to be.
             Self::SubmitMail { .. }
             | Self::SubmitMailKeys { .. }
+            | Self::SubmitMailBatch { .. }
             | Self::Snooze { .. }
             | Self::Unsnooze(_)
             | Self::AllowImages { .. }
             | Self::ForbidImages(_)
+            | Self::SetAutoImages(_)
             | Self::SetDefaultFrom { .. }
             | Self::PutDraft { .. }
             | Self::PutRule(_)
@@ -1113,9 +1156,10 @@ impl Command {
     /// has to choose.
     pub fn server_scoped(&self) -> bool {
         match self {
+            Self::InboxSplits { read, .. } => matches!(read, SplitRead::Page { after: Some(_), .. }),
             Self::View(q) | Self::StackPreview { view: q, .. } => q.after.is_some() || q.at_revision.is_some(),
             Self::Reader { after, .. } | Self::ReaderWithBodies { after, .. } | Self::SearchMail { after, .. } => after.is_some(),
-            Self::NewMail { after, .. } => *after > 0,
+            Self::NewMail { after, .. } | Self::WatchEvents { after, .. } => *after > 0,
             Self::ConfirmSendCheck(_)
             | Self::DriveOutgoing(_)
             | Self::RetrySend(_)
@@ -1134,6 +1178,7 @@ impl Command {
             | Self::SubmitMail { .. }
             | Self::SubmitMailAll { .. }
             | Self::SubmitMailKeys { .. }
+            | Self::SubmitMailBatch { .. }
             | Self::Open { .. }
             | Self::Act { .. }
             | Self::ListChanges { .. }
@@ -1206,6 +1251,7 @@ impl Command {
             | Self::ImageSenders
             | Self::AllowImages { .. }
             | Self::ForbidImages(_)
+            | Self::SetAutoImages(_)
             | Self::SetMailboxRole { .. }
             | Self::SaveDraftParts { .. }
             | Self::UndoDiscardDraft { .. }
@@ -1224,10 +1270,12 @@ impl Command {
             | Self::SetImapPassword { .. }
             | Self::Directory
             | Self::Search(_)
+            | Self::SearchMessages { .. }
             | Self::SearchServer { .. }
             | Self::Locate(_)
             | Self::FindInConversation { .. }
             | Self::Summaries { .. }
+            | Self::ConversationTriage { .. }
             | Self::MonthCounts { .. }
             | Self::ReaderTail { .. }
             | Self::Hydrate { .. }
@@ -1271,12 +1319,26 @@ impl Command {
             Self::SuggestReplies { .. } => false,
         }
     }
+    /// Interactive foreground UI read (non-passive list view or user-initiated reader/body):
+    /// gets the dedicated UI WAL reader lane and queue priority over background/MCP reads.
+    pub fn is_ui_read(&self) -> bool {
+        matches!(
+            self,
+            Self::ReaderWithBodies { passive: false, .. }
+                | Self::Reader { .. }
+                | Self::ReaderTail { .. }
+                | Self::ReaderEarlier { .. }
+                | Self::RichBody { passive: false, .. }
+                | Self::Body { .. }
+        ) || matches!(self, Self::View(q) | Self::StackPreview { view: q, .. } if !q.passive)
+    }
     /// Only reads what is here: the engine's read pool answers it, apart from its worker.
     pub fn is_read(&self) -> bool {
         matches!(
             self,
             Self::People { .. }
             | Self::Directory
+            | Self::InboxSplits { .. }
             | Self::View(_)
             | Self::StackPreview { .. }
             | Self::Reader { .. }
@@ -1288,13 +1350,19 @@ impl Command {
             | Self::ReaderEarlier { .. }
             | Self::ListChanges { .. }
             | Self::Summaries { .. }
+            | Self::ConversationTriage { .. }
             | Self::MonthCounts { .. }
             | Self::Search(_)
+            | Self::WatchEvents { .. }
+            | Self::SearchMessages { .. }
             | Self::SearchMail { .. }
             | Self::Locate(_)
             | Self::DraftRows { .. }
             | Self::Files { .. }
             | Self::SenderGroups
+            | Self::Quiet
+            | Self::Snoozes(_)
+            | Self::NewMail { for_notification: false, .. }
         ) || matches!(self, Self::Know(k) if k.is_read())
     }
 }

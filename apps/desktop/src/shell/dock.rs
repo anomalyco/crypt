@@ -1,0 +1,175 @@
+//! The floating bar at the list's foot: the way into the command menu, and what's done to the
+//! conversations picked (Ryan, 2026-12-02: "our actions bar should be a floating thing down
+//! here, and when you press ⌘K it floats up and expands into the ⌘K workflow").
+//!
+//! At rest it asks "Search or run a command", with ⌘K, and the agents' commands (OpenCode) for
+//! the conversation under the keys; with conversations picked it's the selection's actions
+//! (places.rs `selection_bar`). ⌘K, or a press on it, opens the command palette at the window's
+//! top (parts/commands.rs); the bar is the hint, not the palette's own shape (Ryan, 2026-12-02).
+//! Flat, edged, a shadow under it, nothing else.
+
+use rune::{El, Tx, col, icon, row, text};
+use rune_kit::{Kit, glyphs};
+
+use crate::app::App;
+use crate::host::Host;
+use crate::mail::{Event, Item, Mail, Overlay};
+use crate::parts::keycap;
+use crate::theme::{self, frame as f, ty};
+
+/// The bar's height, and how far it floats over the window's foot.
+const HEIGHT: f32 = 44.0;
+const FOOT: f32 = 18.0;
+/// Its inset round what's in it.
+const INSET: f32 = 5.0;
+
+/// How the bar and what's in it come and go: the calm curve of Rune's default fade (Kit's
+/// SETTLE: critically damped, no bounce, the exit a fifth shorter), quicker. SETTLE's 0.3 s
+/// settled in 33 frames (275 ms), over the 250 ms motion budget, as ⌘K closed, picks cleared and
+/// a conversation went back to the list (polish gate `motion`: cmdk, select, open-thread). These
+/// settle in about 22 frames and 18 (the ⌘K palette's swoop, which the bar gives way to, runs
+/// the same).
+pub const FADE: rune::Spring = rune::Spring::new(0.2, 0.0);
+pub const FADE_EXIT: rune::Spring = rune::Spring::new(0.16, 0.0);
+
+/// The fade every part of the bar that comes or goes takes: the bar, its rest and picks
+/// contents as they take each other's place, the agents' commands, and the picks' buttons that
+/// depend on what's picked.
+pub fn fade() -> rune::Transition {
+    rune::Transition::opacity().springs(rune::SpringPair::new(FADE, FADE_EXIT))
+}
+
+/// Whether the bar is out: over the list (not a conversation, which ends in its reply, nor a new
+/// message), with nothing over the window.
+pub fn shown(mail: &Mail) -> bool {
+    *mail.overlay() == Overlay::None && !super::zen::reading(mail) && !mail.directory().none() && !mail.browsing()
+}
+
+/// How far the bar and the room round it reach up from the window's foot, for what else stands
+/// there (the notice) to keep clear of it.
+pub fn reach(mail: &Mail) -> f32 {
+    if shown(mail) { HEIGHT + FOOT } else { 0.0 }
+}
+
+/// The bar, centred over `region` (left edge, width) at the window's foot, for the window's top
+/// layer; None while it isn't out.
+pub fn layer(s: &App, region: (f32, f32)) -> Option<El> {
+    let mail = &s.mail;
+    // It waits for the first run's hand-off to land (onboard::Onboard::dock_may).
+    let visible = *mail.overlay() == Overlay::None && !mail.directory().none() && !mail.browsing() && s.onboard.dock_may();
+    if !visible {
+        return None;
+    }
+    // Under an open conversation it goes with the list, faded and sunk behind it, and comes
+    // back with the list's last rows (turn::dock_fade).
+    let covered = super::zen::reader_visible(s);
+    let dark = crate::parts::commands::dark_kit();
+    let k = &dark;
+    let i = theme::ink(true);
+    let content = match super::places::selection_bar(s, k) {
+        Some(picks) => picks,
+        None => {
+            let update = crate::native::update_state(s) == crate::native::Update::Ready;
+            row().key("dock-rest").gap(4.0).center_y().transition(fade()).child(ask(k)).children(agents(k, mail)).children(update.then(|| restart(k)))
+        }
+    };
+    let bar = row()
+        .key("dock")
+        .role("toolbar")
+        .label("Actions")
+        .h(HEIGHT)
+        .padding(INSET)
+        .center_y()
+        .radius(HEIGHT / 2.0)
+        .fill(i.raised)
+        .border(1.0, i.edge)
+        .animated_changes()
+        // Its width follows what's in it (the agents' commands, Restart to update) on the fade's
+        // curve, inside the motion budget.
+        .motion(FADE)
+        .transition(rune::Transition::none())
+        .child(content);
+    let bar = k.elevate(bar, &k.elevation.floating).transition(fade());
+    let (x, w) = region;
+    // The layer itself takes no presses: only the bar in it does.
+    let layer = col().key("dock-layer").w_full().h_full().justify_end().items_center().pb(FOOT + f::safe()[2]).transition(rune::Transition::none()).instant_changes().child(bar);
+    let room = super::turn::dock_fade(col().key("dock-room").absolute(x, 0.0).w(w).h_full().transition(rune::Transition::none()).child(layer), covered);
+    Some(if covered { room.inert().a11y_hidden() } else { room })
+}
+
+/// "Search or run a command", with ⌘K at its end: a press opens the command menu as the keys do.
+fn ask(k: &Kit) -> El {
+    let i = theme::ink(k.dark);
+    let words = "Search or run a command";
+    let hotkey = inbox_core::Hotkey::primary(inbox_core::Key::Char('k'));
+    let mut caps = row().key("dock-caps").gap(4.0).center_y().a11y_hidden();
+    if !f::touch() {
+        for cap in crate::keys::keycaps(&hotkey) {
+            caps = caps.child(keycap::chip(k, &cap));
+        }
+    }
+    let b = row()
+        .key("dock-ask")
+        .transition(rune::Transition::none())
+        .instant_changes()
+        .role("button")
+        .label(words)
+        .shortcut_hint(crate::keys::label(&hotkey))
+        .h(HEIGHT - 2.0 * INSET)
+        .w(if f::phone() { 220.0 } else { 300.0 })
+        .pl(12.0)
+        .pr(8.0)
+        .gap(10.0)
+        .center_y()
+        .radius((HEIGHT - 2.0 * INSET) / 2.0)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, i.accent)
+        .hover(i.hover)
+        .press(i.pressed)
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+        .cursor(rune::Cursor::Pointer)
+        .child(icon(&glyphs::SEARCH, 14.0).color(i.muted).a11y_hidden())
+        .child(text(words).font(ty::UI).color(i.muted).truncate().grow(1.0).shrink().min_w(0.0).a11y_hidden())
+        .child(caps)
+        .on_press_tx(|s: &mut App, tx: &mut Tx| s.send(Event::ToggleCommands, tx));
+    k.interactive(b)
+}
+
+/// "Restart to update" at the bar's end once a new version is ready: out of the way but still
+/// there (Ryan, 2026-12-02), where Settings' glyph and its dot were before the band let them go.
+/// Quiet words in the bar's own muted ink and type, no dot or accent, after a rule as the agents'
+/// commands are. A press restarts into the new version, as the app menu's Restart to Update does.
+/// Not while picking: the bar is the picks' actions then.
+fn restart(k: &Kit) -> El {
+    let i = theme::ink(k.dark);
+    let b = row()
+        .key("dock-update")
+        .role("button")
+        .label(format!("{} {}.", crate::words::UPDATE_READY, crate::words::RESTART_TO_UPDATE))
+        .h(HEIGHT - 2.0 * INSET)
+        .px(12.0)
+        .center_y()
+        .radius((HEIGHT - 2.0 * INSET) / 2.0)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, i.accent)
+        .hover(i.hover)
+        .press(i.pressed)
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+        .cursor(rune::Cursor::Pointer)
+        .child(text(crate::words::RESTART_TO_UPDATE).font(ty::UI).color(i.muted).a11y_hidden())
+        .on_press_tx(|s: &mut App, tx: &mut Tx| crate::native::update_now(s, tx));
+    row().key("dock-update-room").center_y().transition(fade()).child(rune::el().w(1.0).h(20.0).fill(i.rule).mx(4.0).a11y_hidden()).child(k.interactive(b))
+}
+
+/// The agents' commands (OpenCode) for the conversation under the keys, after a quiet rule: they
+/// were laid over the row's time under the pointer (parts/agents.rs `hover_buttons`). None
+/// while no row is under the keys, or no agent has a command for one.
+fn agents(k: &Kit, mail: &Mail) -> Option<El> {
+    if !mail.keys_driving() {
+        return None;
+    }
+    let Some(Item::Thread(key)) = mail.cursor() else { return None };
+    let buttons = crate::parts::agents::hover_buttons::<App>(k, mail, &key)?;
+    let i = theme::ink(k.dark);
+    Some(row().key("dock-agents").gap(4.0).center_y().transition(fade()).child(rune::el().w(1.0).h(20.0).fill(i.rule).mx(4.0).a11y_hidden()).child(buttons))
+}

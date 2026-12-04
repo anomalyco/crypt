@@ -114,18 +114,6 @@ impl Store {
     /// Facts for every listed part of a message, for the reader.
     pub fn part_facts(&self, a: &str, m: &str) -> Result<Vec<(String, PartFacts)>> {
         let cache = self.attachment_table()?;
-        let html: Option<String> = self
-            .db
-            .prepare_cached("SELECT readable FROM parts WHERE a=?1 AND entry=?2 AND mime='text/html' AND filename IS NULL AND original IS NOT NULL LIMIT 1")?
-            .query_row(params![a, m], |r| r.get(0))
-            .optional()?
-            .flatten();
-        let raw_html: Option<Vec<u8>> = self
-            .db
-            .prepare_cached("SELECT original FROM parts WHERE a=?1 AND entry=?2 AND mime='text/html' AND filename IS NULL AND original IS NOT NULL LIMIT 1")?
-            .query_row(params![a, m], |r| r.get(0))
-            .optional()?;
-        let html = raw_html.map(|b| String::from_utf8_lossy(&b).to_lowercase()).or(html.map(|h| h.to_lowercase()));
         let sql = format!(
             "SELECT p.id,p.mime,p.size,p.filename,(SELECT cid FROM mime_descriptor d WHERE (d.a,d.entry,d.part)=(p.a,p.entry,p.id)),{} FROM parts p WHERE p.a=?1 AND p.entry=?2 AND (p.filename IS NOT NULL OR EXISTS(SELECT 1 FROM mime_descriptor d WHERE (d.a,d.entry,d.part)=(p.a,p.entry,p.id) AND d.cid IS NOT NULL)) ORDER BY p.id LIMIT 512",
             if cache { "(SELECT detected FROM attachment_cache c WHERE (c.a,c.entry,c.part)=(p.a,p.entry,p.id)),EXISTS(SELECT 1 FROM attachment_cache c WHERE (c.a,c.entry,c.part)=(p.a,p.entry,p.id)),coalesce((SELECT bytes FROM attachment_cache c WHERE (c.a,c.entry,c.part)=(p.a,p.entry,p.id)),p.size),EXISTS(SELECT 1 FROM part_size_estimate e WHERE (e.a,e.entry,e.part)=(p.a,p.entry,p.id))" } else { "NULL,0,p.size,EXISTS(SELECT 1 FROM part_size_estimate e WHERE (e.a,e.entry,e.part)=(p.a,p.entry,p.id))" }
@@ -139,6 +127,26 @@ impl Store {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(7)?, r.get::<_, Option<String>>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, Option<String>>(5)?, cached, !cached && r.get::<_, bool>(8)?))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        // Only read and lowercase the message's HTML when a part actually carries a Content-ID.
+        let html: Option<String> = if rows.iter().any(|r| r.4.is_some()) {
+            let raw_html: Option<Vec<u8>> = self
+                .db
+                .prepare_cached("SELECT original FROM parts WHERE a=?1 AND entry=?2 AND mime='text/html' AND filename IS NULL AND original IS NOT NULL LIMIT 1")?
+                .query_row(params![a, m], |r| r.get(0))
+                .optional()?;
+            match raw_html {
+                Some(b) => Some(String::from_utf8_lossy(&b).to_lowercase()),
+                None => self
+                    .db
+                    .prepare_cached("SELECT readable FROM parts WHERE a=?1 AND entry=?2 AND mime='text/html' AND filename IS NULL AND original IS NOT NULL LIMIT 1")?
+                    .query_row(params![a, m], |r| r.get::<_, Option<String>>(0))
+                    .optional()?
+                    .flatten()
+                    .map(|h| h.to_lowercase()),
+            }
+        } else {
+            None
+        };
         // The message's own order: "2" before "10", "1.2" before "1.10".
         let mut rows = rows;
         rows.sort_by_key(|x| natural(&x.0));

@@ -8,18 +8,18 @@ use std::process::Command;
 
 fn scratch(tag: &str) -> PathBuf {
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    let d = std::env::temp_dir().join(format!("crypt-cred-{tag}-{}-{stamp}", std::process::id()));
+    let d = std::env::temp_dir().join(format!("inboxctl-cred-{tag}-{}-{stamp}", std::process::id()));
     std::fs::create_dir_all(&d).unwrap();
     d
 }
-/// crypt on a profile, the stand-in in the keychain's place: (success, output, calls logged).
+/// inboxctl on a profile, the stand-in in the keychain's place: (success, output, calls logged).
 fn run(profile: &Path, log: &Path, args: &[&str]) -> (bool, String, Vec<String>) {
     let before = std::fs::read_to_string(log).unwrap_or_default().lines().count();
     let out = Command::new(env!("CARGO_BIN_EXE_inboxctl")).arg("--profile").arg(profile).args(args).env("INBOX_TEST_CREDENTIAL_LOG", log).output().unwrap();
     let calls: Vec<String> = std::fs::read_to_string(log).unwrap_or_default().lines().skip(before).map(str::to_owned).collect();
     (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)), calls)
 }
-/// A non-test profile made by crypt itself, with a Google account on a configuration file,
+/// A non-test profile made by inboxctl itself, with a Google account on a configuration file,
 /// an IMAP-free schema and an unfinished sign-in: every kind of handle a start could reach for.
 fn profile(root: &Path, log: &Path) -> PathBuf {
     let p = root.join("profile");

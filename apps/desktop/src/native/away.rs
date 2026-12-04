@@ -52,6 +52,8 @@ mod mac {
         profile: PathBuf,
         /// The feed's newest seq, once learnt (the first look only learns it).
         last: Option<i64>,
+        // A change received while awaiting an answer needs another look immediately.
+        changed: bool,
         /// Each conversation on the page last look: its bundle and whether it's unread.
         seen: HashMap<Key, (String, bool)>,
         /// Notifications posted and still shown, by conversation.
@@ -63,7 +65,7 @@ mod mac {
     /// The thread: the service's registration waited for, a link to it, and a look every `LOOK`.
     pub(super) fn run(profile: PathBuf) {
         inbox_mac::refresh_permission();
-        let mut away = Away { profile, last: None, seen: HashMap::new(), posted: HashMap::new(), log: Log::open() };
+        let mut away = Away { profile, last: None, changed: false, seen: HashMap::new(), posted: HashMap::new(), log: Log::open() };
         loop {
             // The service writes its registration once it listens. A thread started before the
             // service runs waits here; one whose link has stopped waits for the next service.
@@ -80,19 +82,26 @@ mod mac {
             let mut due = Instant::now();
             // The link runs until the client stops; the next registration is waited for then.
             while wait_until(due, &mut client, &woken) {
+                away.changed = false;
                 away.look(&mut client, &woken);
                 // A look that gave up on an answer doesn't hurry the next one.
-                due = Instant::now() + LOOK;
+                due = if away.changed { Instant::now() } else { Instant::now() + LOOK };
             }
         }
+    }
+
+    fn new_page(event: &Event) -> bool {
+        matches!(event, Event::Notice(inbox_api::Notice::Changed { directory: true, list: true, .. }) | Event::RefreshRequired { .. })
     }
 
     /// Waits for `due`, draining what the client sends meanwhile; false once the link has stopped.
     fn wait_until(due: Instant, client: &mut Client, woken: &mpsc::Receiver<()>) -> bool {
         loop {
             while let Some(event) = client.try_event() {
-                if matches!(event, Event::Stopped) {
-                    return false;
+                match event {
+                    Event::Stopped => return false,
+                    event if new_page(&event) => return true,
+                    _ => {}
                 }
             }
             let now = Instant::now();
@@ -105,13 +114,14 @@ mod mac {
 
     /// Asks the service one command and waits for its answer, up to `ANSWER`; None when it couldn't
     /// be asked or didn't answer, and the look goes on without it.
-    fn ask(client: &mut Client, woken: &mpsc::Receiver<()>, command: Command) -> Option<Answer> {
+    fn ask(client: &mut Client, woken: &mpsc::Receiver<()>, command: Command, changed: &mut bool) -> Option<Answer> {
         let id = client.submit(command).ok()?;
         let due = Instant::now() + ANSWER;
         loop {
             while let Some(event) = client.try_event() {
                 match event {
                     Event::Stopped => return None,
+                    event if new_page(&event) => *changed = true,
                     Event::Reply { id: reply, result } if reply == id => return result.ok(),
                     _ => {}
                 }
@@ -140,10 +150,10 @@ mod mac {
             // The feed is asked first: the page is only needed for what it brings, and to take
             // back. Before the feed is known, one item is enough to learn where it goes on from.
             let feed = match self.last {
-                Some(after) => Command::NewMail { after, limit: FEED },
-                None => Command::NewMail { after: 0, limit: 1 },
+                Some(after) => Command::NewMail { after, limit: FEED, for_notification: true },
+                None => Command::NewMail { after: 0, limit: 1, for_notification: false },
             };
-            let feed = match ask(client, woken, feed) {
+            let feed = match ask(client, woken, feed, &mut self.changed) {
                 Some(Answer::Arrivals(a)) => Some((a.items, a.last)),
                 _ => None,
             };
@@ -153,8 +163,8 @@ mod mac {
             // whether it's unread, for which mail notifies and what's been read since. A look with
             // nothing posted and nothing new asks only the feed.
             let page = if !self.posted.is_empty() || fresh {
-                let query = ViewQuery { route: Route { scope: MailScope::Inboxes, all: true, ..Route::default() }, limit: PAGE, ..ViewQuery::new(PresetId::Column) };
-                match ask(client, woken, Command::View(query)) {
+                let query = ViewQuery { route: Route { scope: MailScope::Inboxes, all: true, ..Route::default() }, limit: PAGE, passive: true, ..ViewQuery::new(PresetId::Column) };
+                match ask(client, woken, Command::View(query), &mut self.changed) {
                     Some(Answer::View(view)) => {
                         let mut page: HashMap<Key, (String, bool)> = HashMap::new();
                         for row in &view.rows {
@@ -230,7 +240,7 @@ mod mac {
                 return;
             }
             // Whose mail it is, and which account it came to: the accounts the engine has.
-            let accounts = match ask(client, woken, Command::Directory) {
+            let accounts = match ask(client, woken, Command::Directory, &mut self.changed) {
                 Some(Answer::Directory(directory)) => Some(directory.accounts),
                 _ => None,
             };

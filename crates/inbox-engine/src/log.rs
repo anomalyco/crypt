@@ -66,7 +66,7 @@ pub(crate) fn ok_or_note<T, E: std::fmt::Display>(what: &'static str, r: Result<
         }
     }
 }
-/// The last lines, oldest first (for a diagnostics view or crypt log).
+/// The last lines, oldest first (for a diagnostics view or inboxctl log).
 pub fn recent_log() -> Vec<LogLine> {
     RING.lock().unwrap_or_else(|p| p.into_inner()).iter().cloned().collect()
 }

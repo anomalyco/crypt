@@ -784,7 +784,7 @@ pub fn delete_label_question(name: &str, impact: Option<(usize, usize, usize)>) 
 /// Said in the sidebar's foot while damage to the mail on this Mac waits for a restart to repair it.
 // Adding an account: each step's one sentence, its button and its links.
 /// The address step's first line for a new person: where their mail and sign-ins stay.
-pub const FIRST_WORDS: &str = "Your mail and sign-ins stay on this computer; there's no Crypt account.";
+pub const FIRST_WORDS: &str = "Your mail and sign-ins stay on this Mac; there's no Crypt account.";
 /// The address step's link to Crypt's privacy page.
 pub const PRIVACY: &str = "Privacy";
 /// Crypt's privacy page.
@@ -927,16 +927,10 @@ pub const PASTE_LINE: &str = "Paste the address your browser ended on, even if i
 pub const MS_APP_NEEDED: &str = "In Microsoft Entra, register an app for any directory and personal accounts with the mobile and desktop redirect http://localhost, then paste its ID.";
 // The first minutes' coach (coach.rs): one lesson at a time at the list's foot.
 pub const COACH_MOVE: &str = "Try the keys: J moves down your mail, K moves up.";
-#[cfg(target_os = "macos")]
 pub const COACH_OPEN: &str = "Return opens the conversation you're on.";
-#[cfg(not(target_os = "macos"))]
-pub const COACH_OPEN: &str = "Enter opens the conversation you're on.";
 pub const COACH_BACK: &str = "Esc takes you back to the list.";
 pub const COACH_DONE: &str = "E marks it done, never deleted. Z undoes it.";
-#[cfg(target_os = "macos")]
 pub const COACH_COMMANDS: &str = "⌘K finds any command by its name.";
-#[cfg(not(target_os = "macos"))]
-pub const COACH_COMMANDS: &str = "Ctrl+K finds any command by its name.";
 pub const COACH_END: &str = "That's the basics. ? shows every key.";
 pub const COACH_SKIP: &str = "Hide tips";
 /// The coach's last card, once, where another app opens email links.
@@ -1162,7 +1156,7 @@ fn keeps_trying(trouble: &str) -> String {
 pub const LINK_HERE_ONLY: &str = "This link works on this Mac only. With Remote access on, a new link works on other devices.";
 #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
 pub const LINK_HERE_ONLY: &str = "This link works on this computer only. With Remote access on, a new link works on other devices.";
-pub const KEEP_RUNNING: &str = if cfg!(target_os = "linux") { "Keep service running after closing the window" } else { "Keep running after quitting Crypt" };
+pub const KEEP_RUNNING: &str = "Keep running after quitting Crypt";
 pub const THIS_BROWSER: &str = "This browser";
 pub const SIGN_OUT: &str = "Sign out";
 /// Signing out needs the service: this browser is still signed in.
@@ -1449,58 +1443,39 @@ pub fn chip_label(words: &str) -> String {
     fill("Reply “{words}”", &[("words", words)])
 }
 
-// Saved replies (snippets.rs; `snippets` in the code, the profile and get_snippets/set_snippets):
-// Settings › Saved replies, the composer's offer, ⌘K. "Snippets" told Ryan nothing (it was a
-// heading and "New snippet" with no word of what one is or how one goes in).
-pub const SNIPPETS: &str = "Saved replies";
-/// Under Settings › Saved replies' heading: what one is and how it goes in a message.
-pub const SNIPPETS_NOTE: &str = "Words you send often. In a message, type ; and a reply's name, then press Tab to put it in.";
-pub const NEW_SNIPPET: &str = "New saved reply";
-pub const SNIPPET_UNNAMED: &str = "Unnamed reply";
+// Snippets (snippets.rs): Settings › Snippets, the composer's offer, ⌘K.
+pub const SNIPPETS: &str = "Snippets";
+pub const NEW_SNIPPET: &str = "New snippet";
+pub const SNIPPET_UNNAMED: &str = "Unnamed snippet";
 pub const SNIPPET_NAME: &str = "Name";
 pub const SNIPPET_NAME_HINT: &str = "Name, as you'd type it after ;";
-pub const SNIPPET_TEXT: &str = "Text";
-/// ⌘K's rows for them start with this (⌘; opens ⌘K with it typed).
-pub const INSERT_SNIPPET: &str = "Insert saved reply";
+pub const SNIPPET_TEXT: &str = "Snippet";
 pub const SNIPPET_TEXT_HINT: &str = "What it says. {first name} is the person you're writing to.";
 pub const SNIPPET_REMOVE: &str = "Remove";
 pub const SNIPPET_DONE: &str = "Done";
 pub fn insert_snippet(name: &str) -> String {
     let name = name.trim();
-    fill("Insert saved reply: {name}", &[("name", if name.is_empty() { SNIPPET_UNNAMED } else { name })])
+    fill("Insert snippet: {name}", &[("name", if name.is_empty() { SNIPPET_UNNAMED } else { name })])
 }
 
 // Settings › Agents: the person's own agents on this Mac, and what each may do.
 pub const AGENTS: &str = "Agents";
-/// Settings' last part, closed until asked for: OpenCode, servers, Google clients in use.
+/// Settings' last part, closed until asked for: OpenCode, agents, servers, Google clients.
 pub const ADVANCED: &str = "Advanced";
 pub const SETTINGS_ADVANCED: &str = "Settings: Advanced";
-pub const SETTINGS_SNIPPETS: &str = "Settings: Saved replies";
+pub const SETTINGS_SNIPPETS: &str = "Settings: Snippets";
 /// Settings › General: this Mac's notifications, badge, login and email links.
 pub const GENERAL: &str = "General";
 /// Settings › OpenCode, the one sentence: what goes out while it's connected.
 pub const OPENCODE_GOES: &str = "While it's connected, parts of your mail go through OpenCode to its models.";
 /// The menu of OpenCode's models: the one new mail is sorted with.
 pub const OPENCODE_SORTS_WITH: &str = "Sorting new mail with";
-/// Under Settings › Agents' heading: what an agent is here, and what each may do.
-pub const AGENTS_NOTE: &str = "Apps that can read and act on your mail through MCP or the command line. Every agent can search, read and organize it; sending mail and changing your setup are yours to allow, one agent at a time.";
+pub const AGENTS_NOTE: &str = "Agents on this Mac can search, read, organize and draft your mail.";
 pub const CLAUDE_CODE: &str = "Claude Code";
 pub const COPY_SETUP: &str = "Copy setup";
-/// Under Copy setup: what the buttons copy, and what happens next.
-pub const COPY_SETUP_NOTE: &str = "Copies a Terminal command that adds Crypt to OpenCode or Claude Code. Run it once; the agent shows up below when it first connects.";
 pub const COPIED: &str = "Copied";
-/// What an agent may do, one box each: the first two every agent may (the service's rule).
-pub const CAN_READ: &str = "Read";
-pub const CAN_ORGANIZE: &str = "Organize";
-pub const ALWAYS_ALLOWED: &str = "Every agent can do this";
-pub const CAN_SEND: &str = "Send mail";
-pub const CAN_MANAGE: &str = "Change setup";
-/// Settings › Advanced › Servers' second line.
-pub const SERVERS_NOTE: &str = "Your Macs running Crypt";
-/// Settings › Advanced: the Google clients existing accounts sign in with, and what they are.
-pub const GOOGLE_SIGN_IN: &str = "Google sign-in";
-pub const GOOGLE_SIGN_IN_NOTE: &str = "The Google Cloud apps your Google accounts sign in through.";
-pub const SETTINGS_AGENTS: &str = "Settings: Agents";
+pub const CAN_SEND: &str = "Can send mail";
+pub const CAN_MANAGE: &str = "Can change setup";
 pub fn last_used(when: &str) -> String {
     fill("Last used {when}", &[("when", when)])
 }
@@ -1537,29 +1512,8 @@ pub const ONLY_CONVERSATION: &str = "Only this conversation";
 // Updates and the beta: the app menu (title case there), the window's line and Settings.
 /// Settings › Inbox: the morning brief's line over the inbox ("Since last night: …").
 pub const MORNING_BRIEF: &str = "Morning brief";
-/// Settings › Inbox › Layout: the bundles setting (`set_bundles`) said as the choice it is
-/// between the split inbox and one list with bundles.
-pub const LAYOUT: &str = "Layout";
-pub const INBOX_LAYOUT: &str = "Inbox layout";
-pub fn inbox_layout(bundles: bool) -> &'static str {
-    if bundles { "One list" } else { "Split" }
-}
-pub fn inbox_layout_note(bundles: bool) -> &'static str {
-    if bundles {
-        "One list by day. Receipts, deliveries, newsletters, promotions and the like collect into bundles that open in place."
-    } else {
-        "Important, Feed and Other, each a tab across the top of the inbox."
-    }
-}
-/// Settings' list and Inbox dialog: the on/off settings said as switches.
-pub const CODES_DONE: &str = "Done after copying a code";
-pub const SCREENER: &str = "Screen new senders";
-pub const NEW_MAIL_NOTIFICATIONS: &str = "New mail notifications";
-/// Settings' list: the row that opens what notifies and what the badge counts.
-pub const NOTIFICATION_CHOICES: &str = "What notifies";
-/// ⌘K: the same choice, from the layout it isn't.
-pub const SPLIT_THE_INBOX: &str = "Split the inbox into Important, Feed and Other";
-pub const ONE_LIST_INBOX: &str = "Show the inbox as one list with bundles";
+/// Settings › Appearance: how a conversation opens and closes (Instant, Crossfade).
+pub const OPENING: &str = "Opening a conversation";
 pub const CHECK_FOR_UPDATES: &str = "Check for updates";
 pub const CHECKING_FOR_UPDATES: &str = "Checking for updates…";
 pub const UP_TO_DATE: &str = "Crypt is up to date.";

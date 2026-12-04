@@ -40,7 +40,7 @@ pub(super) fn app_password_instead(cl: &mut Client, args: &[&str]) -> Result<()>
         return Ok(());
     }
     Err(format!(
-        "Google sign-in is off for new accounts. Add Gmail or Google Workspace with an app password instead: make one at {} (it needs 2-Step Verification; at work or school the admin may have turned app passwords off), then\n  crypt account add imap --name NAME --host imap.gmail.com --port 993 --tls implicit --user ADDRESS --address ADDRESS --smtp smtp.gmail.com:465 --read-only\nwith the app password on standard input. {}=1 offers Google sign-in again.",
+        "Google sign-in is off for new accounts. Add Gmail or Google Workspace with an app password instead: make one at {} (it needs 2-Step Verification; at work or school the admin may have turned app passwords off), then\n  inboxctl account add imap --name NAME --host imap.gmail.com --port 993 --tls implicit --user ADDRESS --address ADDRESS --smtp smtp.gmail.com:465 --read-only\nwith the app password on standard input. {}=1 offers Google sign-in again.",
         e::GOOGLE_APP_PASSWORDS,
         e::GOOGLE_SIGN_IN_VAR
     )

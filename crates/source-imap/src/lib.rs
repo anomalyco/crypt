@@ -1,6 +1,6 @@
 //! EXAMINE for reads; explicitly authorized fixture sessions may use targeted writes. A wire UID is meaningful only inside a folder generation.
 pub use inbox_api::provider::Tls;
-/// Round 13: how an account's servers behave (crypt provider-facts), read without changing anything.
+/// Round 13: how an account's servers behave (inboxctl provider-facts), read without changing anything.
 pub mod facts;
 mod mime;
 mod gmail;
@@ -307,11 +307,27 @@ impl Imap {
     /// Round 12: a new connection in place of one an answer left unusable, the folder examined
     /// again (its UIDVALIDITY must not have moved).
     async fn reconnect(&self, state: &mut State, folder: &str, generation: u32) -> Result<()> {
+        self.reconnect_state(state, folder, generation).await?;
+        Ok(())
+    }
+    async fn reconnect_state(&self, state: &mut State, folder: &str, generation: u32) -> Result<(u32, Option<u64>)> {
         self.replace_wire(state).await?;
-        if state.wire.examine_state(folder).await.map_err(|e| at_stage(e, "IMAP EXAMINE", "mailbox state"))?.0 != generation {
+        let (g, exists, modseq) = state.wire.examine_state(folder).await.map_err(|e| at_stage(e, "IMAP EXAMINE", "mailbox state"))?;
+        if g != generation {
             return Err(Error::InvalidCheckpoint);
         }
-        Ok(())
+        Ok((exists, modseq))
+    }
+    /// Bounded retry for transient unreadable responses on an inventory UID SEARCH.
+    async fn search_inventory_once(&self, state: &mut State, folder: &str, generation: u32, query: &str) -> Result<Vec<u32>> {
+        match state.wire.inventory(query).await.and_then(wire::Reply::uids) {
+            Ok(uids) => Ok(uids),
+            Err(e) if s::unreadable(&e).is_some() => {
+                self.reconnect(state, folder, generation).await?;
+                state.wire.inventory(query).await?.uids()
+            }
+            Err(e) => Err(e),
+        }
     }
     async fn replace_wire(&self, state: &mut State) -> Result<()> {
         let (wire, caps) = wire::Wire::connect(&self.cfg, &self.pw, self.preview).await?;
@@ -731,7 +747,29 @@ impl Imap {
     /// UIDs above `high` and the flags changed since (FETCH CHANGEDSINCE). None (read the folder
     /// whole, as without CONDSTORE) when the count doesn't add up: something was expunged, which
     /// only QRESYNC would name.
-    async fn quick_plan(&self, wire: &mut wire::Wire, stream: &str, generation: u32, exists: u32, modseq: u64, checkpoint: &str) -> Result<Option<Plan>> {
+    async fn quick_plan(&self, state: &mut State, stream: &str, generation: u32, exists: u32, modseq: u64, checkpoint: &str) -> Result<Option<Plan>> {
+        let folder = &self.folders[stream].name;
+        match self.quick_plan_once(&mut state.wire, stream, generation, exists, modseq, checkpoint).await {
+            Ok(plan) => Ok(plan),
+            Err(e) if s::unreadable(&e).is_some() => {
+                // Retry incremental CONDSTORE/QRESYNC once on a fresh connection so a transient
+                // wire glitch doesn't force a full rescan; if it still fails, fall back cleanly.
+                let (exists, Some(modseq)) = self.reconnect_state(state, folder, generation).await? else {
+                    return Ok(None);
+                };
+                match self.quick_plan_once(&mut state.wire, stream, generation, exists, modseq, checkpoint).await {
+                    Ok(plan) => Ok(plan),
+                    Err(e) if s::unreadable(&e).is_some() => {
+                        self.reconnect(state, folder, generation).await?;
+                        Ok(None)
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+    async fn quick_plan_once(&self, wire: &mut wire::Wire, stream: &str, generation: u32, exists: u32, modseq: u64, checkpoint: &str) -> Result<Option<Plan>> {
         let f: Vec<&str> = checkpoint.split(':').collect();
         let [g, high, then] = f.as_slice() else { return Ok(None) };
         let (Ok(g), Ok(high), Ok(then)) = (g.parse::<u32>(), high.parse::<u32>(), then.parse::<u64>()) else { return Ok(None) };
@@ -776,7 +814,15 @@ impl Imap {
                 } else {
                     format!("UID FETCH {lo}:{hi} (UID FLAGS) (CHANGEDSINCE {then})")
                 };
-                for d in wire.query(&q).await?.data {
+                let reply = match wire.query(&q).await {
+                    Ok(reply) => reply,
+                    Err(Error::Limit | Error::Refused) => return Ok(None),
+                    Err(e) => return Err(e),
+                };
+                if reply.skipped > 0 {
+                    return Ok(None);
+                }
+                for d in reply.data {
                     match d {
                         Data::Fetch { items, .. } => {
                             if let Some((uid, unread, starred)) = mime::flags(items.as_ref())
@@ -911,29 +957,36 @@ impl Imap {
         let changes = if self.gmail() {
             self.gmail_fetch(state, &r.stream, generation, &batch, false).await?.into_values().flatten().collect()
         } else {
+            let folder = &self.folders[&r.stream].name;
             let query = format!("UID FETCH {} (UID FLAGS)", uid_set(&batch));
             let mut flags = BTreeMap::new();
-            match state.wire.inventory(&query).await {
-                Ok(reply) => {
-                    for d in reply.data {
-                        if let Data::Fetch { items, .. } = d && let Some((u, unread, starred)) = mime::flags(items.as_ref())
-                            && batch.binary_search(&u).is_ok() {
-                            flags.insert(u, (unread, starred));
+            for attempt in 0..2 {
+                match state.wire.inventory(&query).await {
+                    Ok(reply) => {
+                        for d in reply.data {
+                            if let Data::Fetch { items, .. } = d && let Some((u, unread, starred)) = mime::flags(items.as_ref())
+                                && batch.binary_search(&u).is_ok() {
+                                flags.insert(u, (unread, starred));
+                            }
                         }
+                        break;
                     }
+                    Err(e) if s::unreadable(&e).is_some() => {
+                        self.reconnect(state, folder, generation).await?;
+                        if attempt == 0 { continue }
+                    }
+                    Err(e) => return Err(e),
                 }
-                Err(e) if s::unreadable(&e).is_some() => self.reconnect(state, &self.folders[&r.stream].name, generation).await?,
-                Err(e) => return Err(e),
             }
             let omitted: Vec<_> = batch.iter().copied().filter(|uid| !flags.contains_key(uid)).collect();
             if !omitted.is_empty() {
                 // Missing FETCH may mean expunged, or an unreadable FLAGS. Verify membership
                 // before applying any correction. At most three extra searches per batch.
                 let scope = format!("UID SEARCH UID {}", uid_set(&omitted));
-                let members = state.wire.inventory(&scope).await?.uids()?;
+                let members = self.search_inventory_once(state, folder, generation, &scope).await?;
                 if !members.is_empty() {
-                    let unread: std::collections::BTreeSet<_> = state.wire.inventory(&format!("{scope} UNSEEN")).await?.uids()?.into_iter().collect();
-                    let starred: std::collections::BTreeSet<_> = state.wire.inventory(&format!("{scope} FLAGGED")).await?.uids()?.into_iter().collect();
+                    let unread: std::collections::BTreeSet<_> = self.search_inventory_once(state, folder, generation, &format!("{scope} UNSEEN")).await?.into_iter().collect();
+                    let starred: std::collections::BTreeSet<_> = self.search_inventory_once(state, folder, generation, &format!("{scope} FLAGGED")).await?.into_iter().collect();
                     for u in members.into_iter().filter(|u| omitted.binary_search(u).is_ok()) {
                         flags.insert(u, (unread.contains(&u), starred.contains(&u)));
                     }
@@ -1234,7 +1287,7 @@ impl Imap {
             let since = imap_day(now - s::download::RECENT_MS);
             let query = if floor == 0 { format!("UID SEARCH SINCE {since}") }
                 else { format!("UID SEARCH UID {}:* SINCE {since}", floor.saturating_add(1)) };
-            let mut ids = state.wire.inventory(&query).await?.uids()?;
+            let mut ids = self.search_inventory_once(state, &folder.name, generation, &query).await?;
             ids.retain(|u| *u > floor && !self.known.get(&r.stream).is_some_and(|m| m.contains_key(&format!("{}:{generation}:{u}", r.stream))));
             ids.sort_unstable_by(|a,b| b.cmp(a));
             ids.truncate(r.page_size.min(32));
@@ -1257,7 +1310,7 @@ impl Imap {
             Some(_) => return Err(Error::InvalidCheckpoint),
             None => {
                 let quick = match (modseq, r.progress.checkpoint.as_deref()) {
-                    (Some(m), Some(ck)) if r.progress.continuation.is_none() => self.quick_plan(&mut state.wire, &r.stream, generation, exists, m, ck).await?,
+                    (Some(m), Some(ck)) if r.progress.continuation.is_none() => self.quick_plan(state, &r.stream, generation, exists, m, ck).await?,
                     _ if r.progress.checkpoint.is_none() && r.progress.continuation.is_none() => self.recent_plan(state, &r.stream, generation, exists).await?,
                     _ => None,
                 };

@@ -117,7 +117,7 @@ pub(super) async fn run_command(served: &Served, agents: &Agents, caller: &Calle
     if matches!(tier, Tier::Send | Tier::Manage) && !agents.clients.allows(&caller.client, tier) {
         return Ok(denied(caller, tier));
     }
-    if (super::tiers::requires_confirmation(name) || matches!(name, "Act" | "SubmitMail" | "SubmitMailKeys" | "SubmitMailAll") && (shape[name]["action"] == "Trash" || shape[name]["edit"] == "Trash")) && arguments["confirm"] != true {
+    if (super::tiers::requires_confirmation(name) || matches!(name, "Act" | "SubmitMail" | "SubmitMailKeys" | "SubmitMailAll" | "SubmitMailBatch") && (shape[name]["action"] == "Trash" || shape[name]["edit"] == "Trash")) && arguments["confirm"] != true {
         return Ok(refusal("Set confirm to true to make this change. Nothing was changed."));
     }
     if name == "Attachment" {
@@ -144,15 +144,20 @@ pub(super) async fn run_command(served: &Served, agents: &Agents, caller: &Calle
         Ok(answer) => answer,
         Err(fault) => return Ok(refusal(fault_words(&fault))),
     };
-    let Ok(mut answer) = serde_json::to_value(&answer) else {
-        return Ok(refusal("Crypt couldn't read that command's answer."));
+    Ok(engine_answer(&answer))
+}
+
+/// Preserve the named engine controls' envelope, redaction and response-size limit.
+pub(super) fn engine_answer(answer: &Answer) -> Value {
+    let Ok(mut answer) = serde_json::to_value(answer) else {
+        return refusal("Crypt couldn't read that command's answer.");
     };
     scrub(&mut answer);
     // One answer has to fit in a model's context: past this, asking for less is the way.
     if answer.to_string().len() > 400_000 {
-        return Ok(refusal("The answer is too large for one call. Ask for less (a smaller limit or one conversation)."));
+        return refusal("The answer is too large for one call. Ask for less (a smaller limit or one conversation).");
     }
-    Ok(ok(json!({ "answer": answer })))
+    ok(json!({ "answer": answer }))
 }
 
 /// One of the service's own routes, as Settings calls it: reading always, changes only for a caller

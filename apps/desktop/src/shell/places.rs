@@ -1,17 +1,16 @@
 //! What the list's place can hold besides the mailbox: search and its results, the drafts, the
-//! scheduled messages, what's on its way; the lines over it (trouble, the selection); and the
-//! window before any account exists.
+//! scheduled messages, what's on its way; and the lines over it (trouble, the selection). The
+//! window before any account exists is the first run's (onboard/).
 
 use rune::{El, Tx, col, el, icon, row, text};
-use rune_kit::Kit;
+use rune_kit::{Kit, glyphs};
 
-use super::Chrome;
 use crate::app::App;
 use crate::host::Host;
-use crate::mail::{Event, Item, Mail, Overlay};
+use crate::mail::{Event, Item, Mail};
 use crate::parts::{bar, list};
-use crate::theme::{self, BAND, frame as f, ty, weight};
-use crate::{icons, keys};
+use crate::theme::{self, frame as f, ty, weight};
+use crate::icons;
 
 /// The list pane's search field.
 pub const FIND_KEY: &str = "find-input";
@@ -26,8 +25,10 @@ thread_local! {
 pub fn last_filter() -> &'static str {
     if FOLDED.get() { "chip-filters" } else { "chip-files" }
 }
-/// The query in the band: Superhuman's search input, 16/24.
-const QUERY: rune::TextStyle = ty::SEARCH;
+/// The query in the band, in large type as Superhuman's search sets it (about 22 px there).
+const QUERY: rune::TextStyle = rune::TextStyle::new(20.0, 400.0).lh(26.0);
+/// The conversation band's menu button.
+const MORE_KEY: &str = "conversation-more";
 
 /// A 32 point glyph button for a band, with its name and keys in the tooltip.
 pub fn glyph_button(k: &Kit, key: &str, glyph: &'static rune::Icon, label: &str, keys: Option<String>, on: bool, event: Event) -> El {
@@ -86,17 +87,14 @@ pub fn find_field(s: &App, k: &Kit) -> El {
     // What the engine would quietly ignore is marked where it's typed.
     let danger = k.alpha(k.c.danger.fg, if k.dark { 0.32 } else { 0.18 });
     let problems: Vec<rune::TextHighlight> = mail.find_problems().into_iter().map(|(r, _)| rune::TextHighlight::new(r, danger)).collect();
-    // Typed words in the text's ink, the placeholder at Superhuman's 70 (between the text's 90
-    // and muted's 65).
-    let m = |a: f32, b: f32| a + (b - a) * 0.2;
-    let seventy = rune::Color { r: m(i.muted.r, i.text.r), g: m(i.muted.g, i.text.g), b: m(i.muted.b, i.text.b), a: m(i.muted.a, i.text.a) };
     rune::text_input(&s.find, QUERY)
         .key(FIND_KEY)
         .single_line()
         .grow(1.0)
         .min_w(80.0)
+        .py(2.5)
         .color(i.text)
-        .placeholder("Search", seventy)
+        .placeholder("Search", i.faint)
         .caret(i.text, k.selection())
         .label("Search mail")
         .on_edit(|s: &mut App| &mut s.find)
@@ -138,29 +136,9 @@ pub fn sending_strip(s: &App, k: &Kit) -> Option<El> {
     if holding.is_empty() {
         return None;
     }
-    Some(col().key("sending-strip").w_full().child(section_heading(k, "sending-heading", "On its way")).children(holding).child(el().h(16.0).w_full().a11y_hidden()))
-}
-
-/// A heading over rows here, as the list's days have theirs (spec §1.2): a 48 pt block, 22 over
-/// its 12/16 at 600 in the quiet tone on the rows' text edge, 10 under.
-fn section_heading(k: &Kit, key: &str, words: &str) -> El {
     let i = theme::ink(k.dark);
-    col()
-        .key(key.to_owned())
-        .w_full()
-        .h(HEADING_H)
-        .pt(HEADING_TOP)
-        .child(row().h(ty::HEADING.line_height).pl(f::text_x()).pr(f::end()).center_y().role("heading").label(words.to_owned()).child(text(words.to_owned()).font(ty::HEADING).color(i.faint).truncate().a11y_hidden()))
+    Some(col().key("sending-strip").w_full().child(row().h(34.0).pl(f::text_x()).items_end().pb(6.0).child(text("On its way").font(ty::HEADING).color(i.muted)).role("heading").label("On its way")).children(holding).child(el().h(16.0).w_full().a11y_hidden()))
 }
-
-/// The list's day headings: a 48 pt block, 22 over the words (spec §1.2; rows/column.rs).
-const HEADING_H: f32 = 48.0;
-const HEADING_TOP: f32 = 22.0;
-/// The list's time column: at least 52 wide, 4 after what's before it (spec §1.2).
-const TIME: f32 = 52.0;
-const TIME_GAP: f32 = 4.0;
-/// Word actions in a row and on the picks' line, 22 apart (the composer's, spec-gaps §5.4).
-const WORDS_GAP: f32 = 22.0;
 
 /// Where to search: this mailbox or everywhere, two quiet words, the current one in the text
 /// ink. First on the filters' row.
@@ -178,33 +156,28 @@ fn scope_toggle(s: &App, k: &Kit) -> El {
         .child(scope("find-everywhere", "Everywhere".into(), f.everywhere, true))
 }
 
-/// Between search's filter chips.
-const WORDS: f32 = 4.0;
-/// A filter chip's side padding and height: its words 12/16 in a 24 pt chip.
-const CHIP_PAD: f32 = 8.0;
-const CHIP_H: f32 = 24.0;
+/// Between search's words.
+const WORDS: f32 = 20.0;
 
-/// One of search's words (where to look, a filter), as Superhuman's filter chips: radius 4, the
-/// `filter_on` fill when chosen, the hover fill (white 5%) under the pointer, 12/16; the keys'
-/// ring in the bar's colour.
+/// One of search's words (where to look, a filter): on, it's stronger, as the band's tabs are.
 fn filter_word(k: &Kit, key: &str, words: &str, on: bool, role: &'static str) -> El {
     let i = theme::ink(k.dark);
-    let c = row()
+    let (font, color) = if on { (weight(ty::UI, 600.0), i.text) } else { (ty::UI, i.muted) };
+    let w = rune::text::measure(words, &[], weight(ty::UI, 600.0), None).0.ceil();
+    row()
         .key(key.to_owned())
         .role(role)
         .label(words.to_owned())
         .checked(on)
-        .h(CHIP_H)
-        .px(CHIP_PAD)
+        .h(f::target())
         .center_y()
-        .radius(theme::radius::CARD)
+        .radius(6.0)
         .focusable(true)
-        .focus_ring(2.0, 0.0, i.bar)
+        .focus_ring(2.0, 3.0, i.accent)
         .hover_group()
-        .hover_motion(theme::motion::FADE, theme::motion::FADE)
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
         .cursor(rune::Cursor::Pointer)
-        .child(text(words.to_owned()).font(ty::UI).color(if on { i.text } else { i.muted }).group_color(i.text).a11y_hidden());
-    if on { c.fill(i.filter_on) } else { c.hover(i.hover) }
+        .child(text(words.to_owned()).font(font).color(color).min_w(w).group_color(i.text).a11y_hidden())
 }
 
 /// A filter under the search field: on, it holds its filter in the words.
@@ -298,19 +271,7 @@ pub fn find_results(s: &App, k: &Kit) -> El {
     }
     let look = list::look(mail);
     let q = f.query.trim();
-    // Search's edges are the list's (`theme::frame`): rows `inset` in from the pane, their words
-    // on `text_x`, where the rows' senders start.
-    let (list_in, text_x) = (f::inset(), f::text_x());
-    // A suggestion's or a recent search's row: 36 tall on the list's edges, its words on the text
-    // edge; the one picked (or under the pointer) on the list cursor's fill, square to the list's
-    // rows (no bar at its edge: the contract's standing exception).
-    let suggestion_row = |key: String, label: String, here: bool| {
-        let r = row().key(key).label(label).w_full().h(36.0).pl(text_x - list_in).pr(2.0 * f::rem() - list_in).center_y().radius(theme::radius::ROW).cursor(rune::Cursor::Pointer);
-        if here { r.fill(i.list_cursor) } else { r.hover(i.list_cursor) }
-    };
-    // Between groups of them: a 1 pt divider, 6.5 above and 4.5 under.
-    let divider = |key: &str| el().key(key.to_owned()).h(1.0).mt(6.5).mb(4.5).mx(list_in).fill(i.divider).a11y_hidden();
-    let line = |key: &str, words: String, color: rune::Color| row().key(key.to_owned()).w_full().min_h(30.0).pl(text_x).pr(12.0).center_y().child(text(words).font(ty::UI).color(color).wrap()).role("status");
+    let line = |key: &str, words: String, color: rune::Color| row().key(key.to_owned()).w_full().min_h(30.0).pl(f::text_x()).pr(12.0).center_y().child(text(words).font(ty::UI).color(color).wrap()).role("status");
     let mut head = col().key("find-head").w_full().pb(4.0).gap(2.0);
     let mut empty: Option<El> = None;
     // The common filters, one press each; From… and Date… lead to their choices.
@@ -330,21 +291,22 @@ pub fn find_results(s: &App, k: &Kit) -> El {
             if g.0 == ui_bits && g.1 == title {
                 return g.2;
             }
-            let chip_w = |w: &str| rune::text::measure(w, &[], ty::UI, None).0 + 2.0 * CHIP_PAD + WORDS;
-            let scope_w = chip_w(&title) + chip_w("Everywhere");
+            let chip_w = |w: &str| rune::text::measure(w, &[], weight(ty::UI, 600.0), None).0 + WORDS;
+            let scope_w = rune::text::measure(&title, &[], weight(ty::UI, 560.0), None).0 + rune::text::measure("Everywhere", &[], ty::UI, None).0 + 34.0 + 9.0;
             let w = 12.0 + scope_w + ["Unread", "Starred", "Has attachment", "From…", "Files"].iter().map(|w| chip_w(w)).sum::<f32>() + chip_w("Date") + 14.0;
             *g = (ui_bits, title, w);
             w
         });
-        text_x + static_w - CHIP_PAD
+        f::text_x() + static_w
     };
     let fold = need > room;
     FOLDED.set(fold);
     let chips = row()
         .key("find-chips")
         .on_key(crate::app::search_cycle)
-        // The first chip's words on the search's text edge, where the field's words start.
-        .pl(text_x - CHIP_PAD)
+        // The chips' outer edge on the column's one left edge: the count and the rows' text
+        // start there too.
+        .pl(f::text_x())
         .pr(12.0)
         .gap(WORDS)
         .center_y()
@@ -366,32 +328,30 @@ pub fn find_results(s: &App, k: &Kit) -> El {
     // The model reading a search that found nothing (know.rs).
     head = head.children(crate::parts::answer::reading_search(k, mail));
     // What the operator being typed can take.
-    // Superhuman's search history: 21 under the filters, then the suggestions' rows.
-    let suggesting = mail.find_suggestions().is_some();
     if let Some((_, choices)) = mail.find_suggestions() {
-        let mut list = col().key("find-suggestions").role("listbox").label("Suggestions").w_full().px(list_in).pt(21.0);
+        let mut list = col().key("find-suggestions").role("listbox").label("Suggestions").w_full().px(f::inset()).pt(4.0);
         for (n, (shown, _)) in choices.iter().enumerate() {
             let here = n == f.pick.min(choices.len() - 1);
-            // "Ana Lima · ana@…": the name 12/16 at 600 in the strong tone in a column 22.5% of the
-            // row, then the address at the quiet tone (dim on the cursor's fill, where faint
-            // doesn't hold AA).
-            let (name, address) = match shown.split_once(" · ") {
-                Some((n, a)) => (n.to_owned(), Some(a.to_owned())),
-                None => (shown.clone(), None),
-            };
-            let r = suggestion_row(format!("suggest-{n}"), shown.clone(), here).role("option");
-            let r = match address {
-                Some(a) => r
-                    .child(row().w_frac(0.225).pr(f::rem()).shrink().min_w(0.0).child(text(name).font(ty::UI_MEDIUM).color(i.strong).truncate().a11y_hidden()))
-                    .child(text(a).font(ty::UI).color(if here { i.dim } else { i.faint }).truncate().grow(1.0).shrink().min_w(0.0).a11y_hidden()),
-                None => r.child(text(name).font(ty::UI_MEDIUM).color(i.strong).truncate().a11y_hidden()),
-            };
-            list = list.child(r.on_press_tx(move |s: &mut App, tx: &mut Tx| s.send(Event::FindPick(n), tx)));
+            let mut r = row()
+                .key(format!("suggest-{n}"))
+                .role("option")
+                .label(shown.clone())
+                .w_full()
+                .h(32.0)
+                .pl(f::text_x() - f::inset())
+                .center_y()
+                .radius(8.0)
+                .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+                .cursor(rune::Cursor::Pointer)
+                .child(text(shown.clone()).font(ty::ROW).color(i.text).truncate().a11y_hidden())
+                .on_press_tx(move |s: &mut App, tx: &mut Tx| s.send(Event::FindPick(n), tx));
+            r = k.interactive(r);
+            if here {
+                r = r.fill(i.selection);
+            }
+            list = list.child(r);
         }
         head = head.child(list);
-        if !q.is_empty() {
-            head = head.child(divider("find-suggestions-divider"));
-        }
     }
     // Who the words name, above the conversations: Down from the field highlights one, Enter
     // or Tab scopes the search to it.
@@ -440,19 +400,25 @@ pub fn find_results(s: &App, k: &Kit) -> El {
     let answered = !f.answered.is_empty() && f.answered == crate::mail::find::engine_text(q);
     if q.is_empty() {
         if !mail.recent().is_empty() {
-            if suggesting {
-                head = head.child(divider("recent-divider"));
-            }
-            head = head.child(row().key("recent-heading").h(if suggesting { 36.0 } else { 21.0 + 24.0 }).pl(text_x).items_end().pb(8.0).child(text("Recent searches").font(ty::HEADING).color(i.faint)).role("heading").label("Recent searches"));
+            head = head.child(row().key("recent-heading").h(36.0).pl(f::text_x()).items_end().pb(6.0).child(text("Recent searches").font(ty::HEADING).color(i.muted)).role("heading").label("Recent searches"));
             for (n, r) in mail.recent().iter().enumerate() {
                 let words = r.clone();
-                let b = suggestion_row(format!("recent-{n}"), format!("Search for {r}"), false)
+                let b = row()
+                    .key(format!("recent-{n}"))
                     .role("button")
-                    .focusable(true)
-                    .focus_ring(2.0, 0.0, i.bar)
-                    .child(text(r.clone()).font(ty::UI_MEDIUM).color(i.strong).truncate().a11y_hidden())
+                    .label(format!("Search for {r}"))
+                    .w_full()
+                    .h(36.0)
+                    .pl(f::text_x() - 26.0)
+                    .gap(10.0)
+                    .center_y()
+                    .radius(8.0)
+                    .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+                    .cursor(rune::Cursor::Pointer)
+                    .child(icon(&glyphs::SEARCH, 14.0).color(i.faint).a11y_hidden())
+                    .child(text(r.clone()).font(ty::ROW).color(i.text).truncate().a11y_hidden())
                     .on_press_tx(move |s: &mut App, tx: &mut Tx| s.send(Event::FindRecent(words.clone()), tx));
-                head = head.child(col().w_full().px(list_in).child(b));
+                head = head.child(col().w_full().px(f::inset()).child(k.interactive(b)));
             }
         }
         // Nothing searched and nothing recent: no line explaining the interface (60, 44); the
@@ -487,7 +453,7 @@ pub fn find_results(s: &App, k: &Kit) -> El {
         };
         let count_words = count.clone();
         // Said once: the status's name (its text is drawn, not read again: 68).
-        let mut status = row().key("find-count").w_full().min_h(30.0).pl(text_x).pr(12.0).gap(10.0).center_y().child(text(count.clone()).font(ty::UI).color(i.muted).a11y_hidden()).role("status").label(count);
+        let mut status = row().key("find-count").w_full().min_h(30.0).pl(f::text_x()).pr(12.0).gap(10.0).center_y().child(text(count.clone()).font(ty::UI).color(i.muted).a11y_hidden()).role("status").label(count);
         // Mail changed since: the results hold still until the person asks.
         if f.stale {
             status = status.child(text("·").font(ty::UI).color(i.faint).a11y_hidden()).child(small_button(k, "find-refresh".into(), "Mail changed · Refresh", Event::FindRefresh));
@@ -562,7 +528,7 @@ pub fn find_results(s: &App, k: &Kit) -> El {
                     (t.facts.draft, t.facts.unread_count, t.facts.attachment, mail.is_picked(&t.key)),
                     (mail.sending_in(&t.key), crate::parts::rows::column::hold_words(mail, &t.key)),
                 );
-                let room = (crate::parts::rows::column::one_line_room(crate::parts::rows::column::arrival_column(mail)) / 24.0).round() as i32;
+                let room = (crate::parts::rows::column::one_line_room() / 24.0).round() as i32;
                 let match_sig = if split {
                     0usize
                 } else {
@@ -575,7 +541,7 @@ pub fn find_results(s: &App, k: &Kit) -> El {
                         ^ (hit.matches.preview.first().map_or(0, |r| r.0 ^ (r.1 << 8)) << 24)
                 };
                 let answered = mail.finder().map_or("", |f| f.answered.as_str());
-                rune::memo(row_key, (facts, state, look, style, mail.picking(), mail.directory().revision, room, match_sig, answered), || {
+                rune::memo(row_key, (facts, state, look, style, mail.picking(), mail.directory().row_meta_rev, room, match_sig, answered), || {
                     crate::parts::rows::column::thread_row_marked::<App>(&kit, mail, t, look, state, marks)
                 })
                     .focus_selected(selected)
@@ -618,47 +584,24 @@ pub fn find_results(s: &App, k: &Kit) -> El {
 }
 
 
-/// An action in a row as a word in the link colour, 12/16 at 600 (Check again, Undo): no fill.
+/// A quiet text button in a list (Check again, Undo).
 fn small_button(k: &Kit, key: String, words: &str, event: Event) -> El {
     let i = theme::ink(k.dark);
     let b = row()
         .key(key)
         .role("button")
         .label(words.to_owned())
-        .h(24.0)
+        .h(28.0)
+        .px(10.0)
         .center_y()
-        .radius(theme::radius::ROW)
+        .radius(7.0)
+        .fill(i.chip)
         .focusable(true)
         .focus_ring(2.0, 1.0, i.accent)
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
         .cursor(rune::Cursor::Pointer)
-        .child(text(words.to_owned()).font(ty::UI_MEDIUM).color(i.link).a11y_hidden())
+        .child(text(words.to_owned()).font(weight(ty::UI, 520.0)).color(i.text).a11y_hidden())
         .on_press_tx(move |s: &mut App, tx: &mut Tx| s.send(event.clone(), tx));
-    k.interactive(b)
-}
-
-/// An action on the picks' line as a word: 12/16 at 600, a step brighter under the pointer over
-/// 150 ms; its name and keys in its tooltip.
-fn word_action(k: &Kit, key: &str, words: &str, label: String, keys: Option<&str>, event: Event) -> El {
-    let i = theme::ink(k.dark);
-    let b = row()
-        .key(key.to_owned())
-        .role("button")
-        .label(label.clone())
-        .help(label)
-        .h(24.0)
-        .center_y()
-        .radius(theme::radius::ROW)
-        .focusable(true)
-        .focus_ring(2.0, 1.0, i.accent)
-        .hover_group()
-        .hover_motion(theme::motion::FADE, theme::motion::FADE)
-        .cursor(rune::Cursor::Pointer)
-        .child(text(words.to_owned()).font(ty::UI_MEDIUM).color(i.muted).group_color(i.strong).a11y_hidden())
-        .on_press_tx(move |s: &mut App, tx: &mut Tx| s.send(event.clone(), tx));
-    let b = match keys {
-        Some(sc) => b.shortcut_hint(sc.to_owned()),
-        None => b,
-    };
     k.interactive(b)
 }
 
@@ -684,7 +627,7 @@ fn sending_rows(s: &App, k: &Kit, holding: bool) -> Vec<El> {
             };
             let to = if o.to.is_empty() { "No recipients".to_owned() } else { format!("To {}", o.to) };
             let subject = crate::words::subject(&o.subject);
-            let mut acts = row().gap(WORDS_GAP).center_y();
+            let mut acts = row().gap(6.0).center_y();
             match o.state {
                 St::Holding => acts = acts.child(small_button(k, format!("undo-send-{}", o.id), "Undo", Event::UndoSend(o.id))),
                 // Not sent yet, but its hold is over: it can still come back to be edited.
@@ -694,10 +637,14 @@ fn sending_rows(s: &App, k: &Kit, holding: bool) -> Vec<El> {
                 St::Scheduled => {}
                 St::MaybeSent => acts = acts.child(small_button(k, format!("again-{}", o.id), "Send anyway", Event::SendAgain(o.id))).child(small_button(k, format!("edit-send-{}", o.id), "Edit", Event::UndoSend(o.id))),
             }
-            // The list's row: who, the subject and where it stands, its actions in the time's place.
-            let who = text(to).font(weight(crate::parts::rows::column::ROW_TEXT, crate::parts::rows::column::SENDER_READ)).color(i.strong);
-            let r = line_row(row().role("group").label(format!("{}, {subject}, {state}", o.to)), who, subject.clone(), state.to_owned(), if problem { i.danger } else { i.faint }, i.text, acts);
-            col().key(format!("out-row-{}", o.id)).w_full().px(f::inset()).child(r)
+            let words = col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(1.0)
+                .child(text(to).font(weight(ty::ROW, 560.0)).color(i.text).truncate())
+                .child(text(subject).font(ty::ROW).color(i.text).truncate())
+                .child(text(state.to_owned()).font(ty::META).color(if problem { k.c.danger.fg } else { i.muted }));
+            col().key(format!("out-row-{}", o.id)).w_full().px(f::inset()).child(row().w_full().py(12.0).pl(f::text_x() - f::inset()).pr(12.0).gap(12.0).center_y().child(words).child(acts))
         })
         .collect()
 }
@@ -712,13 +659,13 @@ fn line_height() -> f32 {
 fn line_row(r: El, who: El, subject: String, preview: String, preview_color: rune::Color, ink: rune::Color, end: El) -> El {
     let row_text = crate::parts::rows::column::ROW_TEXT;
     let subject = text(subject).font(row_text).color(ink).truncate().shrink();
-    let preview = text(preview).font(row_text).color(preview_color).truncate().grow(1.0).shrink().min_w(0.0);
+    let preview = text(preview).font(row_text).color(preview_color).truncate_fade().grow(1.0).shrink().min_w(0.0);
     let r = r
         .w_full()
         .h(line_height())
         .pl(f::text_x() - f::inset())
         .pr(f::end() - f::inset())
-        .radius(theme::radius::ROW)
+        .radius(8.0)
         .center_y()
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
         .cursor(rune::Cursor::Pointer);
@@ -726,13 +673,11 @@ fn line_row(r: El, who: El, subject: String, preview: String, preview_color: run
         let top = row().w_full().gap(10.0).center_y().child(who.truncate().grow(1.0).shrink()).child(end);
         return r.child(col().grow(1.0).min_w(0.0).gap(1.0).child(top).child(row().w_full().gap(8.0).child(subject).child(preview)).a11y_hidden());
     }
-    // The list's columns (spec §1.2): who in 22.5% of the row's inner width, 2rem of it before
-    // the subject; the message's start a rem after the subject; the end right-aligned in at
-    // least 52, 4 after.
-    let from = f::sender();
-    r.child(row().w(from).min_w(from).pr(2.0 * f::rem()).center_y().child(who.truncate().shrink()).a11y_hidden())
-        .child(row().grow(1.0).min_w(0.0).gap(f::rem()).clip_rounded(0.0).center_y().child(subject).child(preview).a11y_hidden())
-        .child(row().min_w(TIME).ml(TIME_GAP).justify_end().center_y().child(end.a11y_hidden()))
+    r.child(row().w(f::sender()).min_w(f::sender()).child(who.truncate().shrink()).a11y_hidden())
+        .child(el().w(24.0))
+        .child(row().grow(1.0).min_w(0.0).gap(14.0).clip_rounded(0.0).child(subject).child(preview).a11y_hidden())
+        .child(el().w(16.0))
+        .child(end.a11y_hidden())
 }
 
 /// The Drafts mailbox: every draft, the app's own and the server's (DraftRows), newest first,
@@ -745,7 +690,7 @@ pub fn drafts_list(s: &App, k: &Kit) -> El {
     let unsure = sending_rows(s, k, false);
     let rows_shown = unsure.len();
     if !unsure.is_empty() {
-        body = body.child(section_heading(k, "unsure-heading", "Not sure these were sent")).children(unsure).child(el().h(12.0));
+        body = body.child(row().key("unsure-heading").h(34.0).pl(f::text_x()).items_end().pb(6.0).child(text("Not sure these were sent").font(ty::HEADING).color(i.muted))).children(unsure).child(el().h(12.0));
     }
     let rows = mail.draft_rows();
     if rows.is_empty() && mail.sending().iter().all(|o| matches!(o.state, crate::mail::SendingState::Holding | crate::mail::SendingState::Waiting | crate::mail::SendingState::Scheduled)) {
@@ -759,20 +704,17 @@ pub fn drafts_list(s: &App, k: &Kit) -> El {
         let to = if d.to.is_empty() { "No recipients yet".to_owned() } else { format!("To {}", d.to.join(", ")) };
         let subject = crate::words::subject(&d.subject);
         let failure = mail.draft_failure(&d.id).map(str::to_owned);
-        let here = n == mail.draft_at();
-        // The quiet words take `dim` on the cursor's fill (`faint` doesn't hold AA there).
-        let quiet = if here { i.dim } else { i.faint };
         let mark = match &failure {
-            Some(_) => text("Not sent").font(ty::UI_MEDIUM).color(i.danger),
-            None if !d.local => text("On the server").font(ty::META).color(quiet),
-            None => text(crate::words::draft_row_mark(d.local && !d.on_server, &mail.clock().list_date(d.date))).font(ty::META).color(quiet),
+            Some(_) => text("Not sent").font(weight(ty::META, 560.0)).color(k.c.danger.fg),
+            None if !d.local => text("On the server").font(ty::META).color(i.faint),
+            None => text(crate::words::draft_row_mark(d.local && !d.on_server, &mail.clock().list_date(d.date))).font(ty::META).color(i.muted),
         };
         let (preview, preview_color) = match failure {
-            Some(why) => (why, i.danger),
-            None => (d.preview.clone(), quiet),
+            Some(why) => (why, k.c.danger.fg),
+            None => (d.preview.clone(), i.faint),
         };
-        // Who it's to in the draft's colour, where the list's rows have the sender (spec §1.2).
-        let who = text(to).font(weight(crate::parts::rows::column::ROW_TEXT, crate::parts::rows::column::SENDER_READ)).color(if d.to.is_empty() { quiet } else { i.draft });
+        let who = text(to).font(weight(crate::parts::rows::column::ROW_TEXT, crate::parts::rows::column::SENDER_READ)).color(if d.to.is_empty() { i.muted } else { i.text });
+        let here = n == mail.draft_at();
         let mut r = row()
             .key(format!("draft-{}", d.id))
             .role("option")
@@ -791,18 +733,17 @@ pub fn drafts_list(s: &App, k: &Kit) -> El {
                 .help("Delete draft")
                 .size(28.0, 28.0)
                 .center()
-                .radius(28.0 / 2.0)
+                .radius(7.0)
                 .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
                 .cursor(rune::Cursor::Pointer)
-                .child(icon(&icons::TRASH, 14.0).color(i.glyph_on).a11y_hidden())
+                .child(icon(&icons::TRASH, 15.0).color(i.muted).a11y_hidden())
                 .on_press_tx(move |s: &mut App, tx: &mut Tx| s.send(Event::DeleteDraftRow(n), tx))
                 .pin(None, Some((line_height() - 28.0) / 2.0), Some(f::end() - f::inset() - 6.0), None)
                 .group_opacity(0.0, 1.0);
             r = r.child(k.interactive(del));
         }
-        // The cursor's row has the list's cursor fill (no bar on any edge).
         if here {
-            r = r.fill(i.list_cursor).focus_selected(true);
+            r = r.fill(i.selected).focus_selected(true);
         }
         body = body.child(col().key(format!("draft-row-{n}")).w_full().px(f::inset()).child(k.interactive(r)));
     }
@@ -827,11 +768,9 @@ pub fn scheduled_list(s: &App, k: &Kit) -> El {
             .role("option")
             .label(format!("{subject}, {when}"))
             .on_press_tx(move |s: &mut App, tx: &mut Tx| s.send(Event::OpenScheduled(n), tx));
-        // When it goes in the reminder's colour, as a snoozed time is in the list (spec §1.2).
-        let quiet = if n == at { i.dim } else { i.faint };
-        r = line_row(r, text(to).font(weight(crate::parts::rows::column::ROW_TEXT, crate::parts::rows::column::SENDER_READ)).color(i.strong), subject.clone(), preview, quiet, i.text, text(when.clone()).key("goes").font(ty::UI_MEDIUM).color(i.remind));
+        r = line_row(r, text(to).font(weight(crate::parts::rows::column::ROW_TEXT, crate::parts::rows::column::SENDER_READ)).color(i.text), subject.clone(), preview, i.faint, i.text, text(when.clone()).key("goes").font(ty::META).color(i.muted));
         if n == at {
-            r = r.fill(i.list_cursor).focus_selected(true);
+            r = r.fill(i.selected).focus_selected(true);
         }
         body = body.child(col().key(format!("sched-row-{n}")).w_full().px(f::inset()).child(k.interactive(r)));
     }
@@ -843,6 +782,28 @@ pub fn scheduled_list(s: &App, k: &Kit) -> El {
 pub fn sched_cursor(s: &App) -> Option<&crate::compose::Outgoing> {
     let id = s.mail.scheduled().get(s.mail.sched_at())?.id;
     s.composer.outbox.outgoing.iter().find(|o| o.id == id)
+}
+
+/// "More": every action on the conversation in a menu, Reply all, Forward, Label and Move
+/// included, as a right-click on its row offers them.
+pub fn more_button(k: &Kit, key: inbox_api::Key) -> El {
+    let i = theme::ink(k.dark);
+    let b = row()
+        .key(MORE_KEY)
+        .role("button")
+        .label("More actions")
+        .help("More actions")
+        .size(f::target(), f::target())
+        .center()
+        .radius(8.0)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, i.accent)
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
+        .child(icon(&icons::MORE, 16.0).color(i.muted).a11y_hidden())
+        .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+            list::open_menu::<App>(&s.mail, &key, MORE_KEY.into(), tx);
+        });
+    k.interactive(b)
 }
 
 /// A problem with the mail coming in that lasts: an account's, or the Mac being offline.
@@ -886,9 +847,7 @@ pub fn troubles(mail: &crate::mail::Mail) -> Vec<Trouble> {
     out
 }
 
-/// With conversations picked: how many, what to do with all of them, the rest of the mailbox
-/// when more than are loaded, and Clear. Under the list's band, in every width (it wraps).
-/// The selection line's filing button: "Label…" (L) while every pick is a Gmail conversation,
+/// The selection's filing button: "Label…" (L) while every pick is a Gmail conversation,
 /// else "Move to…" (V), the word both kinds share (round 18: a folder is never "labeled"; picks
 /// in several accounts are declined in the menu, 7W1).
 fn file_button(mail: &crate::mail::Mail, k: &Kit) -> El {
@@ -902,15 +861,17 @@ fn file_button(mail: &crate::mail::Mail, k: &Kit) -> El {
         mail.picked().iter().any(|p| dir.folders(&p.account))
     };
     if folders {
-        let words = format!("{}…", crate::words::MOVE_TO);
-        word_action(k, "pick-move", &words, words.clone(), Some("V"), Event::CommandsWith("Move to ".into()))
+        glyph_button(k, "pick-move", &glyphs::FOLDER, &format!("{}…", crate::words::MOVE_TO), Some("V".into()), false, Event::CommandsWith("Move to ".into()))
     } else {
-        let words = format!("{}…", crate::words::LABEL);
-        word_action(k, "pick-label", &words, words.clone(), Some("L"), Event::CommandsWith("Label as ".into()))
+        glyph_button(k, "pick-label", &icons::TAG, &format!("{}…", crate::words::LABEL), Some("L".into()), false, Event::CommandsWith("Label as ".into()))
     }
 }
 
-pub fn selection_line(s: &App, k: &Kit) -> Option<El> {
+/// With conversations picked: how many, what to do with all of them, the rest of the mailbox
+/// when more than are loaded, and Clear, in one line for the floating bar at the list's foot
+/// (dock.rs). It stood under the band, the list's width, pushing the rows down (Ryan,
+/// 2026-12-02: "move this down to our floating bar on the bottom").
+pub fn selection_bar(s: &App, k: &Kit) -> Option<El> {
     let mail = &s.mail;
     // The attachment browser takes the list's place: its picks are not the person's there.
     if !mail.picking() || mail.browsing() {
@@ -925,91 +886,28 @@ pub fn selection_line(s: &App, k: &Kit) -> Option<El> {
     // In Trash and Spam, what's done there.
     let held = |key: &inbox_api::Key| mail.in_trash(key) || mail.in_spam(key);
     let can = |f: fn(&crate::mail::dir::Rights) -> bool| mail.picked().iter().any(|key| !held(key) || f(&mail.rights(key)));
-    // Each action a word, 22 apart (no pills, no glyphs); its keys in its tooltip.
-    let star = if all_starred { "Remove star" } else { "Star" };
-    let read = if all_read { "Mark as unread" } else { "Mark as read" };
     let actions = row()
         .key("pick-actions")
-        .gap(WORDS_GAP)
+        .gap(2.0)
         .center_y()
-        .children(can(|r| r.archive).then(|| word_action(k, "pick-archive", crate::words::ARCHIVE, format!("{} ({n})", crate::words::ARCHIVE), Some("E"), Event::Archive)))
-        .children(can(|r| r.trash).then(|| word_action(k, "pick-delete", "Delete", format!("Delete {n}"), Some("#"), Event::Delete)))
-        .child(word_action(k, "pick-star", star, star.to_owned(), Some("S"), Event::ToggleStar))
-        .child(word_action(k, "pick-read", read, read.to_owned(), Some("U"), Event::ToggleRead))
+        .children(can(|r| r.archive).then(|| glyph_button(k, "pick-archive", &icons::ARCHIVE, &format!("{} ({n})", crate::words::ARCHIVE), Some("E".into()), false, Event::Archive).transition(super::dock::fade())))
+        .children(can(|r| r.trash).then(|| glyph_button(k, "pick-delete", &icons::TRASH, &format!("Delete {n}"), Some("#".into()), false, Event::Delete).transition(super::dock::fade())))
+        .child(glyph_button(k, "pick-star", if all_starred { &glyphs::STAR_FILLED } else { &glyphs::STAR }, if all_starred { "Remove star" } else { "Star" }, Some("S".into()), false, Event::ToggleStar))
+        .child(glyph_button(k, "pick-read", if all_read { &icons::ENVELOPE } else { &icons::ENVELOPE_OPEN }, if all_read { "Mark as unread" } else { "Mark as read" }, Some("U".into()), false, Event::ToggleRead))
         .child(file_button(mail, k));
-    // On the list's edges, 12/16: the count at 600, then the actions.
     let mut line = row()
         .key("selection-line")
         .role("toolbar")
         // Named for what it is; the count inside it is its status, said once (80).
         .label("Selection")
-        .w_full()
-        .min_h(36.0)
-        .pl(f::text_x())
-        .pr(f::end())
-        .gap(WORDS_GAP)
+        .gap(8.0)
         .center_y()
-        .flex_wrap()
-        .child(text(count).key("pick-count").font(ty::UI_MEDIUM.features("'tnum' 1")).color(i.text).role("status"))
-        .child(actions)
-        .child(el().grow(1.0).a11y_hidden());
+        .transition(super::dock::fade())
+        .child(text(count).key("pick-count").font(rune::TextStyle { features: "'tnum' 1", ..weight(ty::UI, 560.0) }).color(i.text).pl(10.0).pr(4.0).role("status"))
+        .child(actions);
     if let Some(words) = mail.more_to_pick_words() {
-        line = line.child(word_action(k, "pick-everything", &words, words.clone(), None, Event::PickEverything));
+        line = line.child(small_button(k, "pick-everything".into(), &words, Event::PickEverything).transition(super::dock::fade()));
     }
-    // Whole the frame picking starts, gone the frame it ends (no fade).
-    Some(line.child(word_action(k, "pick-clear", "Clear", "Clear".to_owned(), None, Event::ClearPicks)).transition(rune::Transition::none()))
+    Some(line.child(small_button(k, "pick-clear".into(), "Clear", Event::ClearPicks)))
 }
 
-
-/// Before any account exists: no panes, no sidebar, no rules: one calm column over the page's
-/// middle (the app's name, the address, Continue, and the steps after it), Settings in the corner
-/// (appearance 75, 77). The name stays where it is from step to step. It becomes the app once
-/// there's mail.
-pub fn welcome(s: &App, k: &Kit, chrome: Chrome) -> El {
-    let i = theme::ink(k.dark);
-    let band = row()
-        .key("welcome-band")
-        .w_full()
-        .h(BAND)
-        .pl(chrome.lights.max(12.0))
-        .pr(12.0 + chrome.trailing)
-        .center_y()
-        .window_drag()
-        .child(el().grow(1.0).a11y_hidden())
-        .child(glyph_button(k, "open-settings", &icons::SLIDERS, "Settings", Some(keys::label(&inbox_core::Hotkey::primary(inbox_core::Key::Char(',')))), *s.mail.overlay() == Overlay::Settings, Event::OpenSettings));
-    let width = (chrome.width - 48.0).clamp(280.0, 460.0);
-    // A short window: the column starts under the band, with a small gap below; the form gets
-    // what's left after the name.
-    let short = chrome.height < 620.0;
-    let above = if short { BAND } else { (chrome.height * 0.28).round() };
-    let below = 16.0;
-    let room = chrome.height - above - below - 40.0;
-    // The column is a card that shows only once Crypt knows whose mail the address is: the
-    // provider's tint, as the sheet takes it when an account is added from Settings.
-    let (card, edge) = s.accounts.form.look.as_ref().and_then(|l| crate::parts::mark::brand_color(&l.id)).map_or((i.page.alpha(0.0), i.edge.alpha(0.0)), |c| crate::parts::mark::tinted(i.page, i.edge, c));
-    let column = col()
-        .key("welcome")
-        .role("main")
-        .label("Crypt")
-        .w(width)
-        .gap(6.0)
-        .pt(18.0)
-        .pb(6.0)
-        .radius(theme::radius::CARD)
-        .fill(card)
-        .border(1.0, edge)
-        .motion(crate::parts::reveal::REVEAL)
-        .child(row().key("welcome-name").w_full().px(24.0).pb(10.0).child(text("Crypt").font(ty::DIALOG_TITLE).color(i.text).role("heading")))
-        .child(crate::parts::accounts::form_on_page::<App>(k, &s.accounts, room));
-    col()
-        .key("split")
-        .w_full()
-        .h_full()
-        .fill(i.page)
-        // The column first, then the band over its top: VoiceOver reads the heading and the
-        // field before Settings in the corner (appearance 101); where they sit is unchanged.
-        // Gone in the frame the app takes its place, so the card's last line never shows through
-        // the first inbox's (N7).
-        .child(col().key("welcome-room").w_full().grow(1.0).min_h(0.0).items_center().pt(above).pb(below).transition(rune::Transition::none()).child(column))
-        .child(band.absolute(0.0, 0.0).transition(rune::Transition::none()))
-}

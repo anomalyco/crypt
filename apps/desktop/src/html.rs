@@ -16,7 +16,7 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, RwLock, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use rune::time::Instant;
@@ -43,6 +43,9 @@ pub struct Look {
     /// Pixels per point: the display's scale times the text size.
     pub scale: f32,
     pub style: BaseStyle,
+    /// In dark mode, light mode's style: what a message the dark-mode check sends to light paper
+    /// is set in (`DarkModePolicy::AdaptOrLight`).
+    pub light: Option<BaseStyle>,
     /// The message's quoted history is open: its whole HTML is laid out, not the cut.
     pub whole: bool,
     /// Its long code is folded ("Show all N lines"): machine mail, until that's pressed.
@@ -63,6 +66,18 @@ enum Ready {
     Text,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+type ProbedUrls = (usize, Vec<String>, Arc<HashSet<String>>);
+
+#[cfg(not(target_arch = "wasm32"))]
+type ImageDimsMap = Arc<HashMap<String, (u32, u32)>>;
+
+#[cfg(not(target_arch = "wasm32"))]
+type DiskProbe = (usize, usize, Arc<HashSet<String>>, Option<ImageDimsMap>);
+
+type BaseStyleKey = (crate::theme::Look, u32, u32, rune::Family);
+type BaseStyleSlot = (Option<BaseStyleKey>, Option<BaseStyle>);
+
 struct Entry {
     ready: Option<Ready>,
     /// The look and pictures `ready` was prepared with: None, its remote pictures blocked;
@@ -70,6 +85,9 @@ struct Entry {
     made: Option<(Look, Option<(usize, bool)>)>,
     /// The same for the newest preparation asked for.
     asked: Option<(Look, Option<(usize, bool)>)>,
+    /// True if the in-flight preparation was dispatched on the background read-ahead queue
+    /// (`jobs_bg`); an interactive open (`!ahead`) preempts it immediately onto `jobs_ui`.
+    asked_ahead: bool,
     serial: u64,
     blocked: Vec<String>,
     /// The keys of the pictures the message's pass found to be trackers
@@ -81,23 +99,36 @@ struct Entry {
     bytes: usize,
 }
 
-/// What Show downloaded for one message, kept for the session (`PICTURES_KEPT` bytes in all).
+/// What Show or auto-load has for one message, backed by the shared on-disk cache plus in-memory
+/// session copies (`PICTURES_KEPT` bytes in all).
 #[derive(Default)]
 struct Pictures {
-    /// The pictures that arrived, each behind an `Arc` so cloning the map on batch arrivals
-    /// clones 8-byte pointers instead of deep-copying tens of megabytes on the UI thread.
+    /// The pictures that arrived in memory, each behind an `Arc` so cloning the map on batch
+    /// arrivals clones 8-byte pointers instead of deep-copying megabytes on the UI thread.
     got: Arc<HashMap<String, Arc<Vec<u8>>>>,
+    /// Canonical URLs already satisfied by the shared on-disk cache (`<profile>/cache/images/`).
+    cached: HashSet<String>,
+    /// All canonical non-tracker URLs already checked/requested for this message.
+    asked_urls: HashSet<String>,
+    /// Tracker `url_key`s refused for this message (never fetched or served from disk cache).
+    refused: Arc<HashSet<String>>,
     /// The addresses that couldn't be fetched (refused, failed, too large, timed out).
     failed: HashSet<String>,
-    /// How many addresses were asked for.
+    /// How many addresses were asked for (cached + network).
     asked: usize,
+    /// Number of in-flight fetch batches currently running for this message.
+    in_flight: usize,
     /// Downloads still running.
     loading: bool,
-    /// True when started as a background read-ahead prefetch (capped separately from open fetches).
-    prefetch: bool,
     bytes: usize,
     /// When it was last wanted, for keeping the most recent.
     used: u64,
+}
+
+impl Pictures {
+    fn arrived_count(&self) -> usize {
+        self.cached.len() + self.got.keys().filter(|u| !self.cached.contains(*u)).count()
+    }
 }
 
 /// What a message's picture download reports, as it goes.
@@ -121,314 +152,37 @@ pub struct PictureCounts {
 
 /// Bytes of downloaded pictures kept across conversations in a session.
 const PICTURES_KEPT: usize = 64 * 1024 * 1024;
-/// Disk cache ceiling for downloaded remote images under the profile's `image-cache/` folder.
+/// Short coalesce window before reporting the first arrived images so fast assets paint promptly.
 #[cfg(not(target_arch = "wasm32"))]
-const DISK_CACHE_BYTES: usize = 64 * 1024 * 1024;
-/// Maximum cached URL -> intrinsic `(width, height)` entries kept in memory and on disk.
-const URL_DIMS_MAX: usize = 4096;
-/// How often a download reports what arrived after the initial in-viewport flush.
-const REPORT_EVERY: Duration = Duration::from_millis(200);
-/// Early flush for partial in-viewport arrivals so fast images still paint before the 150 ms hold ends.
+const FIRST_REPORT_COALESCE: Duration = Duration::from_millis(40);
+/// How often subsequent downloads report what arrived while pictures come in.
 #[cfg(not(target_arch = "wasm32"))]
-const EARLY_REPORT_AT: Duration = Duration::from_millis(95);
-/// Maximum time the reader holds initial reveal of the first screenful for in-viewport images.
-const REVEAL_IMAGE_HOLD: Duration = Duration::from_millis(150);
-/// Concurrent background image prefetches around the list cursor (unmetered only).
-const MAX_PREFETCH_FETCHES: usize = 2;
-/// Concurrent HTTP connections for background image prefetch (yields bandwidth to open messages).
-#[cfg(not(target_arch = "wasm32"))]
-const AT_ONCE_PREFETCH: usize = 3;
-
-/// Deterministic 128-bit hash of a URL string (two independent 64-bit FNV-1a/SplitMix lanes),
-/// used to key disk cache files and `dims.tsv` without ever writing plaintext URLs to disk.
-fn url_hash(url: &str) -> [u8; 16] {
-    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
-    for &b in url.trim().as_bytes() {
-        h1 ^= u64::from(b);
-        h1 = h1.wrapping_mul(0x0100_0000_01b3);
-        h2 = h2.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ u64::from(b).wrapping_add(0x517c_c1b7_2722_0a95);
-        h2 = h2.rotate_left(19);
-    }
-    h1 ^= h1 >> 33;
-    h1 = h1.wrapping_mul(0xff51_afd7_ed55_8ccd);
-    h1 ^= h1 >> 33;
-    h2 ^= h2 >> 30;
-    h2 = h2.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    h2 ^= h2 >> 31;
-    let mut out = [0u8; 16];
-    out[..8].copy_from_slice(&h1.to_le_bytes());
-    out[8..].copy_from_slice(&h2.to_le_bytes());
-    out
-}
+const REPORT_EVERY: Duration = Duration::from_millis(120);
 
 #[cfg(not(target_arch = "wasm32"))]
-fn hex16(h: &[u8; 16]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut s = String::with_capacity(32);
-    for &b in h {
-        s.push(HEX[(b >> 4) as usize] as char);
-        s.push(HEX[(b & 0xf) as usize] as char);
-    }
-    s
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn parse_hex16(s: &str) -> Option<[u8; 16]> {
-    let b = s.as_bytes();
-    if b.len() != 32 {
-        return None;
-    }
-    let mut out = [0u8; 16];
-    for i in 0..16 {
-        let hi = (b[i * 2] as char).to_digit(16)?;
-        let lo = (b[i * 2 + 1] as char).to_digit(16)?;
-        out[i] = ((hi << 4) | lo) as u8;
-    }
-    Some(out)
-}
-
-/// Shared cross-message URL image cache (in-memory LRU + optional profile disk cache) and
-/// intrinsic `(width, height)` index. All disk I/O runs strictly on background threads.
-struct UrlImageCache {
-    bytes: HashMap<[u8; 16], (Arc<Vec<u8>>, u64)>,
-    total_bytes: usize,
-    dims: HashMap<[u8; 16], (u32, u32)>,
-    tick: u64,
-    #[cfg(not(target_arch = "wasm32"))]
-    cache_dir: Option<PathBuf>,
-    #[cfg(not(target_arch = "wasm32"))]
-    disk_writes: u32,
-}
-
-impl UrlImageCache {
-    fn new(cache_dir: Option<PathBuf>) -> Self {
-        #[cfg(target_arch = "wasm32")]
-        let _ = cache_dir;
-        Self {
-            bytes: HashMap::new(),
-            total_bytes: 0,
-            dims: HashMap::new(),
-            tick: 0,
-            #[cfg(not(target_arch = "wasm32"))]
-            cache_dir,
-            #[cfg(not(target_arch = "wasm32"))]
-            disk_writes: 0,
-        }
-    }
-
-    /// Background-thread initialization: loads persisted URL-hash -> intrinsic dims from `dims.tsv`
-    /// and enforces the 64 MiB disk ceiling without touching the UI thread.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn load_disk_index(cache: &RwLock<Self>) {
-        let Some(dir) = cache.read().ok().and_then(|g| g.cache_dir.clone()) else { return };
-        if let Ok(raw) = std::fs::read_to_string(dir.join("dims.tsv")) {
-            let mut loaded = Vec::new();
-            for line in raw.lines().take(URL_DIMS_MAX) {
-                let mut parts = line.split('\t');
-                let (Some(k), Some(w), Some(h)) = (parts.next(), parts.next(), parts.next()) else { continue };
-                if let (Some(key), Ok(w), Ok(h)) = (parse_hex16(k), w.parse::<u32>(), h.parse::<u32>())
-                    && w > 0
-                    && h > 0
-                {
-                    loaded.push((key, w, h));
-                }
-            }
-            if !loaded.is_empty()
-                && let Ok(mut g) = cache.write()
-            {
-                for (key, w, h) in loaded {
-                    g.dims.entry(key).or_insert((w, h));
-                }
-            }
-        }
-        prune_disk_cache(&dir);
-    }
-
-    fn get_dims(&self, url: &str) -> Option<(u32, u32)> {
-        self.dims.get(&url_hash(url)).copied()
-    }
-
-    fn has_mem_or_disk(&self, url: &str) -> bool {
-        let key = url_hash(url);
-        if self.bytes.contains_key(&key) {
-            return true;
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(dir) = &self.cache_dir {
-            return dir.join(format!("{}.img", hex16(&key))).is_file();
-        }
-        false
-    }
-
-    fn insert_mem(&mut self, key: [u8; 16], data: Arc<Vec<u8>>) -> bool {
-        let mut dims_added = false;
-        if let Some((w, h)) = inbox_html::image_size(&data)
-            && w > 0
-            && h > 0
-        {
-            if self.dims.len() >= URL_DIMS_MAX && !self.dims.contains_key(&key) {
-                self.dims.clear();
-            }
-            dims_added = self.dims.insert(key, (w, h)) != Some((w, h));
-        }
-        let len = data.len();
-        if len <= PICTURES_KEPT / 2 {
-            self.tick = self.tick.wrapping_add(1);
-            if let Some((old, _)) = self.bytes.insert(key, (data, self.tick)) {
-                self.total_bytes = self.total_bytes.saturating_sub(old.len());
-            }
-            self.total_bytes += len;
-            while self.total_bytes > PICTURES_KEPT {
-                let Some(victim) = self.bytes.iter().min_by_key(|(_, (_, t))| *t).map(|(k, _)| *k) else { break };
-                if let Some((old, _)) = self.bytes.remove(&victim) {
-                    self.total_bytes = self.total_bytes.saturating_sub(old.len());
-                }
-            }
-        }
-        dims_added
-    }
-
-    /// Background-thread read: checks RAM first, then the profile's `image-cache/` folder.
-    fn get_or_disk(cache: &RwLock<Self>, url: &str) -> Option<Arc<Vec<u8>>> {
-        let key = url_hash(url);
-        #[cfg(not(target_arch = "wasm32"))]
-        let disk_path = {
-            let guard = cache.read().ok()?;
-            if let Some((b, _)) = guard.bytes.get(&key) {
-                return Some(Arc::clone(b));
-            }
-            guard.cache_dir.as_ref().map(|d| d.join(format!("{}.img", hex16(&key))))
-        };
-        #[cfg(target_arch = "wasm32")]
-        {
-            let guard = cache.read().ok()?;
-            return guard.bytes.get(&key).map(|(b, _)| Arc::clone(b));
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let path = disk_path?;
-            let raw = std::fs::read(&path).ok()?;
-            if raw.is_empty() || raw.len() > MAX_IMAGE || inbox_html::image_too_large(&raw) {
-                return None;
-            }
-            let arc = Arc::new(raw);
-            if let Ok(mut guard) = cache.write() {
-                guard.insert_mem(key, Arc::clone(&arc));
-            }
-            Some(arc)
-        }
-    }
-
-    /// Background-thread store: records bytes and intrinsic dims in RAM, and persists to disk.
-    fn put(cache: &RwLock<Self>, url: &str, data: Arc<Vec<u8>>, staging: Option<&std::path::Path>) {
-        let key = url_hash(url);
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = staging;
-            if let Ok(mut guard) = cache.write() {
-                guard.insert_mem(key, data);
-            }
-            return;
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let (dir, dims_snapshot, should_prune) = {
-                let Ok(mut guard) = cache.write() else { return };
-                let dims_added = guard.insert_mem(key, Arc::clone(&data));
-                let dir = staging.and(guard.cache_dir.clone());
-                let dims_snap = if dims_added && dir.is_some() {
-                    Some(guard.dims.iter().map(|(k, (w, h))| (*k, *w, *h)).collect::<Vec<_>>())
-                } else {
-                    None
-                };
-                let prune = if dir.is_some() {
-                    guard.disk_writes = guard.disk_writes.wrapping_add(1);
-                    guard.disk_writes.is_multiple_of(32)
-                } else {
-                    false
-                };
-                (dir, dims_snap, prune)
-            };
-            let (Some(dir), Some(staging)) = (dir, staging) else { return };
-            let target = dir.join(format!("{}.img", hex16(&key)));
-            if !target.exists() {
-                let tmp = staging.join(format!("{}.tmp", hex16(&key)));
-                if std::fs::write(&tmp, data.as_slice()).is_ok() {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _p = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-                    }
-                    let _r = std::fs::rename(&tmp, &target);
-                }
-            }
-            if let Some(entries) = dims_snapshot {
-                let mut text = String::with_capacity(entries.len() * 44);
-                for (k, w, h) in entries {
-                    use std::fmt::Write;
-                    let _w = writeln!(text, "{}\t{w}\t{h}", hex16(&k));
-                }
-                let tmp = staging.join("dims.tsv.tmp");
-                if std::fs::write(&tmp, text.as_bytes()).is_ok() {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _p = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-                    }
-                    let _r = std::fs::rename(&tmp, dir.join("dims.tsv"));
-                }
-            }
-            if should_prune {
-                prune_disk_cache(&dir);
-            }
-        }
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn prune_disk_cache(dir: &std::path::Path) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
-    let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
-    let mut total: u64 = 0;
-    for entry in rd.flatten() {
-        let p = entry.path();
-        if p.extension().and_then(|e| e.to_str()) != Some("img") {
-            continue;
-        }
-        if let Ok(m) = entry.metadata() {
-            let len = m.len();
-            let mt = m.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-            total = total.saturating_add(len);
-            files.push((p, len, mt));
-        }
-    }
-    if total <= DISK_CACHE_BYTES as u64 {
-        return;
-    }
-    files.sort_by_key(|(_, _, mt)| *mt);
-    for (p, len, _) in files {
-        if total <= DISK_CACHE_BYTES as u64 {
-            break;
-        }
-        if std::fs::remove_file(&p).is_ok() {
-            total = total.saturating_sub(len);
-        }
-    }
+struct FetchJob {
+    id: String,
+    urls: Vec<String>,
+    blocked: Arc<HashSet<String>>,
 }
 
 struct Job {
     id: String,
     serial: u64,
     /// Read ahead of the cursor: made after the open conversation's.
+    #[cfg(target_arch = "wasm32")]
     ahead: bool,
     html: Arc<crate::mail::Body>,
     look: Look,
-    wants_images: bool,
     images: Option<Arc<HashMap<String, Arc<Vec<u8>>>>>,
-    url_cache: Arc<RwLock<UrlImageCache>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    disk_cache: Option<inbox_engine::image_cache::ImageDiskCache>,
     refused_keys: Arc<HashSet<String>>,
+    image_dimensions: Option<Arc<HashMap<String, (u32, u32)>>>,
     fixture: bool,
+    /// Exact `(arrived_count, images_pending)` tag matching `entry.asked` (counts both in-memory
+    /// and disk-cached images so `entry.made == entry.asked` once this job finishes).
+    images_tag: Option<(usize, bool)>,
     /// True while more remote images are still in flight (keep reserved boxes, don't degrade yet).
     images_pending: bool,
     /// A message whose design width isn't known yet: the least and most width a design is laid
@@ -437,6 +191,8 @@ struct Job {
     room: Option<[f32; 2]>,
     /// The reader's height (`Html::set_screen_height`).
     screen: Option<f32>,
+    /// The surface the message had when last prepared in dark mode (`Html::papers`).
+    keep_light: Option<bool>,
 }
 
 struct Done {
@@ -455,7 +211,10 @@ struct Done {
 pub struct Html {
     reflowed: bool,
     jobs: mpsc::Sender<Job>,
+    #[cfg(not(target_arch = "wasm32"))]
+    jobs_bg: mpsc::Sender<Job>,
     done: mpsc::Receiver<Done>,
+    #[cfg(target_arch = "wasm32")]
     fetched_tx: mpsc::Sender<(String, Arrival)>,
     fetched: mpsc::Receiver<(String, Arrival)>,
     wake: Arc<dyn Fn() + Send + Sync>,
@@ -495,8 +254,15 @@ pub struct Html {
     /// How tall the reader is (points), when the app has said: a message's preparation paints
     /// only the tiles that fill it, so it opens sooner.
     screen: Option<f32>,
+    /// Shared profile on-disk remote image cache (`<profile>/cache/images/`), fed by both
+    /// arrival-time prefetching and on-demand reader downloads.
+    #[cfg(not(target_arch = "wasm32"))]
+    disk_cache: inbox_engine::image_cache::ImageDiskCache,
+    /// Persistent pooled background image fetcher (reuses one Tokio runtime, TLS verifier, and
+    /// HTTP/2 + keep-alive connection pool across messages).
+    #[cfg(not(target_arch = "wasm32"))]
+    pool: mpsc::Sender<FetchJob>,
     /// Fixture profiles trust only the test certificate authority and loopback hosts.
-    fixture_ca: Option<PathBuf>,
     fixture: bool,
     /// Milliseconds the last preparation took, for INBOX_METRICS.
     pub last_ms: Option<f64>,
@@ -526,30 +292,36 @@ pub struct Html {
     /// Each message's design width once known (None: prose-like), kept across conversations
     /// (at most `HEIGHTS`), so its next preparation is at the right width the first time.
     designs: HashMap<String, Option<f32>>,
+    /// Each message's dark-mode verdict once made (true: on light paper), kept across
+    /// conversations (at most `HEIGHTS`): a later preparation (pictures arriving, the quote
+    /// opened, the conversation opened again) keeps the surface, never switching under the reader.
+    papers: HashMap<String, bool>,
+    /// Cached `mail.is_machine(id)` classification (at most `HEIGHTS`), avoiding repeated
+    /// full-text line scans in `sync_html` every frame.
+    machines: HashMap<String, bool>,
     /// The open conversation's messages prepared with one painted tile (`LONG_CONVERSATION`).
     lone: HashSet<String>,
     /// The anchor and the two messages nearest it (they keep a first tile when idle).
     near: Vec<String>,
     /// Messages the HTML engine panicked on (shown as their text; `engine_panicked`).
     panicked: HashSet<String>,
+    /// Cached remote-image extraction results per message id & source length so html5ever
+    /// never runs twice on the UI thread across ahead probing and interactive open.
+    #[cfg(not(target_arch = "wasm32"))]
+    probed_urls: HashMap<String, ProbedUrls>,
     /// A wake is due to let idle documents' tiles go.
     trim_wake: Arc<std::sync::atomic::AtomicBool>,
-    /// Shared cross-message remote image cache (RAM + disk) and intrinsic `(width, height)` map.
-    url_cache: Arc<RwLock<UrlImageCache>>,
-    /// Brief (<= 150 ms) initial reveal holds per message while in-viewport images finish loading.
-    reveal_holds: HashMap<String, Instant>,
-    /// Messages whose initial paint has already been revealed in the current open conversation
-    /// (never re-hidden once shown).
-    revealed: HashSet<String>,
 }
 
-/// How many recently shown messages keep their documents (bounded by `RECENT_BYTES`, with first-screen
-/// painted tiles kept warm within `AHEAD_TILE_BYTES` so reopening paints in frame 0).
+/// How many recently shown messages keep their documents (going back is mostly one to three
+/// conversations; preparing again is about 1 ms median, 23 ms at p95, off the interface thread).
 /// INBOX_HTML_RECENT overrides it, to measure.
-const RECENT: usize = 12;
+const RECENT: usize = 16;
+/// Painted first-screen tiles kept across recently shown messages so re-opening them paints immediately.
+const RECENT_TILE_BYTES: usize = 48 * 1024 * 1024;
 /// Bytes the recently shown documents may hold together (each its approx_bytes and its live
 /// tiles), least recently shown going first.
-const RECENT_BYTES: usize = 64 * 1024 * 1024;
+const RECENT_BYTES: usize = 96 * 1024 * 1024;
 /// The most of one conversation prepared at once, in the HTML it lays out and in messages: a
 /// thread of thousands of large unread messages (each 200 KB one is about 17 MB laid out and
 /// 25 ms to prepare) is prepared outward from where the reader is, the rest showing its text
@@ -569,7 +341,7 @@ const LONG_CONVERSATION: usize = 4;
 /// in groups once they've taken this long to prepare, so a long one fills in as it goes.
 const GROUP_MS: f64 = 50.0;
 /// The painted first screens the documents prepared ahead may keep together.
-const AHEAD_TILE_BYTES: usize = 16 * 1024 * 1024;
+const AHEAD_TILE_BYTES: usize = 32 * 1024 * 1024;
 
 fn recent_limit() -> usize {
     std::env::var("INBOX_HTML_RECENT").ok().and_then(|v| v.parse().ok()).unwrap_or(RECENT)
@@ -578,20 +350,23 @@ fn recent_limit() -> usize {
 /// Lays out one message.
 fn prepare(engine: &HtmlEngine, job: Job) -> Done {
     let started = Instant::now();
-    let mut opts = options(&job.look, None);
-    let dims_cache = Arc::clone(&job.url_cache);
-    opts.known_image_dims = Some(Arc::new(move |url: &str| dims_cache.read().ok().and_then(|c| c.get_dims(url))));
-    if job.wants_images {
-        opts.remote_content = RemoteContentPolicy::Allowed(Arc::new(CachedFetcher {
-            local: job.images.clone(),
-            shared: Arc::clone(&job.url_cache),
-            blocked: Arc::clone(&job.refused_keys),
-            fixture: job.fixture,
-        }));
-    }
+    let allow_remote = job.images.is_some();
+    #[cfg(not(target_arch = "wasm32"))]
+    let disk_cache = job.disk_cache.clone();
+    let mut opts = options_with_cache(
+        &job.look,
+        allow_remote,
+        job.images.clone(),
+        #[cfg(not(target_arch = "wasm32"))]
+        disk_cache,
+        job.refused_keys.clone(),
+        job.fixture,
+    );
     opts.images_pending = job.images_pending;
+    opts.image_dimensions = job.image_dimensions.clone();
     opts.design_room = job.room;
     opts.first_screen_pt = job.screen;
+    opts.keep_light = job.keep_light;
     let source = if job.look.whole {
         job.html.whole()
     } else if job.look.fold {
@@ -613,46 +388,74 @@ fn prepare(engine: &HtmlEngine, job: Job) -> Done {
         look.width = doc.width_pt();
     }
     let bytes = result.as_ref().map_or(0, PreparedHtml::approx_bytes);
-    let made_images = job.wants_images.then(|| (job.images.as_ref().map_or(0, |m| m.len()), job.images_pending));
-    Done { id: job.id, serial: job.serial, look, images: made_images, result, ms, bytes }
+    Done { id: job.id, serial: job.serial, look, images: job.images_tag, result, ms, bytes }
 }
 
 /// How many prepared heights `Html` remembers.
 const HEIGHTS: usize = 2048;
 
 impl Html {
-    pub fn new(wake: Arc<dyn Fn() + Send + Sync>, fixture: bool, fixture_ca: Option<PathBuf>, cache_dir: Option<PathBuf>) -> Html {
+    pub fn new(wake: Arc<dyn Fn() + Send + Sync>, profile_dir: &std::path::Path, fixture: bool, fixture_ca: Option<PathBuf>) -> Html {
         let (jobs, rx) = mpsc::channel::<Job>();
+        #[cfg(not(target_arch = "wasm32"))]
+        let (jobs_bg, rx_bg) = mpsc::channel::<Job>();
         let wanted: Arc<Mutex<HashMap<String, u64>>> = Arc::new(Mutex::new(HashMap::new()));
         let still = wanted.clone();
         let (done_tx, done) = mpsc::channel();
         let (fetched_tx, fetched) = mpsc::channel();
-        let url_cache = Arc::new(RwLock::new(UrlImageCache::new(cache_dir)));
         #[cfg(not(target_arch = "wasm32"))]
-        let url_cache_bg = Arc::clone(&url_cache);
+        let disk_cache = inbox_engine::image_cache::ImageDiskCache::open(profile_dir);
+        #[cfg(target_arch = "wasm32")]
+        let _ = profile_dir;
+        #[cfg(not(target_arch = "wasm32"))]
+        let pool = spawn_image_pool(
+            disk_cache.clone(),
+            fixture,
+            fixture_ca,
+            fetched_tx,
+            wake.clone(),
+        );
         let wake2 = wake.clone();
         #[cfg(not(target_arch = "wasm32"))]
-        let _spawned = std::thread::Builder::new().name("html-prepare".into()).spawn(move || {
-            UrlImageCache::load_disk_index(&url_cache_bg);
-            // Machine mail's code lines: the reader's rule, one for plain text and HTML.
-            inbox_html::set_code_rule(crate::mail::machine::code_line);
-            inbox_html::set_code_runs(crate::mail::machine::code_runs);
-            inbox_html::set_reader_link_prefix(crate::mail::machine::reader_links());
-            let engine = HtmlEngine::new();
-            wake2();
-            while let Ok(first) = rx.recv() {
-                // Only the newest preparation of each message is worth making.
-                let mut queue = vec![first];
-                queue.extend(rx.try_iter());
-                let mut newest: Vec<Job> = Vec::new();
-                for job in queue {
-                    newest.retain(|j| j.id != job.id);
-                    newest.push(job);
-                }
-                // The open conversation's first, then what's read ahead in the order asked.
-                newest.sort_by_key(|j| j.ahead);
-                // The open conversation's documents go to the app together, with one wake, so a
-                // conversation of three formatted messages appears in one frame, not three.
+        {
+            let still_bg = wanted.clone();
+            let done_bg = done_tx.clone();
+            let wake_bg = wake.clone();
+            let _spawned = std::thread::Builder::new().name("html-prepare-ui".into()).spawn(move || {
+                // Machine mail's code lines: the reader's rule, one for plain text and HTML.
+                inbox_html::set_code_rule(crate::mail::machine::code_line);
+                inbox_html::set_code_runs(crate::mail::machine::code_runs);
+                inbox_html::set_reader_link_prefix(crate::mail::machine::reader_links());
+                let (engine_ui, engine_bg) = HtmlEngine::new_pair();
+                // Spawn the dedicated speculative read-ahead dispatcher sharing the font index and
+                // decoded image cache, so background read-ahead never head-of-line blocks interactive opens.
+                let _bg = std::thread::Builder::new().name("html-prepare-bg".into()).spawn(move || {
+                    let mut pending: Vec<Job> = Vec::new();
+                    let push_newest = |pending: &mut Vec<Job>, job: Job| {
+                        pending.retain(|j| j.id != job.id);
+                        pending.push(job);
+                    };
+                    loop {
+                        if pending.is_empty() {
+                            let Ok(first) = rx_bg.recv() else { break };
+                            push_newest(&mut pending, first);
+                        }
+                        for job in rx_bg.try_iter() {
+                            push_newest(&mut pending, job);
+                        }
+                        let job = pending.remove(0);
+                        if still_bg.lock().ok().and_then(|w| w.get(&job.id).copied()) != Some(job.serial) {
+                            continue;
+                        }
+                        let done = prepare(&engine_bg, job);
+                        if done_bg.send(done).is_err() {
+                            return;
+                        }
+                        wake_bg();
+                    }
+                });
+                wake2();
+                let mut pending: Vec<Job> = Vec::new();
                 let mut open: Vec<Done> = Vec::new();
                 let mut open_ms = 0.0f64;
                 let flush = |open: &mut Vec<Done>| -> bool {
@@ -667,10 +470,23 @@ impl Html {
                     wake2();
                     true
                 };
-                for job in newest {
-                    if job.ahead && !flush(&mut open) {
-                        return;
+                let push_newest = |pending: &mut Vec<Job>, job: Job| {
+                    pending.retain(|j| j.id != job.id);
+                    pending.push(job);
+                };
+                loop {
+                    if pending.is_empty() {
+                        if !flush(&mut open) {
+                            return;
+                        }
+                        open_ms = 0.0;
+                        let Ok(first) = rx.recv() else { break };
+                        push_newest(&mut pending, first);
                     }
+                    for job in rx.try_iter() {
+                        push_newest(&mut pending, job);
+                    }
+                    let job = pending.remove(0);
                     // The cursor moved on, or a newer preparation was asked for.
                     if still.lock().ok().and_then(|w| w.get(&job.id).copied()) != Some(job.serial) {
                         if std::env::var_os("INBOX_HTML_DEBUG_BUDGET").is_some() {
@@ -678,34 +494,28 @@ impl Html {
                         }
                         continue;
                     }
-                    let ahead = job.ahead;
-                    let done = prepare(&engine, job);
-                    if !ahead {
-                        open_ms += done.ms;
-                        open.push(done);
-                        if open_ms >= GROUP_MS {
-                            open_ms = 0.0;
-                            if !flush(&mut open) {
-                                return;
-                            }
+                    let done = prepare(&engine_ui, job);
+                    open_ms += done.ms;
+                    open.push(done);
+                    if open_ms >= GROUP_MS || pending.is_empty() {
+                        open_ms = 0.0;
+                        if !flush(&mut open) {
+                            return;
                         }
-                        continue;
                     }
-                    if done_tx.send(done).is_err() {
-                        return;
-                    }
-                    wake2();
                 }
-                if !flush(&mut open) {
-                    return;
-                }
-            }
-        });
+            });
+        }
         #[cfg(target_arch = "wasm32")]
         web::serve(rx, still, done_tx, wake2);
+        #[cfg(target_arch = "wasm32")]
+        let _ = fixture_ca;
         Html {
             jobs,
+            #[cfg(not(target_arch = "wasm32"))]
+            jobs_bg,
             done,
+            #[cfg(target_arch = "wasm32")]
             fetched_tx,
             fetched,
             wake,
@@ -726,7 +536,10 @@ impl Html {
             shown_ids: Vec::new(),
             scale: Cell::new(2.0),
             screen: None,
-            fixture_ca,
+            #[cfg(not(target_arch = "wasm32"))]
+            disk_cache,
+            #[cfg(not(target_arch = "wasm32"))]
+            pool,
             reflowed: false,
             fixture,
             last_ms: None,
@@ -741,40 +554,15 @@ impl Html {
             found: HashSet::new(),
             current_match: HashMap::new(),
             designs: HashMap::new(),
+            papers: HashMap::new(),
+            machines: HashMap::new(),
             lone: HashSet::new(),
             near: Vec::new(),
             panicked: HashSet::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            probed_urls: HashMap::new(),
             trim_wake: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            url_cache,
-            reveal_holds: HashMap::new(),
-            revealed: HashSet::new(),
         }
-    }
-
-    /// The engine purges disk on removal. Detach old workers from the live RAM cache.
-    pub fn clear_image_cache(&mut self) {
-        #[cfg(not(target_arch = "wasm32"))]
-        let dir = self.url_cache.write().ok().and_then(|mut cache| cache.cache_dir.take());
-        #[cfg(target_arch = "wasm32")]
-        let dir = None;
-        self.url_cache = Arc::new(RwLock::new(UrlImageCache::new(dir)));
-        self.pictures.clear();
-        self.entries.clear();
-        self.recent.clear();
-        self.reveal_holds.clear();
-        self.revealed.clear();
-    }
-
-    /// True while message `id` is briefly (<= 150 ms) holding initial reveal so in-viewport
-    /// remote images finish loading before first paint (zero shift, zero fade).
-    pub fn holding_reveal(&self, id: &str) -> bool {
-        self.reveal_holds.get(id).is_some_and(|&deadline| Instant::now() < deadline)
-    }
-
-    /// Soonest remaining hold deadline so the host schedules a wake right when it expires.
-    pub fn reveal_wake(&self) -> Option<Duration> {
-        let now = Instant::now();
-        self.reveal_holds.values().map(|&d| d.saturating_duration_since(now)).min()
     }
 
     pub fn set_scale(&self, scale: f32) {
@@ -822,7 +610,7 @@ impl Html {
     /// loading. All zero until Show (or a trusted sender) asked for them.
     pub fn picture_counts(&self, id: &str) -> PictureCounts {
         let Some(p) = self.pictures.get(id) else { return PictureCounts::default() };
-        let arrived = p.got.len();
+        let arrived = p.arrived_count();
         let failed = p.failed.len();
         PictureCounts { total: p.asked, arrived, failed, loading: if p.loading { p.asked.saturating_sub(arrived + failed) } else { 0 } }
     }
@@ -835,9 +623,6 @@ impl Html {
     /// Forgets what Show downloaded for message `id`, so the next sync asks again ("Try again").
     pub fn retry_images(&mut self, id: &str) {
         self.pictures.remove(id);
-        if let Some(e) = self.entries.get_mut(id) {
-            e.asked = None;
-        }
     }
     /// Find in formatted mail (the reader's Cmd+F): marks every match of `query` in message
     /// `id` and returns them in reading order, [x, y, width, height] in points from the top
@@ -1005,14 +790,42 @@ impl Html {
     /// addresses) and a policy that loads pictures from nowhere else, so any that didn't
     /// download (refused, failed, never asked) stay out instead of loading in the browser.
     fn downloaded_only(&self, id: &str, mut doc: String) -> String {
+        let mut inline_url = |url: &str, bytes: &[u8]| {
+            if bytes.is_empty() {
+                return;
+            }
+            let data = format!("data:{};base64,{}", crate::print::picture_type(bytes), crate::print::base64(bytes));
+            for form in [url.to_owned(), url.replace('&', "&amp;")] {
+                doc = doc.replace(&format!("\"{form}\""), &format!("\"{data}\"")).replace(&format!("'{form}'"), &format!("'{data}'"));
+            }
+        };
+        let mut embedded: HashSet<String> = HashSet::new();
         if let Some(p) = self.pictures.get(id) {
             for (url, bytes) in p.got.iter() {
-                if bytes.is_empty() {
-                    continue;
+                inline_url(url, bytes);
+                embedded.insert(url.clone());
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            for url in &p.cached {
+                if !embedded.contains(url)
+                    && !refused(url, &p.refused)
+                    && let Some(bytes) = self.disk_cache.get(url)
+                {
+                    inline_url(url, &bytes);
+                    embedded.insert(url.clone());
                 }
-                let data = format!("data:{};base64,{}", crate::print::picture_type(bytes), crate::print::base64(bytes));
-                for form in [url.clone(), url.replace('&', "&amp;")] {
-                    doc = doc.replace(&format!("\"{form}\""), &format!("\"{data}\"")).replace(&format!("'{form}'"), &format!("'{data}'"));
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(e) = self.entries.get(id) {
+            let blocked: HashSet<String> = e.refused.iter().cloned().collect();
+            for url in &e.blocked {
+                if !embedded.contains(url)
+                    && allowed(url, self.fixture)
+                    && !refused(url, &blocked)
+                    && let Some(bytes) = self.disk_cache.get(url)
+                {
+                    inline_url(url, &bytes);
                 }
             }
         }
@@ -1104,10 +917,14 @@ impl Html {
     /// Scroll adjustment (points) needed when message `id` relaid out with newly arrived images,
     /// accounting for both content height changes above the viewport and top-trim changes.
     pub fn scroll_delta(&self, id: &str, room_top: f32, view_top: f32, old_trim: f32, new_trim: f32) -> Option<f32> {
-        let y = view_top - room_top + old_trim;
-        if y <= 0.0 {
+        // Only anchor when the visible top of the message's body has scrolled above the viewport's
+        // top edge: adding `old_trim` before this check falsely anchored messages still below the
+        // viewport top (e.g. at scroll 0 when `old_trim > room_top - view_top`), jumping the whole
+        // page upward when images landed.
+        if view_top <= room_top {
             return None;
         }
+        let y = view_top - room_top + old_trim;
         let to = self.follow(id, y)?;
         Some((to - new_trim) - (y - old_trim))
     }
@@ -1120,6 +937,11 @@ impl Html {
     /// The surface the message was prepared for.
     pub fn surface(&self, id: &str) -> Option<SurfaceMode> {
         self.view(id).map(HtmlViewState::surface_mode)
+    }
+    /// Whether message `id` was last prepared on light paper (the dark-mode check failed it): its
+    /// space is held with the paper's padding before it's prepared again.
+    pub fn papered(&self, id: &str) -> bool {
+        self.papers.get(id).copied().unwrap_or(false)
     }
     /// Live tile and document memory, for INBOX_METRICS.
     pub fn tile_bytes(&self) -> (usize, usize) {
@@ -1153,22 +975,6 @@ impl Html {
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
         self.before.clear();
-        // Release any initial reveal holds that reached the 150 ms ceiling.
-        let now = Instant::now();
-        let mut expired = Vec::new();
-        self.reveal_holds.retain(|id, deadline| {
-            if now >= *deadline {
-                expired.push(id.clone());
-                false
-            } else {
-                true
-            }
-        });
-        for id in expired {
-            self.revealed.insert(id);
-            self.revision += 1;
-            changed = true;
-        }
         // A message's view whose own work panicked (painting, laying out, hit testing: the view
         // catches it): the view goes, and the message shows as its text, or as one that couldn't
         // be shown when it has none (the reader's `engine_panicked` rule).
@@ -1192,10 +998,7 @@ impl Html {
                             match bytes {
                                 Some(b) => {
                                     p.bytes += b.len();
-                                    let arc = Arc::new(b);
-                                    #[cfg(target_arch = "wasm32")]
-                                    UrlImageCache::put(&self.url_cache, &url, Arc::clone(&arc), None);
-                                    got.insert(url, arc);
+                                    got.insert(url, Arc::new(b));
                                 }
                                 None => {
                                     p.failed.insert(url);
@@ -1208,7 +1011,10 @@ impl Html {
                         }
                     }
                 }
-                Arrival::Done => p.loading = false,
+                Arrival::Done => {
+                    p.in_flight = p.in_flight.saturating_sub(1);
+                    p.loading = p.in_flight > 0;
+                }
             }
             if std::env::var_os("INBOX_HTML_TIMING").is_some() {
                 eprintln!("inbox: html pictures {} arrived, {} failed, still loading: {}", p.got.len(), p.failed.len(), p.loading);
@@ -1247,7 +1053,9 @@ impl Html {
             if matches!(done.result, Err(PrepareError::EnginePanic)) {
                 self.panicked.insert(done.id.clone());
             }
-            install(entry, &done.id, done.result, (done.look, done.images), &self.wake);
+            entry.asked_ahead = false;
+            let dark = done.look.dark;
+            install(entry, &done.id, done.result, (done.look, done.images), more, &self.wake);
             // Debug builds: INBOX_TEST_PANIC=paint|layout|pointer|drag|key arms a panic inside
             // the view of a message whose text says "panic-test" (proves the view's catch).
             if cfg!(debug_assertions)
@@ -1280,17 +1088,13 @@ impl Html {
                 }
                 self.designs.insert(id.clone(), d);
             }
-            let Some(entry) = self.entries.get_mut(&id) else { continue };
-            // If every downloadable in-viewport image is now painted, release any reveal hold at once.
-            if let Some(Ready::Html(v)) = &entry.ready {
-                let refused_set: HashSet<String> = entry.refused.iter().cloned().collect();
-                let vp_left = v.viewport_pending_urls().into_iter().any(|u| allowed(&u, self.fixture) && !refused(&u, &refused_set));
-                if !vp_left && self.reveal_holds.remove(&id).is_some() {
-                    self.revealed.insert(id.clone());
+            if dark && let Some(paper) = self.view(&id).map(|v| v.surface_mode() == SurfaceMode::LightPaperCard) {
+                if self.papers.len() >= HEIGHTS {
+                    self.papers.clear();
                 }
-            } else if self.reveal_holds.remove(&id).is_some() {
-                self.revealed.insert(id.clone());
+                self.papers.insert(id.clone(), paper);
             }
+            let Some(entry) = self.entries.get_mut(&id) else { continue };
             // A shown message laid out again (its images arrived): what's under it moves on the
             // reader's motion instead of jumping.
             if was_html && matches!(entry.ready, Some(Ready::Html(_))) {
@@ -1325,79 +1129,52 @@ impl Html {
             }
         }
         let reader = mail.reader();
-        let screen_pt = self.screen.unwrap_or(1024.0);
-        // When the reader closes, trim recent messages down to their first screenful (within
-        // AHEAD_TILE_BYTES) instead of wiping tile 0, so reopening paints in frame 0.
         if !shown {
-            let mut kept_bytes = 0usize;
-            for id in &self.recent {
-                if let Some(Ready::Html(v)) = self.entries.get_mut(id).and_then(|e| e.ready.as_mut()) {
-                    if kept_bytes < AHEAD_TILE_BYTES {
-                        v.keep_screen_tiles(screen_pt);
-                        kept_bytes += v.cached_tile_bytes();
-                    } else {
-                        v.release_tiles();
-                    }
-                }
-            }
             self.hover = None;
         }
         // Another conversation: documents are kept by message (the ones read ahead of the
-        // cursor are what it shows now), only the link under the pointer and reveal state reset.
+        // cursor are what it shows now), only the link under the pointer goes.
         if reader.key != self.key {
             self.key = reader.key.clone();
             self.held.clear();
             self.hover = None;
             self.confirm = None;
             self.refused = None;
-            self.reveal_holds.clear();
-            self.revealed.clear();
             self.revision += 1;
             self.keep_pictures();
         }
-        let Some(page) = reader.page.as_ref().filter(|_| shown) else { return };
         // A diagnostic: no sender HTML at all, to tell its cost from the rest of a frame's.
         if std::env::var_os("INBOX_HTML_OFF").is_some() {
             return;
         }
-        let is_open = mail.open_key().is_some();
-        let current_unmetered = mail.is_unmetered(&page.key.account);
+        let page = reader.page.as_ref().filter(|_| shown);
         let mut keep = HashSet::new();
         let mut current = HashSet::new();
         let mut auto_wanted = HashSet::new();
-        // (id, body, wants_images, may_fetch_network, ahead)
-        let mut asks: Vec<(String, Arc<crate::mail::Body>, bool, bool, bool)> = Vec::new();
-        let mut dupes = 0usize;
-        for (i, m) in page.messages.iter().enumerate() {
-            let id = &m.header.id;
-            if !mail.shows_in_full(page, i) || m.content != ContentState::Loaded || mail.is_plain(id) {
-                continue;
-            }
-            let Some(body) = mail.html_body(id) else { continue };
-            let trusted = m.header.from.address.as_deref().is_some_and(|a| self.trusts(a));
-            let wants_images = mail.wants_remote_images(&page.key, m, trusted);
-            if wants_images {
-                auto_wanted.insert(id.clone());
-            }
-            // Once each: a page can list a message twice while its pages gather.
-            if !current.insert(id.clone()) {
-                dupes += 1;
-                continue;
-            }
-            let may_fetch = is_open || current_unmetered;
-            asks.push((id.clone(), body.clone(), wants_images, may_fetch, false));
-        }
-        self.auto_wanted = auto_wanted;
-        // A long conversation is prepared outward from where the reader is, to the cap on kept
-        // documents: the formatted message in the window (its view knows where it sits, after
-        // scrolling, and was drawn this last second), else the message the keys are on, else the
-        // one read first, else the newest. Each counts what it keeps (`approx_bytes`) or, not
-        // prepared yet, `EST_PER_HTML_BYTE` per byte of its HTML.
+        let mut asks: Vec<(String, Arc<crate::mail::Body>, bool, bool)> = Vec::new();
         let mut husks: HashSet<String> = HashSet::new();
-        {
+        if let Some(page) = page {
+            let mut dupes = 0usize;
+            for (i, m) in page.messages.iter().enumerate() {
+                let id = &m.header.id;
+                if !mail.shows_in_full(page, i) || m.content != ContentState::Loaded || mail.is_plain(id) {
+                    continue;
+                }
+                let Some(body) = mail.html_body(id) else { continue };
+                let trusted = m.header.from.address.as_deref().is_some_and(|a| self.trusts(a));
+                let wants_images = mail.wants_remote_images(&page.key, m, trusted);
+                if wants_images {
+                    auto_wanted.insert(id.clone());
+                }
+                // Once each: a page can list a message twice while its pages gather.
+                if !current.insert(id.clone()) {
+                    dupes += 1;
+                    continue;
+                }
+                asks.push((id.clone(), body.clone(), wants_images, false));
+            }
+            self.auto_wanted = auto_wanted;
             let n = page.messages.len();
-            // Each message's place, once (a linear search per comparison was 44 million string
-            // comparisons a sync in a 2,000-message thread: 165 ms frames).
             let places: HashMap<&str, usize> = page.messages.iter().enumerate().map(|(i, m)| (m.header.id.as_str(), i)).collect();
             let pos = |id: &str| places.get(id).copied();
             let screen = self.screen.unwrap_or(1200.0);
@@ -1405,9 +1182,6 @@ impl Html {
             let in_window = page.messages.iter().position(|m| {
                 self.view(&m.header.id).is_some_and(|v| lately.is_some_and(|t| !v.idle_since(t)) && v.window_span().is_some_and(|(y, h)| y < screen && y + h > 0.0))
             });
-            // The last message seen in the window stays the anchor while the reader rests: none
-            // is drawn then, and falling back to the keys' message swapped what was kept back and
-            // forth (1,571 preparations in a still window).
             if let Some(i) = in_window {
                 self.anchor = Some(page.messages[i].header.id.clone());
             }
@@ -1422,13 +1196,10 @@ impl Html {
             let mut over = HashSet::new();
             let entries = &self.entries;
             asks.retain(|a| {
-                // Prepared or released, what it keeps prepared; never prepared, a guess from its
-                // HTML.
                 let size = match entries.get(&a.0).and_then(|e| e.ready.as_ref()) {
                     Some(Ready::Html(v)) => v.prepared_bytes(),
                     _ => a.1.html.len() * EST_PER_HTML_BYTE,
                 };
-                // INBOX_HTML_UNBOUNDED: every message prepared, as before (a measuring aid).
                 let fits = docs == 0 || unbounded || (bytes + size <= KEPT_BYTES && docs < OPEN_DOCS);
                 if fits {
                     bytes += size;
@@ -1439,8 +1210,6 @@ impl Html {
                 fits
             });
             current.retain(|id| !over.contains(id));
-            // What's past the cap keeps only what showing it again needs: its height (the reader
-            // holds its exact space), released; it's prepared again when it comes within the cap.
             for id in &over {
                 if let Some(e) = self.entries.get_mut(id)
                     && let Some(Ready::Html(v)) = &mut e.ready
@@ -1453,100 +1222,29 @@ impl Html {
                     husks.insert(id.clone());
                 }
             }
-            // A long conversation's messages away from where the reader is are prepared with one
-            // painted tile, not a screenful: they're off screen, and arriving at one's top shows
-            // that tile at once (a 2,000-message thread: 10 documents held 234 MiB of tiles).
             self.lone = if asks.len() > LONG_CONVERSATION { asks.iter().skip(1).map(|a| a.0.clone()).collect() } else { HashSet::new() };
             self.near = asks.iter().take(3).map(|a| a.0.clone()).collect();
-            // INBOX_HTML_DEBUG_BUDGET: what the budget kept, when it changes (a debugging aid).
             if std::env::var_os("INBOX_HTML_DEBUG_BUDGET").is_some() && (docs, over.len()) != self.budget_seen {
                 self.budget_seen = (docs, over.len());
                 eprintln!("inbox: html budget: {docs} kept (about {:.1} MB), {} past it ({} released), anchor {anchor} of {n}, {dupes} listed twice", bytes as f64 / 1e6, over.len(), husks.len());
             }
             self.over = over;
+        } else {
+            self.auto_wanted.clear();
+            self.over.clear();
+            self.lone.clear();
+            self.near.clear();
         }
-        // Conversations around the cursor (the ones J/K would open next): prepared ahead with
-        // remote images prefetched on unmetered networks (never spam/suspicious/trackers).
-        let ahead_items = mail.html_ahead(&|a| self.trusts(a));
-        for (id, body, prefetch_images) in &ahead_items {
-            if !current.contains(id) && !asks.iter().any(|a| a.0 == *id) {
-                asks.push((id.clone(), body.clone(), *prefetch_images, *prefetch_images, true));
+        // Then the HTML of the conversations next in the direction of travel, prepared ahead:
+        // uses already-cached disk images when allowed (zero network requests), so stepping onto
+        // prefetched mail draws its images on the very first frame.
+        for (id, body, wants) in mail.html_ahead() {
+            if !current.contains(&id) && !asks.iter().any(|a| a.0 == id) {
+                asks.push((id, body, wants, true));
             }
         }
-        let stepping = mail.is_stepping_keys();
-        let mut prefetch_active = self.pictures.values().filter(|p| p.loading && p.prefetch).count();
-        for (id, body, wants_images, may_fetch, ahead) in asks {
+        for (id, body, wants_images, ahead) in asks {
             keep.insert(id.clone());
-            // Start image download as soon as the parsed DOM has reported its non-tracker URLs.
-            let can_start_fetch = wants_images
-                && may_fetch
-                && !self.pictures.contains_key(&id)
-                && (!ahead || (!stepping && prefetch_active < MAX_PREFETCH_FETCHES));
-            if can_start_fetch
-                && let Some((blocked, refused, vp)) = self.entries.get(&id).map(|e| {
-                    let vp = match &e.ready {
-                        Some(Ready::Html(v)) => v.viewport_pending_urls(),
-                        _ => Vec::new(),
-                    };
-                    (e.blocked.clone(), e.refused.clone(), vp)
-                }).filter(|(b, _ , _)| !b.is_empty())
-            {
-                if ahead {
-                    prefetch_active += 1;
-                }
-                self.fetch(id.clone(), blocked, refused, vp, ahead);
-            }
-            self.tick += 1;
-            if let Some(p) = self.pictures.get_mut(&id).filter(|_| wants_images) {
-                p.used = self.tick;
-            }
-            // Brief (<= 150 ms) reveal hold for open messages that still have downloadable
-            // in-viewport images loading or re-preparing, so first paint has pictures in place.
-            if !ahead && is_open && wants_images && !self.revealed.contains(&id)
-                && let Some(e) = self.entries.get(&id)
-                && let Some(Ready::Html(v)) = &e.ready
-            {
-                let refused_set: HashSet<String> = e.refused.iter().cloned().collect();
-                let vp_downloadable: Vec<String> = v
-                    .viewport_pending_urls()
-                    .into_iter()
-                    .filter(|u| allowed(u, self.fixture) && !refused(u, &refused_set))
-                    .collect();
-                let still_loading_vp = !vp_downloadable.is_empty()
-                    && self.pictures.get(&id).is_none_or(|p| {
-                        p.loading
-                            || vp_downloadable.iter().any(|u| p.got.contains_key(u))
-                    });
-                if still_loading_vp {
-                    let now = Instant::now();
-                    let deadline = *self.reveal_holds.entry(id.clone()).or_insert_with(|| now + REVEAL_IMAGE_HOLD);
-                    if now >= deadline {
-                        self.reveal_holds.remove(&id);
-                        self.revealed.insert(id.clone());
-                    } else {
-                        self.arm_reveal_wake(deadline.saturating_duration_since(now));
-                    }
-                } else {
-                    self.reveal_holds.remove(&id);
-                    self.revealed.insert(id.clone());
-                }
-            }
-            // Laid out with cached + arrived pictures via `CachedFetcher`: while downloads are
-            // still in flight (or before fetch starts on Job #1), `images_pending = true` holds
-            // aspect-ratio placeholders; once downloads finish with any failures, one final pass
-            // degrades only failed URLs to alt text.
-            let (images, images_pending, target_imgs) = if !wants_images {
-                (None, false, None)
-            } else {
-                match self.pictures.get(&id) {
-                    Some(p) => {
-                        let need_degrade = !p.loading && (!p.failed.is_empty() || p.got.len() < p.asked);
-                        let pending = !need_degrade;
-                        (Some(p.got.clone()), pending, Some((p.got.len(), pending)))
-                    }
-                    None => (None, true, Some((0, true))),
-                }
-            };
             // Designed mail is laid out at its own width (up to the reader's cap), prose-like
             // mail at the text column.
             let design = match self.entries.get(&id).and_then(|e| e.ready.as_ref()) {
@@ -1555,39 +1253,123 @@ impl Html {
             };
             let width = width_for(design);
             let mut mine = if (width - look.width).abs() > 0.5 { Look { width, ..look.clone() } } else { look.clone() };
+            let is_machine = if let Some(&cached) = self.machines.get(&id) {
+                cached
+            } else {
+                let v = mail.is_machine(&id);
+                if self.machines.len() >= HEIGHTS {
+                    self.machines.clear();
+                }
+                self.machines.insert(id.clone(), v);
+                v
+            };
             // Machine mail's unstyled text a step down, as the reader sets its plain text.
-            if mail.is_machine(&id) {
+            if is_machine {
                 // Its code in the fixed-width face, by the reader's rule (appearance 90).
                 mine.style.machine = true;
                 let line = mine.style.font_size_pt * mine.style.line_height;
                 mine.style.font_size_pt -= 1.0;
                 mine.style.line_height = ((line - 2.0) / mine.style.font_size_pt * 100.0).round() / 100.0;
-            } else if mail.is_person(&id) {
-                // A person's own words (a support desk's, a reply where the person wrote): its
-                // unstyled text in the primary text colour, as Turns sets it, and the history it
-                // quotes a step back, in the secondary one (AA on the page).
-                let (text, muted) = person_inks(look.dark);
-                mine.style.text_color = text;
-                mine.style.quote_color = Some(muted);
             }
             // "Show quoted text" on a cut message: the whole HTML as sent.
             // Cut history that isn't in the earlier messages shows whole (it may be the person's).
             mine.whole = body.trimmed() && (mail.is_quoted_open(&id) || !mail.quote_holds(&id));
-            mine.fold = mail.is_machine(&id) && !mail.is_code_open(&id);
+            mine.fold = is_machine && !mail.is_code_open(&id);
+
+            let source_bytes = if mine.whole {
+                body.whole()
+            } else if mine.fold {
+                body.folded()
+            } else {
+                &body.html
+            };
+
+            if wants_images && !ahead {
+                self.ensure_pictures(&id, source_bytes);
+            }
+            self.tick += 1;
+            if let Some(p) = self.pictures.get_mut(&id).filter(|_| wants_images) {
+                p.used = self.tick;
+            }
+
+            // Fast skip for already-asked read-ahead entries BEFORE probing disk cache so we
+            // never re-run html5ever + filesystem stat on the UI thread every frame.
+            if ahead
+                && self.entries.get(&id).is_some_and(|e| e.asked.as_ref().is_some_and(|(l, _)| *l == mine))
+            {
+                continue;
+            }
+            // Build the remote-image state for this prepare job:
+            // - Prefetched / warm cache: all URLs already on disk -> allow disk cache on Frame 1
+            //   with images_pending = false (zero network wait, zero placeholder frame).
+            // - Cold open: downloads kicked off immediately in parallel -> images_pending = true
+            //   keeps still-loading <img> boxes reserved at their exact size (zero layout shift).
+            // - Ahead read-ahead: never triggers network; uses disk cache only when already cached.
+            let (images, images_pending, allow_disk, refused_keys, image_dimensions, target_imgs) = if !wants_images {
+                #[cfg(not(target_arch = "wasm32"))]
+                let dims = self.dims_for_entry(&id);
+                #[cfg(target_arch = "wasm32")]
+                let dims = None;
+                (None, false, false, Arc::new(HashSet::new()), dims, None)
+            } else if ahead {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let (cached_n, missing_n, refused, dims) = self.probe_disk_cache(&id, source_bytes);
+                    // Match the exact target_imgs that interactive open will compute on Frame 1:
+                    // - missing_n == 0 (including 0 remote images): Some((cached_n, false)), zero re-prepare on open.
+                    // - missing_n > 0: Some((cached_n, true)) with cached disk images + reserved boxes, matching
+                    //   interactive open's initial loading state so clicking opens in 0 ms with zero re-prepare.
+                    if missing_n == 0 {
+                        (Some(Arc::new(HashMap::new())), false, cached_n > 0, refused, None, Some((cached_n, false)))
+                    } else {
+                        (Some(Arc::new(HashMap::new())), true, true, refused, dims, Some((cached_n, true)))
+                    }
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    (None, false, false, Arc::new(HashSet::new()), None, None)
+                }
+            } else if let Some(p) = self.pictures.get(&id) {
+                let arrived = p.arrived_count();
+                let pending = p.loading;
+                #[cfg(not(target_arch = "wasm32"))]
+                let dims = if pending {
+                    let urls: Vec<String> = p.asked_urls.iter().cloned().collect();
+                    let map = self.disk_cache.dims_for(&urls);
+                    (!map.is_empty()).then(|| Arc::new(map))
+                } else {
+                    None
+                };
+                #[cfg(target_arch = "wasm32")]
+                let dims = None;
+                let has_any_or_loading = arrived > 0 || pending || !p.failed.is_empty() || p.asked == 0;
+                if has_any_or_loading {
+                    (Some(p.got.clone()), pending, true, p.refused.clone(), dims, Some((arrived, pending)))
+                } else {
+                    (None, false, false, p.refused.clone(), dims, None)
+                }
+            } else {
+                (None, false, false, Arc::new(HashSet::new()), None, None)
+            };
+
             let look = &mine;
             let target = (look.clone(), target_imgs);
-            let entry = self.entries.entry(id.clone()).or_insert_with(|| Entry { ready: None, made: None, asked: None, serial: 0, blocked: Vec::new(), refused: Vec::new(), pictures: 0, bytes: 0 });
+            let entry = self.entries.entry(id.clone()).or_insert_with(|| Entry { ready: None, made: None, asked: None, asked_ahead: false, serial: 0, blocked: Vec::new(), refused: Vec::new(), pictures: 0, bytes: 0 });
             // Its view panicked once (the engine, or painting and laying it out): it stays as its
             // text this run, not laid out again to panic again (an evicted entry comes back as text).
             if self.panicked.contains(&id) {
                 entry.ready = Some(Ready::Text);
                 entry.asked = Some(target.clone());
+                entry.asked_ahead = false;
                 entry.made = Some(target);
                 continue;
             }
-            // Skip duplicate preparations; for ahead messages with prefetched images, re-prepare
-            // once images arrive so opening/stepping paints them on frame 0.
-            if entry.asked.as_ref() == Some(&target) || (ahead && !wants_images && entry.asked.as_ref().is_some_and(|(l, _)| *l == target.0)) {
+            // If an interactive open needs a document whose preparation is still queued on the
+            // background read-ahead worker (jobs_bg), preempt it onto jobs_ui immediately so it
+            // never waits behind other queued read-ahead documents.
+            let promote_from_bg = !ahead && entry.asked_ahead && entry.asked != entry.made;
+            // Prepared ahead without images: as good as asked for until the person shows them.
+            if !promote_from_bg && (entry.asked.as_ref() == Some(&target) || (ahead && entry.asked.as_ref().is_some_and(|(l, _)| *l == target.0))) {
                 continue;
             }
             // Live resize (width/scale-only change on an already-prepared view): relayout in
@@ -1605,6 +1387,7 @@ impl Html {
             {
                 v.sync_geometry(look.width, look.scale);
                 entry.asked = Some(target.clone());
+                entry.asked_ahead = false;
                 entry.made = Some(target);
                 continue;
             }
@@ -1612,12 +1395,13 @@ impl Html {
             // that have arrived by then (a page of pictures isn't laid out once per picture).
             let in_flight = entry.asked != entry.made;
             let same_look = entry.asked.as_ref().is_some_and(|(l, _)| *l == target.0);
-            if in_flight && same_look {
+            if !promote_from_bg && in_flight && same_look {
                 continue;
             }
             self.serial += 1;
             entry.serial = self.serial;
             entry.asked = Some(target.clone());
+            entry.asked_ahead = ahead;
             if let Ok(mut w) = self.wanted.lock() {
                 w.insert(id.clone(), entry.serial);
             }
@@ -1626,22 +1410,31 @@ impl Html {
                 eprintln!("inbox: html budget: asked {} serial {} ahead {ahead}", &id[id.len().saturating_sub(6)..], entry.serial);
             }
             let screen = if !ahead && self.lone.contains(&id) { Some(inbox_html::INITIAL_TILE_HEIGHT_PT) } else { self.screen };
-            let refused_keys: Arc<HashSet<String>> = Arc::new(entry.refused.iter().cloned().collect());
-            let _sent = self.jobs.send(Job {
+            let job = Job {
                 id: id.clone(),
                 serial: entry.serial,
+                #[cfg(target_arch = "wasm32")]
                 ahead,
                 html: body.clone(),
                 look: look.clone(),
-                wants_images,
                 images,
-                url_cache: Arc::clone(&self.url_cache),
+                #[cfg(not(target_arch = "wasm32"))]
+                disk_cache: allow_disk.then(|| self.disk_cache.clone()),
                 refused_keys,
+                image_dimensions,
                 fixture: self.fixture,
+                images_tag: target_imgs,
                 images_pending,
                 room,
                 screen,
-            });
+                keep_light: look.dark.then(|| self.papers.get(&id).copied()).flatten(),
+            };
+            #[cfg(not(target_arch = "wasm32"))]
+            let _sent = if ahead { self.jobs_bg.send(job) } else { self.jobs.send(job) };
+            #[cfg(target_arch = "wasm32")]
+            let _sent = self.jobs.send(job);
+            #[cfg(target_arch = "wasm32")]
+            let _ = allow_disk;
             #[cfg(target_arch = "wasm32")]
             web::asked();
         }
@@ -1660,9 +1453,9 @@ impl Html {
                 kept += 1;
                 continue;
             }
-            // Each document's own size (PreparedHtml::approx_bytes) and its tiles.
+            // Each document's own size (PreparedHtml::approx_bytes) and its trimmed first-screen tiles.
             bytes += match self.entries.get(id).and_then(|e| e.ready.as_ref()) {
-                Some(Ready::Html(v)) => self.entries.get(id).map_or(0, |e| e.bytes) + v.cached_tile_bytes(),
+                Some(Ready::Html(v)) => self.entries.get(id).map_or(0, |e| e.bytes) + v.cached_tile_bytes().min(12 * 1024 * 1024),
                 _ => 0,
             };
             if bytes > RECENT_BYTES {
@@ -1671,55 +1464,58 @@ impl Html {
             kept += 1;
         }
         self.recent.truncate(kept);
-        self.shown_ids = page.messages.iter().map(|m| m.header.id.clone()).filter(|id| current.contains(id)).collect();
+        self.shown_ids = page
+            .map(|p| p.messages.iter().map(|m| m.header.id.clone()).filter(|id| current.contains(id)).collect())
+            .unwrap_or_default();
         let recent: HashSet<&String> = self.recent.iter().collect();
         let before = self.entries.len();
-        // What the last sync of this conversation wanted stays wanted for one more: a reader page
-        // that shows the first part of the window for a moment (its first 16 of 32) cancelled
-        // the rest's preparations each time, so they never finished.
+        // Hold only the open conversation's own messages across partial page loads (never stale
+        // ahead jobs from a previous conversation, so a newly-clicked email preempts them immediately).
         let held: HashSet<String> = keep.union(&self.held).cloned().collect();
-        self.held = keep.clone();
+        self.held = current.clone();
         let keep = held;
         self.entries.retain(|id, _| keep.contains(id) || recent.contains(id) || husks.contains(id));
-        // Tiles go from what's neither shown nor prepared ahead: a document prepared ahead keeps
-        // the first screen its worker painted, so stepping onto it draws it in the key's frame
-        // (45: releasing them left one frame of header over an empty body). Those ahead keep
-        // theirs in the direction of travel up to AHEAD_TILE_BYTES; past it they paint again
-        // when shown (the 64 MB cap leaves out what's ahead, so this is their bound).
-        // Keep first-screen painted tiles warm for read-ahead AND recently opened messages up to
-        // AHEAD_TILE_BYTES so stepping onto an ahead message or reopening a recent one paints in
-        // frame 0 with every in-viewport image already rasterized.
-        let mut warm_bytes = 0usize;
-        let mut warm_kept: HashSet<String> = HashSet::new();
-        for (id, _, _) in &ahead_items {
-            if current.contains(id) || warm_kept.contains(id) {
+        // Keep painted first screens for ahead documents (up to AHEAD_TILE_BYTES) AND Tile 0 for
+        // recently viewed documents (up to RECENT_TILE_BYTES) so going Back and re-opening a
+        // conversation paints immediately on Frame 1 with zero blank tile flash.
+        let mut ahead_bytes = 0usize;
+        let mut ahead_kept: HashSet<String> = HashSet::new();
+        for (id, _, _) in mail.html_ahead() {
+            if current.contains(&id) {
                 continue;
             }
-            if let Some(Ready::Html(v)) = self.entries.get_mut(id).and_then(|e| e.ready.as_mut()) {
-                v.keep_screen_tiles(screen_pt);
-                let b = v.cached_tile_bytes();
-                if warm_bytes + b <= AHEAD_TILE_BYTES {
-                    warm_bytes += b;
-                    warm_kept.insert(id.clone());
+            if let Some(Ready::Html(v)) = self.entries.get(&id).and_then(|e| e.ready.as_ref()) {
+                ahead_bytes += v.cached_tile_bytes();
+                if ahead_bytes <= AHEAD_TILE_BYTES {
+                    ahead_kept.insert(id);
                 }
             }
         }
+        let mut recent_bytes = 0usize;
+        let mut recent_tile0: HashSet<String> = HashSet::new();
         for id in &self.recent {
-            if current.contains(id) || warm_kept.contains(id) {
+            if current.contains(id) || ahead_kept.contains(id) {
                 continue;
             }
-            if let Some(Ready::Html(v)) = self.entries.get_mut(id).and_then(|e| e.ready.as_mut()) {
-                v.keep_screen_tiles(screen_pt);
-                let b = v.cached_tile_bytes();
-                if warm_bytes + b <= AHEAD_TILE_BYTES {
-                    warm_bytes += b;
-                    warm_kept.insert(id.clone());
+            if let Some(Ready::Html(v)) = self.entries.get_mut(id).and_then(|e| e.ready.as_mut())
+                && v.cached_tile_count() > 0
+            {
+                // Keep the full first screen (2 tiles = 1,024 pt) while within RECENT_TILE_BYTES so
+                // re-opening a recently viewed email never blanks the bottom half of the viewport.
+                v.keep_first_tiles(2);
+                if recent_bytes + v.cached_tile_bytes() > RECENT_TILE_BYTES {
+                    v.keep_first_tile();
+                }
+                recent_bytes += v.cached_tile_bytes();
+                if recent_bytes <= RECENT_TILE_BYTES {
+                    recent_tile0.insert(id.clone());
                 }
             }
         }
         for (id, e) in self.entries.iter_mut() {
             if !current.contains(id)
-                && !warm_kept.contains(id)
+                && !ahead_kept.contains(id)
+                && !recent_tile0.contains(id)
                 && let Some(Ready::Html(v)) = &mut e.ready
                 && v.cached_tile_count() > 0
             {
@@ -1731,9 +1527,21 @@ impl Html {
         // reader coming near; the two nearest where the reader is keep their first tile, so
         // stepping onto one shows its top at once. Until then, a wake a second on does it.
         let idle = Instant::now().checked_sub(Duration::from_secs(1));
+        let screen = self.screen.unwrap_or(1200.0);
         let mut busy = false;
         for id in &current {
             if let (Some(t), Some(Ready::Html(v))) = (idle, self.entries.get_mut(id).and_then(|e| e.ready.as_mut())) {
+                // Keep all visible tiles for any message currently intersecting the viewport: when
+                // the window sits still at rest, Rune draws no frames so `v.drawn` ages past 1 s,
+                // and calling `keep_first_tile` on a visible message deleted Tile 1+ (below 512 pt)
+                // and caused a repeating 1.2 s blank flash + async repaint flicker loop.
+                let on_screen = v
+                    .window_span()
+                    .map_or_else(|| self.near.iter().any(|n| n == id), |(y, h)| y < screen && y + h > 0.0);
+                if on_screen {
+                    v.drop_far_tiles();
+                    continue;
+                }
                 let near = self.near.iter().any(|n| n == id);
                 if v.cached_tile_count() > usize::from(near) {
                     if v.idle_since(t) {
@@ -1777,48 +1585,164 @@ impl Html {
         }
     }
 
-    /// Wakes the UI right when a brief reveal hold expires (native and wasm32).
-    fn arm_reveal_wake(&self, wait: Duration) {
-        let wake = self.wake.clone();
-        #[cfg(not(target_arch = "wasm32"))]
-        let _spawned = std::thread::Builder::new().name("html-reveal".into()).spawn(move || {
-            std::thread::sleep(wait + Duration::from_millis(2));
-            wake();
-        });
-        #[cfg(target_arch = "wasm32")]
-        let _timer = rune::task::spawn_after("html-reveal", wait + Duration::from_millis(2), move || wake());
+    /// Extract remote image URLs and tracker keys once per `(id, source_bytes.len())`.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn cached_remote_urls(&mut self, id: &str, source_bytes: &[u8]) -> (Vec<String>, Arc<HashSet<String>>) {
+        let len = source_bytes.len();
+        if let Some((cached_len, urls, refused)) = self.probed_urls.get(id)
+            && *cached_len == len
+        {
+            return (urls.clone(), refused.clone());
+        }
+        let html = String::from_utf8_lossy(source_bytes);
+        let extracted = crate::mail::trackers::extract_remote_images(&html);
+        let refused_set: Arc<HashSet<String>> = Arc::new(
+            extracted
+                .tracker_urls
+                .iter()
+                .filter_map(|u| inbox_html::url_key(u))
+                .collect(),
+        );
+        if self.probed_urls.len() >= 512 {
+            self.probed_urls.clear();
+        }
+        self.probed_urls.insert(id.to_owned(), (len, extracted.urls.clone(), refused_set.clone()));
+        (extracted.urls, refused_set)
     }
 
-    /// Downloads a message's blocked images on a thread of its own, prioritizing in-viewport URLs
-    /// first, checking the shared RAM/disk cache before hitting the network, and reporting as soon
-    /// as all in-viewport images finish (or early at `EARLY_REPORT_AT`).
-    fn fetch(&mut self, id: String, urls: Vec<String>, refused_keys: Vec<String>, priority: Vec<String>, prefetch: bool) {
-        let blocked: HashSet<String> = refused_keys.into_iter().collect();
-        let asked = urls.iter().filter(|u| allowed(u, self.fixture) && !refused(u, &blocked)).collect::<HashSet<_>>().len().min(MAX_URLS);
-        self.pictures.insert(id.clone(), Pictures { asked, loading: true, prefetch, used: self.tick, ..Pictures::default() });
-        let (tx, wake) = (self.fetched_tx.clone(), self.wake.clone());
+    /// Ensure message `id`'s remote image URLs are checked against the shared on-disk cache and
+    /// any uncached URLs are dispatched immediately to the persistent pooled fetcher (without
+    /// waiting for Frame 1's Blitz layout to finish).
+    fn ensure_pictures(&mut self, id: &str, source_bytes: &[u8]) {
+        let is_first = !self.pictures.contains_key(id);
+        let (mut urls, mut refused_keys): (Vec<String>, HashSet<String>) = if is_first {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let (u, r) = self.cached_remote_urls(id, source_bytes);
+                (u, (*r).clone())
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let html = String::from_utf8_lossy(source_bytes);
+                let extracted = crate::mail::trackers::extract_remote_images(&html);
+                let refused_set: HashSet<String> = extracted
+                    .tracker_urls
+                    .iter()
+                    .filter_map(|u| inbox_html::url_key(u))
+                    .collect();
+                (extracted.urls, refused_set)
+            }
+        } else {
+            (Vec::new(), HashSet::new())
+        };
+        if let Some(e) = self.entries.get(id) {
+            for k in &e.refused {
+                refused_keys.insert(k.clone());
+            }
+            for u in &e.blocked {
+                if !urls.contains(u) {
+                    urls.push(u.clone());
+                }
+            }
+        }
+        let existing_refused = self.pictures.get(id).map(|p| p.refused.clone());
+        if let Some(prev) = existing_refused {
+            refused_keys.extend(prev.iter().cloned());
+        }
+        let mut new_urls: Vec<String> = Vec::new();
+        {
+            let already = self.pictures.get(id);
+            let mut seen: HashSet<String> = already.map(|p| p.asked_urls.clone()).unwrap_or_default();
+            for u in urls {
+                if seen.len() >= MAX_URLS {
+                    break;
+                }
+                if allowed(&u, self.fixture) && !refused(&u, &refused_keys) && seen.insert(u.clone()) {
+                    new_urls.push(u);
+                }
+            }
+        }
+        if !is_first && new_urls.is_empty() {
+            return;
+        }
+        let refused_arc = Arc::new(refused_keys);
+        let p = self.pictures.entry(id.to_owned()).or_insert_with(|| Pictures {
+            used: self.tick,
+            ..Pictures::default()
+        });
+        p.refused = refused_arc.clone();
+
+        let mut missing = Vec::new();
+        for u in new_urls {
+            p.asked_urls.insert(u.clone());
+            p.asked += 1;
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.disk_cache.contains(&u) {
+                p.cached.insert(u);
+                continue;
+            }
+            missing.push(u);
+        }
+
+        if missing.is_empty() {
+            return;
+        }
+        p.in_flight += 1;
+        p.loading = true;
+
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = (priority, prefetch);
-            web::fetch(id, urls, blocked, tx, wake);
+            let (tx, wake) = (self.fetched_tx.clone(), self.wake.clone());
+            web::fetch(id.to_owned(), missing, (*refused_arc).clone(), tx, wake);
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let (fixture, ca) = (self.fixture, self.fixture_ca.clone());
-            let url_cache = Arc::clone(&self.url_cache);
-            let at_once = if prefetch { AT_ONCE_PREFETCH } else { AT_ONCE };
-            let _spawned = std::thread::Builder::new().name("html-images".into()).spawn(move || {
-                let report = |batch: Vec<(String, Option<Vec<u8>>)>| {
-                    if !batch.is_empty() && tx.send((id.clone(), Arrival::Some(batch))).is_ok() {
-                        wake();
-                    }
-                };
-                fetch_prioritized(&urls, &blocked, &priority, Some(&url_cache), at_once, fixture, ca.as_deref(), &report);
-                if tx.send((id.clone(), Arrival::Done)).is_ok() {
-                    wake();
-                }
+            let _sent = self.pool.send(FetchJob {
+                id: id.to_owned(),
+                urls: missing,
+                blocked: refused_arc,
             });
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn probe_disk_cache(&mut self, id: &str, source_bytes: &[u8]) -> DiskProbe {
+        let (urls, refused_set) = self.cached_remote_urls(id, source_bytes);
+        let mut cached = 0usize;
+        let mut missing = 0usize;
+        let mut asked_urls: Vec<String> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+        for u in &urls {
+            if seen.len() >= MAX_URLS {
+                break;
+            }
+            if !allowed(u, self.fixture) || refused(u, &refused_set) || !seen.insert(u.as_str()) {
+                continue;
+            }
+            asked_urls.push(u.clone());
+            if self.disk_cache.contains(u) {
+                cached += 1;
+            } else {
+                missing += 1;
+            }
+        }
+        let dims = if missing > 0 {
+            let map = self.disk_cache.dims_for(&asked_urls);
+            (!map.is_empty()).then(|| Arc::new(map))
+        } else {
+            None
+        };
+        (cached, missing, refused_set, dims)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn dims_for_entry(&self, id: &str) -> Option<Arc<HashMap<String, (u32, u32)>>> {
+        let e = self.entries.get(id)?;
+        if e.blocked.is_empty() {
+            return None;
+        }
+        let map = self.disk_cache.dims_for(&e.blocked);
+        (!map.is_empty()).then(|| Arc::new(map))
     }
 
     /// Keeps the session's downloaded pictures under `PICTURES_KEPT`, the least recently wanted
@@ -1875,7 +1799,7 @@ fn focus_tag(id: &str) -> String {
     format!("m{:x}-", h.finish())
 }
 
-fn install(entry: &mut Entry, id: &str, result: Result<PreparedHtml, PrepareError>, made: (Look, Option<(usize, bool)>), wake: &Arc<dyn Fn() + Send + Sync>) {
+fn install(entry: &mut Entry, id: &str, result: Result<PreparedHtml, PrepareError>, made: (Look, Option<(usize, bool)>), more: bool, wake: &Arc<dyn Fn() + Send + Sync>) {
     if std::env::var_os("INBOX_METRICS").is_some() {
         match &result {
             Ok(doc) if doc.fallback_verdict().should_fallback => eprintln!("inbox: html shows the text instead: {:?}", doc.fallback_verdict()),
@@ -1886,6 +1810,13 @@ fn install(entry: &mut Entry, id: &str, result: Result<PreparedHtml, PrepareErro
             }
         }
     }
+    // INBOX_HTML_DEBUG_DARK: each message's dark-mode verdict and why it went to light paper.
+    if std::env::var_os("INBOX_HTML_DEBUG_DARK").is_some()
+        && let Ok(doc) = &result
+        && let Some(v) = doc.dark_verdict()
+    {
+        eprintln!("inbox: dark-mode check {}: {v}", &id[id.len().saturating_sub(8)..]);
+    }
     entry.ready = Some(match result {
         Ok(doc) if !doc.fallback_verdict().should_fallback => {
             // What Show downloads: the pictures the placeholders and backgrounds promised, never
@@ -1894,6 +1825,9 @@ fn install(entry: &mut Entry, id: &str, result: Result<PreparedHtml, PrepareErro
             entry.refused = doc.picture_trackers().to_vec();
             entry.pictures = doc.blocked_pictures();
             let mut view = HtmlViewState::new(doc);
+            if more && let Some(Ready::Html(prev)) = &entry.ready {
+                view.inherit_fade(prev);
+            }
             // Its link pieces keyed by message, for the keyboard focus (`link_for_focus`): every
             // view is made with its tag.
             view.set_key_tag(focus_tag(id));
@@ -1906,33 +1840,25 @@ fn install(entry: &mut Entry, id: &str, result: Result<PreparedHtml, PrepareErro
     entry.made = Some(made);
 }
 
-/// Straight sRGB RGBA bytes from a Rune colour (preserving alpha, e.g. 90% body ink).
-fn color_rgba(c: rune::Color) -> [u8; 4] {
-    let h = c.hex();
-    let b = |idx: usize| u8::from_str_radix(&h[idx..idx + 2], 16).unwrap_or(0);
-    [b(1), b(3), b(5), b(7)]
-}
-
-/// The primary and secondary text colours as sender HTML takes them (straight sRGB), in the
-/// current theme: a person's words and the history they quote.
-fn person_inks(dark: bool) -> ([u8; 4], [u8; 4]) {
-    let i = crate::theme::palette(crate::theme::Look { dark, ..crate::theme::look() });
-    (color_rgba(i.text), color_rgba(i.muted))
-}
-
-/// The type and colours sender HTML is set in where it sets none: the reader's `theme::reading`
-/// body type (14/24 weight 400, `PARAGRAPH` gap) and `theme::palette` roles (`card`, `body`,
-/// `link`, `divider`, `dim`, `highlight`), with white@90% light paper over `page` for designed
-/// marketing mail in dark mode. Works uniformly for Slate, OpenCode and user theme files.
+/// The type and colours sender HTML is set in where it sets none: the reader's body type `body`
+/// and the look's ink, links in the accent, on the page.
 pub fn base_style(look: crate::theme::Look, body: rune::TextStyle) -> BaseStyle {
+    thread_local! {
+        static CACHE: std::cell::RefCell<[BaseStyleSlot; 2]> =
+            const { std::cell::RefCell::new([(None, None), (None, None)]) };
+    }
+    let slot = usize::from(look.dark);
+    let key = (look, body.size.to_bits(), body.line_height.to_bits(), body.family);
+    if let Some(hit) = CACHE.with_borrow(|c| (c[slot].0.as_ref() == Some(&key)).then(|| c[slot].1.clone()).flatten()) {
+        return hit;
+    }
     let i = crate::theme::palette(look);
-    let opaque = |c: rune::Color| {
-        let [r, g, b, _] = color_rgba(c);
-        [r, g, b, 255]
+    let rgba = |c: rune::Color| {
+        let p = c.premul_srgb(1.0);
+        [(p[0] * 255.0).round() as u8, (p[1] * 255.0).round() as u8, (p[2] * 255.0).round() as u8, 255]
     };
     let size = body.size;
-    let line = if body.line_height > 0.0 { body.line_height } else { size * (24.0 / 14.0) };
-    let paragraph_gap_pt = (line * crate::theme::reading::PARAGRAPH).round();
+    let line = if body.line_height > 0.0 { body.line_height } else { size * 1.25 };
     // The reader's face: a family it names first, then the system's.
     let system = "-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, sans-serif";
     let font_family = match body.family {
@@ -1940,32 +1866,17 @@ pub fn base_style(look: crate::theme::Look, body: rune::TextStyle) -> BaseStyle 
         rune::Family::Mono | rune::Family::SystemMono => "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace".to_owned(),
         _ => system.to_owned(),
     };
-    // Designed light HTML in dark mode sits on white at 90% opacity over the reader's page.
-    let light_paper_bg = if look.dark {
-        let [pr, pg, pb, _] = opaque(i.page);
-        let mix = |p: u8| (255.0 * 0.9 + f32::from(p) * 0.1).round() as u8;
-        [mix(pr), mix(pg), mix(pb), 255]
-    } else {
-        opaque(i.card)
-    };
-    // Selection is drawn over text by inbox-html, so cap alpha to keep selected text legible.
-    let selection_color = {
-        let [r, g, b, a] = color_rgba(i.highlight);
-        [r, g, b, a.min(if look.dark { 0x5c } else { 0x4c })]
-    };
-    BaseStyle {
+    let style = BaseStyle {
         font_family,
         font_size_pt: size,
         line_height: (line / size * 100.0).round() / 100.0,
-        text_color: color_rgba(i.body),
-        link_color: color_rgba(i.link),
-        page_bg: opaque(i.card),
-        light_paper_bg,
-        divider_color: color_rgba(i.divider),
-        paragraph_gap_pt,
-        selection_color,
+        text_color: rgba(i.body),
+        link_color: rgba(i.accent),
+        page_bg: rgba(i.page),
+        light_paper_bg: rgba(crate::theme::palette(crate::theme::Look { dark: false, ..look }).page),
+        // The accent as a tint over the text, as the app's own selection is.
+        selection_color: { let [r, g, b, _] = rgba(i.accent); [r, g, b, if look.dark { 0x5c } else { 0x4c }] },
         machine: false,
-        quote_color: Some(color_rgba(i.dim)),
         // Find's marks as the reader draws them in plain text: one design (thread::find_ink).
         find_ink: {
             let (quiet, strong, ring) = crate::parts::thread::find_ink(&crate::theme::kit(look));
@@ -1975,23 +1886,54 @@ pub fn base_style(look: crate::theme::Look, body: rune::TextStyle) -> BaseStyle 
                 [b(1), b(3), b(5), b(7)]
             })
         },
-    }
+    };
+    CACHE.with_borrow_mut(|c| c[slot] = (Some(key), Some(style.clone())));
+    style
 }
 
 fn options(look: &Look, images: Option<Arc<HashMap<String, Arc<Vec<u8>>>>>) -> PrepareOptions {
+    let allow_remote = images.is_some();
+    options_with_cache(
+        look,
+        allow_remote,
+        images,
+        #[cfg(not(target_arch = "wasm32"))]
+        None,
+        Arc::new(HashSet::new()),
+        false,
+    )
+}
+
+fn options_with_cache(
+    look: &Look,
+    allow_remote: bool,
+    images: Option<Arc<HashMap<String, Arc<Vec<u8>>>>>,
+    #[cfg(not(target_arch = "wasm32"))] disk_cache: Option<inbox_engine::image_cache::ImageDiskCache>,
+    refused_keys: Arc<HashSet<String>>,
+    fixture: bool,
+) -> PrepareOptions {
     PrepareOptions {
         width_pt: look.width,
         scale: look.scale,
         dark: look.dark,
         // A picture the tracker rules name is never downloaded, images shown or not (mail/trackers.rs).
         picture_verdict: Some(Arc::new(crate::mail::trackers::verdict)),
-        // Superhuman .isMarketing: designed light HTML renders on white@90% light paper with its
-        // own dark text in dark mode too; unstyled and dark-designed mail sit on the dark card.
-        dark_mode: DarkModePolicy::Auto,
+        // In dark mode every message sits on the dark page, its light colours adapted, unless
+        // the dark-mode check finds it doesn't read well there: then it's shown as light mode
+        // shows it, on paper (docs/html.md, section 6).
+        dark_mode: DarkModePolicy::AdaptOrLight,
+        light_style: look.light.clone(),
         base_style: look.style.clone(),
-        remote_content: match images {
-            Some(images) => RemoteContentPolicy::Allowed(Arc::new(Fetched(images))),
-            None => RemoteContentPolicy::Blocked,
+        remote_content: if allow_remote {
+            RemoteContentPolicy::Allowed(Arc::new(Fetched {
+                mem: images.unwrap_or_else(|| Arc::new(HashMap::new())),
+                #[cfg(not(target_arch = "wasm32"))]
+                disk: disk_cache,
+                refused: refused_keys,
+                fixture,
+            }))
+        } else {
+            RemoteContentPolicy::Blocked
         },
         follow_theme_ink: true,
         // White mail sits on the page in both appearances (dark mode adapts its ink), so a
@@ -2003,48 +1945,48 @@ fn options(look: &Look, images: Option<Arc<HashMap<String, Arc<Vec<u8>>>>>) -> P
     }
 }
 
-/// Serves what `fetch` downloaded for one message (used by batch harness).
-struct Fetched(Arc<HashMap<String, Arc<Vec<u8>>>>);
-
-impl RemoteFetcher for Fetched {
-    fn fetch(&self, url: &str) -> Option<FetchedAsset> {
-        if !url.starts_with("https://") {
-            return None;
-        }
-        self.0.get(url).map(|b| FetchedAsset { bytes: (**b).clone() })
-    }
-    fn has(&self, url: &str) -> bool {
-        url.starts_with("https://") && self.0.contains_key(url)
-    }
-}
-
-/// Serves downloaded images from per-message memory, shared session RAM cache, or the profile's
-/// bounded disk cache (all strictly off the UI thread, enforcing tracker/host rules).
-struct CachedFetcher {
-    local: Option<Arc<HashMap<String, Arc<Vec<u8>>>>>,
-    shared: Arc<RwLock<UrlImageCache>>,
-    blocked: Arc<HashSet<String>>,
+/// Serves verified image bytes from memory or the shared profile disk cache on the HTML worker
+/// thread, refusing trackers and making zero network requests.
+struct Fetched {
+    mem: Arc<HashMap<String, Arc<Vec<u8>>>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    disk: Option<inbox_engine::image_cache::ImageDiskCache>,
+    refused: Arc<HashSet<String>>,
     fixture: bool,
 }
 
-impl RemoteFetcher for CachedFetcher {
+impl RemoteFetcher for Fetched {
     fn fetch(&self, url: &str) -> Option<FetchedAsset> {
-        if !url.starts_with("https://") || !allowed(url, self.fixture) || refused(url, &self.blocked) {
+        if !url.starts_with("https://") || refused(url, &self.refused) {
             return None;
         }
-        if let Some(b) = self.local.as_ref().and_then(|m| m.get(url)) {
+        if let Some(b) = self.mem.get(url) {
             return Some(FetchedAsset { bytes: (**b).clone() });
         }
-        UrlImageCache::get_or_disk(&self.shared, url).map(|b| FetchedAsset { bytes: (*b).clone() })
+        #[cfg(not(target_arch = "wasm32"))]
+        if allowed(url, self.fixture)
+            && let Some(disk) = &self.disk
+            && let Some(bytes) = disk.get(url)
+        {
+            return Some(FetchedAsset { bytes });
+        }
+        None
     }
     fn has(&self, url: &str) -> bool {
-        if !url.starts_with("https://") || !allowed(url, self.fixture) || refused(url, &self.blocked) {
+        if !url.starts_with("https://") || refused(url, &self.refused) {
             return false;
         }
-        if self.local.as_ref().is_some_and(|m| m.contains_key(url)) {
+        if self.mem.contains_key(url) {
             return true;
         }
-        self.shared.read().ok().is_some_and(|c| c.has_mem_or_disk(url))
+        #[cfg(not(target_arch = "wasm32"))]
+        if allowed(url, self.fixture)
+            && let Some(disk) = &self.disk
+            && disk.contains(url)
+        {
+            return true;
+        }
+        false
     }
 }
 
@@ -2059,171 +2001,229 @@ const AT_ONCE: usize = 6;
 /// placeholder.
 const ALL_WITHIN: Duration = Duration::from_secs(20);
 
-/// The one place the app requests remote content: `urls` over https (anything else is refused),
-/// with no cookies, no referrer and redirects only to https, each under a time and size limit.
-/// A fixture profile trusts only its test authority and loopback hosts.
+/// One-shot batch download helper used by `html::batch` (`--html-batch --images`).
 #[cfg(not(target_arch = "wasm32"))]
-type FetchBatch = Vec<(String, Option<Vec<u8>>)>;
-
-#[cfg(not(target_arch = "wasm32"))]
-fn fetch(urls: &[String], blocked: &HashSet<String>, fixture: bool, ca: Option<&std::path::Path>, report: &dyn Fn(FetchBatch)) -> HashMap<String, Vec<u8>> {
-    fetch_prioritized(urls, blocked, &[], None, AT_ONCE, fixture, ca, report)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[allow(clippy::too_many_arguments)]
-fn fetch_prioritized(
-    urls: &[String],
-    blocked: &HashSet<String>,
-    priority: &[String],
-    url_cache: Option<&Arc<RwLock<UrlImageCache>>>,
-    at_once: usize,
-    fixture: bool,
-    ca: Option<&std::path::Path>,
-    report: &dyn Fn(FetchBatch),
-) -> HashMap<String, Vec<u8>> {
+#[allow(clippy::type_complexity, reason = "matches batch.rs progress callback signature")]
+fn fetch(urls: &[String], blocked: &HashSet<String>, fixture: bool, ca: Option<&std::path::Path>, report: &dyn Fn(Vec<(String, Option<Vec<u8>>)>)) -> HashMap<String, Vec<u8>> {
     let mut out = HashMap::new();
-    let prio_set: HashSet<&str> = priority.iter().map(String::as_str).collect();
-    let mut seen = HashSet::new();
-    let mut prio_urls = Vec::new();
-    let mut rest_urls = Vec::new();
-    for u in urls {
-        if !allowed(u, fixture) || refused(u, blocked) || !seen.insert(u.as_str()) {
-            continue;
-        }
-        if prio_urls.len() + rest_urls.len() >= MAX_URLS {
-            break;
-        }
-        if prio_set.contains(u.as_str()) {
-            prio_urls.push(u.clone());
-        } else {
-            rest_urls.push(u.clone());
-        }
-    }
-    prio_urls.extend(rest_urls);
-    let mut urls = prio_urls;
+    let urls: Vec<String> = urls
+        .iter()
+        .filter(|u| allowed(u, fixture) && !refused(u, blocked))
+        .take(MAX_URLS)
+        .cloned()
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
     if urls.is_empty() {
         return out;
     }
-    let mut total = 0usize;
-    // Satisfy any already-cached URLs from RAM/disk before touching the network.
-    if let Some(cache) = url_cache {
-        let mut cached_batch = Vec::new();
-        let mut missing = Vec::with_capacity(urls.len());
-        for u in urls {
-            if let Some(arc) = UrlImageCache::get_or_disk(cache, &u)
-                && total + arc.len() <= MAX_TOTAL
-            {
-                total += arc.len();
-                let raw = (*arc).clone();
-                out.insert(u.clone(), raw.clone());
-                cached_batch.push((u, Some(raw)));
-            } else {
-                missing.push(u);
-            }
-        }
-        if !cached_batch.is_empty() {
-            report(cached_batch);
-        }
-        urls = missing;
-        if urls.is_empty() {
-            return out;
-        }
-    }
-    let fail_all = |urls: &[String]| report(urls.iter().map(|u| (u.clone(), None)).collect());
     let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
-        fail_all(&urls);
         return out;
     };
-    let Some(client) = client(fixture, ca, Arc::new(blocked.clone())) else {
-        fail_all(&urls);
+    let Some(client) = pool_client(fixture, ca) else {
         return out;
     };
-    // Stage in this cache before starting downloads. Removing it unlinks the staging
-    // directory too: a late response cannot write into a newly created cache.
-    let staging = url_cache.and_then(|cache| {
-        let dir = cache.read().ok()?.cache_dir.clone()?;
-        inbox_platform::restrict_owner_dir(&dir).ok()?;
-        tempfile::Builder::new().prefix(".fetch-").tempdir_in(dir).ok()
-    });
-    let started = Instant::now();
-    let deadline = started + ALL_WITHIN;
-    let mut prio_left: HashSet<String> = urls.iter().filter(|u| prio_set.contains(u.as_str())).cloned().collect();
-    let had_prio = !prio_left.is_empty();
-    let mut early_flushed = false;
-    // `at_once` downloads in flight (in-viewport URLs first), each slot refilled as one finishes.
-    // Reports immediately once all in-viewport URLs finish, or early at `EARLY_REPORT_AT` (95 ms)
-    // so fast above-the-fold images still paint before the 150 ms reveal hold expires.
-    let left = rt.block_on(async {
-        let mut left: HashSet<String> = urls.iter().cloned().collect();
-        let mut queue = urls.into_iter();
+    let blocked = Arc::new(blocked.clone());
+    let mut total = 0usize;
+    rt.block_on(async {
         let mut set = tokio::task::JoinSet::new();
+        let mut queue = urls.into_iter();
         let spawn = |set: &mut tokio::task::JoinSet<_>, url: String| {
             let client = client.clone();
+            let blocked = blocked.clone();
             set.spawn(async move {
-                let bytes = download(&client, &url).await;
+                let bytes = download_checked(&client, &url, &blocked, fixture).await;
                 (url, bytes)
             });
         };
-        for url in queue.by_ref().take(at_once.max(1)) {
+        for url in queue.by_ref().take(AT_ONCE) {
             spawn(&mut set, url);
         }
-        let mut pending: Vec<(String, Option<Vec<u8>>)> = Vec::new();
-        let mut last = started;
-        let mut prio_flushed = !had_prio;
-        loop {
-            let now = Instant::now();
-            if now >= deadline {
-                break;
+        while let Some(done) = set.join_next().await {
+            if let Some(url) = queue.next() {
+                spawn(&mut set, url);
             }
-            let next_flush = if !early_flushed && !pending.is_empty() {
-                (started + EARLY_REPORT_AT).min(last + REPORT_EVERY)
-            } else {
-                last + REPORT_EVERY
-            };
-            let wait = next_flush.max(now).min(deadline) - now;
-            match tokio::time::timeout(wait, set.join_next()).await {
-                Ok(None) => break,
-                Ok(Some(done)) => {
-                    if let Some(url) = queue.next() {
-                        spawn(&mut set, url);
-                    }
-                    if let Ok((url, bytes)) = done {
-                        left.remove(&url);
-                        prio_left.remove(&url);
-                        let kept = bytes.filter(|b| total + b.len() <= MAX_TOTAL);
-                        if let Some(b) = &kept {
-                            total += b.len();
-                            if let Some(cache) = url_cache {
-                                UrlImageCache::put(cache, &url, Arc::new(b.clone()), staging.as_ref().map(|s| s.path()));
-                            }
-                            out.insert(url.clone(), b.clone());
-                        }
-                        pending.push((url, kept));
-                    }
+            if let Ok((url, bytes)) = done {
+                let kept = bytes.filter(|b| total + b.len() <= MAX_TOTAL);
+                if let Some(b) = &kept {
+                    total += b.len();
+                    out.insert(url.clone(), b.clone());
                 }
-                Err(_elapsed) => {}
-            }
-            let now = Instant::now();
-            let prio_done_now = !prio_flushed && prio_left.is_empty();
-            let early_due = !early_flushed && now >= started + EARLY_REPORT_AT;
-            if !pending.is_empty() && (prio_done_now || early_due || now >= last + REPORT_EVERY) {
-                if prio_done_now {
-                    prio_flushed = true;
-                }
-                if early_due {
-                    early_flushed = true;
-                }
-                report(std::mem::take(&mut pending));
-                last = now;
+                report(vec![(url, kept)]);
             }
         }
-        report(pending);
-        left
     });
-    // Out of time (or a download that failed outright): they failed.
-    report(left.into_iter().map(|u| (u, None)).collect());
     out
+}
+
+/// Spawns one persistent background thread + Tokio runtime + lazily-built pooled HTTP/2 client
+/// shared across every message open in this session, eliminating per-message thread, runtime,
+/// platform TLS verifier, DNS, and TCP/TLS handshake startup latency.
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_image_pool(
+    disk_cache: inbox_engine::image_cache::ImageDiskCache,
+    fixture: bool,
+    ca: Option<PathBuf>,
+    tx: mpsc::Sender<(String, Arrival)>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+) -> mpsc::Sender<FetchJob> {
+    let (job_tx, job_rx) = mpsc::channel::<FetchJob>();
+    let _spawned = std::thread::Builder::new().name("html-images-pool".into()).spawn(move || {
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+            return;
+        };
+        let (async_tx, mut async_rx) = tokio::sync::mpsc::unbounded_channel::<FetchJob>();
+        // Bridge std::sync::mpsc -> tokio unbounded channel so jobs arrive with zero polling.
+        let _bridge = std::thread::Builder::new().name("html-images-bridge".into()).spawn(move || {
+            while let Ok(job) = job_rx.recv() {
+                if async_tx.send(job).is_err() {
+                    break;
+                }
+            }
+        });
+        rt.block_on(async move {
+            let mut pooled_client: Option<reqwest::Client> = None;
+            let mut client_failed = false;
+            while let Some(job) = async_rx.recv().await {
+                if pooled_client.is_none() && !client_failed {
+                    match pool_client(fixture, ca.as_deref()) {
+                        Some(c) => pooled_client = Some(c),
+                        None => client_failed = true,
+                    }
+                }
+                let Some(client) = pooled_client.clone() else {
+                    let failed = job.urls.into_iter().map(|u| (u, None)).collect();
+                    let _s1 = tx.send((job.id.clone(), Arrival::Some(failed)));
+                    let _s2 = tx.send((job.id, Arrival::Done));
+                    wake();
+                    continue;
+                };
+                let cache = disk_cache.clone();
+                let tx = tx.clone();
+                let wake = wake.clone();
+                tokio::spawn(async move {
+                    fetch_into_pool(client, cache, job, fixture, tx, wake).await;
+                });
+            }
+        });
+    });
+    job_tx
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn fetch_into_pool(
+    client: reqwest::Client,
+    disk_cache: inbox_engine::image_cache::ImageDiskCache,
+    job: FetchJob,
+    fixture: bool,
+    tx: mpsc::Sender<(String, Arrival)>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+) {
+    let id = job.id;
+    let blocked = job.blocked;
+    let urls: Vec<String> = job
+        .urls
+        .into_iter()
+        .filter(|u| allowed(u, fixture) && !refused(u, &blocked))
+        .take(MAX_URLS)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    if urls.is_empty() {
+        if tx.send((id, Arrival::Done)).is_ok() {
+            wake();
+        }
+        return;
+    }
+    let report = |batch: Vec<(String, Option<Vec<u8>>)>| {
+        if !batch.is_empty() && tx.send((id.clone(), Arrival::Some(batch))).is_ok() {
+            wake();
+        }
+    };
+    let deadline = Instant::now() + ALL_WITHIN;
+    let mut total = 0usize;
+    let mut left: HashSet<String> = urls.iter().cloned().collect();
+    let mut queue = urls.into_iter();
+    let mut set = tokio::task::JoinSet::new();
+    let spawn = |set: &mut tokio::task::JoinSet<_>, url: String| {
+        let client = client.clone();
+        let cache = disk_cache.clone();
+        let blocked = blocked.clone();
+        set.spawn(async move {
+            // Check disk cache first (prefetcher may have landed it milliseconds ago).
+            let cache_read = cache.clone();
+            let u_read = url.clone();
+            if let Ok(Some(bytes)) = tokio::task::spawn_blocking(move || cache_read.get(&u_read)).await {
+                return (url, Some(bytes));
+            }
+            let bytes = download_checked(&client, &url, &blocked, fixture).await;
+            if let Some(ref b) = bytes {
+                let dims = inbox_html::image_size(b);
+                let cache_write = cache.clone();
+                let u_write = url.clone();
+                let b_copy = b.clone();
+                let _stored = tokio::task::spawn_blocking(move || cache_write.put(&u_write, &b_copy, dims)).await;
+            }
+            (url, bytes)
+        });
+    };
+    for url in queue.by_ref().take(AT_ONCE) {
+        spawn(&mut set, url);
+    }
+    let mut pending: Vec<(String, Option<Vec<u8>>)> = Vec::new();
+    let mut first_arrived_at: Option<Instant> = None;
+    let mut reported_once = false;
+    let mut last_report = Instant::now();
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let next_flush = if !reported_once {
+            first_arrived_at.map_or(deadline, |t| t + FIRST_REPORT_COALESCE)
+        } else if !pending.is_empty() {
+            last_report + REPORT_EVERY
+        } else {
+            deadline
+        };
+        let wait = next_flush.max(now).min(deadline) - now;
+        match tokio::time::timeout(wait, set.join_next()).await {
+            Ok(None) => break,
+            Ok(Some(done)) => {
+                if let Some(url) = queue.next() {
+                    spawn(&mut set, url);
+                }
+                if let Ok((url, bytes)) = done {
+                    left.remove(&url);
+                    let kept = bytes.filter(|b| total + b.len() <= MAX_TOTAL);
+                    if let Some(b) = &kept {
+                        total += b.len();
+                    }
+                    if first_arrived_at.is_none() {
+                        first_arrived_at = Some(Instant::now());
+                    }
+                    pending.push((url, kept));
+                }
+            }
+            Err(_elapsed) => {}
+        }
+        let now = Instant::now();
+        let should_flush = !pending.is_empty()
+            && ((!reported_once && first_arrived_at.is_some_and(|t| now >= t + FIRST_REPORT_COALESCE))
+                || (reported_once && now >= last_report + REPORT_EVERY));
+        if should_flush {
+            report(std::mem::take(&mut pending));
+            reported_once = true;
+            last_report = Instant::now();
+        }
+    }
+    report(pending);
+    if !left.is_empty() {
+        report(left.into_iter().map(|u| (u, None)).collect());
+    }
+    if tx.send((id, Arrival::Done)).is_ok() {
+        wake();
+    }
 }
 
 fn allowed(url: &str, fixture: bool) -> bool {
@@ -2253,45 +2253,87 @@ fn refused(url: &str, blocked: &HashSet<String>) -> bool {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-async fn download(client: &reqwest::Client, url: &str) -> Option<Vec<u8>> {
-    let mut res = client.get(url).send().await.ok()?;
-    if !res.status().is_success() || res.content_length().is_some_and(|n| n as usize > MAX_IMAGE) {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = res.chunk().await.ok()? {
-        if bytes.len() + chunk.len() > MAX_IMAGE {
+async fn download_checked(client: &reqwest::Client, start_url: &str, blocked: &HashSet<String>, fixture: bool) -> Option<Vec<u8>> {
+    let mut current = start_url.to_owned();
+    for hop in 0..=3 {
+        if !allowed(&current, fixture) || refused(&current, blocked) {
             return None;
         }
-        bytes.extend_from_slice(&chunk);
+        let mut res = client.get(&current).send().await.ok()?;
+        let status = res.status();
+        if status.is_redirection() {
+            if hop >= 3 {
+                return None;
+            }
+            let loc = res.headers().get(reqwest::header::LOCATION)?.to_str().ok()?;
+            let base = url::Url::parse(&current).ok()?;
+            let next = base.join(loc.trim()).ok()?;
+            if next.scheme() != "https" {
+                return None;
+            }
+            current = next.to_string();
+            continue;
+        }
+        if !status.is_success() || res.content_length().is_some_and(|n| n as usize > MAX_IMAGE) {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = res.chunk().await.ok()? {
+            if bytes.len() + chunk.len() > MAX_IMAGE {
+                return None;
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        // Refused here rather than by the renderer, so the picture keeps its placeholder.
+        return (!bytes.is_empty() && inbox_engine::image_cache::is_picture(&bytes) && !inbox_html::image_too_large(&bytes)).then_some(bytes);
     }
-    // Refused here rather than by the renderer, so the picture keeps its placeholder.
-    (!inbox_html::image_too_large(&bytes)).then_some(bytes)
+    None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn pool_client(fixture: bool, ca: Option<&std::path::Path>) -> Option<reqwest::Client> {
+    use rustls::pki_types::{CertificateDer, pem::PemObject};
+    use rustls_platform_verifier::BuilderVerifierExt;
+    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider())).with_safe_default_protocol_versions().ok()?;
+    let mut tls = if fixture {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(CertificateDer::from_pem_file(ca?).ok()?).ok()?;
+        builder.with_root_certificates(roots)
+    } else {
+        builder.with_platform_verifier().ok()?
+    }
+    .with_no_client_auth();
+    tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let builder = reqwest::Client::builder();
+    let builder = if fixture { builder } else { builder.dns_resolver(Arc::new(PublicOnly)) };
+    builder
+        .use_preconfigured_tls(tls)
+        .redirect(reqwest::redirect::Policy::none())
+        .referer(false)
+        .no_proxy()
+        .https_only(true)
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(15))
+        .user_agent("Mozilla/5.0")
+        .build()
+        .ok()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn client(fixture: bool, ca: Option<&std::path::Path>, blocked: Arc<HashSet<String>>) -> Option<reqwest::Client> {
     use rustls::pki_types::{CertificateDer, pem::PemObject};
     use rustls_platform_verifier::BuilderVerifierExt;
-    let tls = if fixture {
+    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider())).with_safe_default_protocol_versions().ok()?;
+    let mut tls = if fixture {
         // Trust the test authority alone; never the system's roots for a fixture profile.
-        let builder = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider())).with_safe_default_protocol_versions().ok()?;
         let mut roots = rustls::RootCertStore::empty();
         roots.add(CertificateDer::from_pem_file(ca?).ok()?).ok()?;
-        let mut cfg = builder.with_root_certificates(roots).with_no_client_auth();
-        cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-        cfg
+        builder.with_root_certificates(roots)
     } else {
-        static PLATFORM_TLS: std::sync::OnceLock<Option<rustls::ClientConfig>> = std::sync::OnceLock::new();
-        PLATFORM_TLS
-            .get_or_init(|| {
-                let builder = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider())).with_safe_default_protocol_versions().ok()?;
-                let mut cfg = builder.with_platform_verifier().ok()?.with_no_client_auth();
-                cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-                Some(cfg)
-            })
-            .clone()?
-    };
+        builder.with_platform_verifier().ok()?
+    }
+    .with_no_client_auth();
+    tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     // A redirect goes on only to where the first request could have gone, and never to a known
     // tracker or a picture this message's pass found to be one.
     let https_only = reqwest::redirect::Policy::custom(move |a| {

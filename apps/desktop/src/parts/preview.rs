@@ -2,7 +2,7 @@
 //! name and where it is among the files, ← and → between them, Space or Escape to close, Return
 //! to open it in its app.
 
-use rune::{Align, Color, El, Key, KeyEvent, Spring, SpringPair, Transition, Tx, col, el, icon, row, text};
+use rune::{Align, El, Key, KeyEvent, Tx, col, el, icon, row, text};
 use rune_kit::Kit;
 
 use crate::app::App;
@@ -29,9 +29,6 @@ const SCALE: f32 = 2.0;
 const NARROWEST: f32 = 320.0;
 /// The window's size before it's been laid out once.
 const FALLBACK: [f32; 2] = [1200.0, 800.0];
-/// The scrim: black at 90% (Superhuman's full-screen views), fading in over 150 ms.
-const SCRIM: f32 = 0.9;
-const SCRIM_IN: Spring = Spring::new(0.15, 0.0);
 
 /// The preview while it's up: a scrim and the file over the window.
 pub fn layer(s: &App, k: &Kit) -> Option<El> {
@@ -45,7 +42,7 @@ pub fn layer(s: &App, k: &Kit) -> Option<El> {
         Some(Shows::Picture(img)) => match img.size() {
             Some([w, h]) if img.is_ready() => {
                 let [w, h] = fit([w as f32 / SCALE, h as f32 / SCALE], room);
-                let picture = el().key("preview-picture").size(w, h).radius(theme::radius::CARD).pixels(img.pixels()).role("img").label(format!("{}, picture", file.name));
+                let picture = el().key("preview-picture").size(w, h).radius(8.0).pixels(img.pixels()).role("img").label(format!("{}, picture", file.name));
                 (picture, w)
             }
             // Decoded with no size: it couldn't be read as a picture, so it's told as any file.
@@ -53,7 +50,7 @@ pub fn layer(s: &App, k: &Kit) -> Option<El> {
             // Still decoding: its place held, still.
             _ => {
                 let [w, h] = fit(WAITING, room);
-                (el().key("preview-waiting").size(w, h).radius(theme::radius::CARD).fill(i.sidebar).a11y_hidden(), w)
+                (el().key("preview-waiting").size(w, h).radius(8.0).fill(i.sidebar).a11y_hidden(), w)
             }
         },
         Some(Shows::Text { text: words, cut }) => {
@@ -86,10 +83,10 @@ pub fn layer(s: &App, k: &Kit) -> Option<El> {
         .role("dialog")
         .label("Quick Look")
         .w(width)
-        // A card over the scrim: the card's fill at radius 4, no edge, the dialog's shadow.
-        .radius(theme::radius::CARD)
-        .fill(i.card)
-        .clip_rounded(theme::radius::CARD)
+        .radius(14.0)
+        .fill(i.raised)
+        .border(1.0, i.edge)
+        .clip_rounded(14.0)
         // Whole the frame it opens and gone the frame it closes, as the command menu is; a step
         // to the next file lands at once too.
         .transition(rune::Transition::none())
@@ -102,8 +99,8 @@ pub fn layer(s: &App, k: &Kit) -> Option<El> {
         .on_key(keys)
         .child(head)
         .child(col().key("preview-body").w_full().padding(PAD).items_center().child(body));
-    let panel = theme::shadow::apply(panel, theme::shadow::dialog());
-    let scrim = el().key("preview-scrim").absolute(0.0, 0.0).w_full().h_full().fill(Color::BLACK.alpha(SCRIM)).transition(Transition::opacity().springs(SpringPair::new(SCRIM_IN, Spring::NONE))).a11y_hidden();
+    let panel = k.elevate(panel, &k.elevation.overlay);
+    let scrim = el().key("preview-scrim").absolute(0.0, 0.0).w_full().h_full().fill(k.c.scrim).token_motion(k.motion.overlay).a11y_hidden();
     Some(col().key("preview-layer").absolute(0.0, 0.0).w_full().h_full().center().transition(rune::Transition::none()).child(scrim).child(panel))
 }
 
@@ -124,7 +121,7 @@ fn other(k: &Kit, file: &File) -> (El, f32) {
         .w(360.0)
         .padding(48.0)
         .items_center()
-        .child(icon(glyph, 32.0).key("preview-glyph").color(i.glyph).a11y_hidden())
+        .child(icon(glyph, 32.0).key("preview-glyph").color(i.faint).a11y_hidden())
         .child(text(file.name.clone()).key("preview-other-name").font(ty::UI_MEDIUM).color(i.text).align(Align::Center).wrap().max_lines(3).w_full().pt(16.0))
         .child(text(format!("{word} · {size}")).key("preview-kind").font(ty::META).color(i.faint).align(Align::Center).wrap().w_full().pt(4.0))
         .child(text("Return opens it.").key("preview-return").font(ty::META).color(i.faint).align(Align::Center).w_full().pt(12.0));

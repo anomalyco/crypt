@@ -206,7 +206,7 @@ fn button<S: Host>(k: &Kit, key: &str, words: String, label: String, act: Act) -
             .h(28.0)
             .px(8.0)
             .center_y()
-            .radius(theme::radius::CARD)
+            .radius(7.0)
             .focusable(true)
             .focus_ring(2.0, 1.0, i.accent)
             .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
@@ -230,8 +230,6 @@ pub fn card<S: Host>(k: &Kit, mail: &Mail, key: &Key, m: &ReaderMessage, sender:
     let title_font = weight(look.body, 600.0);
     let title_font = if code { title_font.features("'tnum' 1") } else { title_font };
     let buttons = (!s.buttons.is_empty()).then(|| row().key("glance-buttons").gap(4.0).ml(-8.0).pt(4.0).center_y().children(s.buttons.into_iter().map(|(bk, words, label, act)| button::<S>(k, bk, words, label, act))));
-    // On the chip fill with radius 4 (the one line in a message with a box of its own); its
-    // quiet words take `name`, the quietest tone that holds AA on the chip.
     Some(
         row()
             .key("glance")
@@ -240,9 +238,7 @@ pub fn card<S: Host>(k: &Kit, mail: &Mail, key: &Key, m: &ReaderMessage, sender:
             .w_full()
             .gap(12.0)
             .items_start()
-            .padding(12.0)
-            .radius(theme::radius::CARD)
-            .fill(i.chip)
+            .pt(2.0)
             .child(row().h(look.body.line_height).center_y().child(icon(glyph_of(&g), 15.0).color(i.muted).a11y_hidden()))
             .child(
                 rune::col()
@@ -251,27 +247,26 @@ pub fn card<S: Host>(k: &Kit, mail: &Mail, key: &Key, m: &ReaderMessage, sender:
                     .shrink()
                     .child(text(s.title).key("glance-title").font(title_font).color(i.text).wrap().w_full().selectable(true).selection_color(k.selection()))
                     .children(s.lines.into_iter().enumerate().map(|(n, l)| text(l).key(format!("glance-line-{n}")).font(look.body).color(i.body).wrap().w_full()))
-                    .children(s.quiet.into_iter().enumerate().map(|(n, l)| text(l).key(format!("glance-quiet-{n}")).font(ty::UI).color(i.name).wrap().w_full()))
+                    .children(s.quiet.into_iter().enumerate().map(|(n, l)| text(l).key(format!("glance-quiet-{n}")).font(ty::UI).color(i.muted).wrap().w_full()))
                     .children(buttons),
             ),
     )
 }
 
-/// A row's mark: its fresh sign-in code in the row's meta type, else its card's glyph with the
-/// fact under the pointer; nothing for a row without one.
+/// A row's mark: its card's glyph with the fact under the pointer (not a code card's); nothing for
+/// a row without one.
 pub fn row_mark(k: &Kit, mail: &Mail, t: &Summary) -> Option<El> {
     let i = theme::ink(k.dark);
-    // A smart card in the list: 12/16 on the chip's fill at radius 4 (its words at 80, which
-    // hold AA on the chip where the quiet tones don't).
-    if let Some(code) = smart::fresh_code(mail, t) {
-        return Some(row().key("code").h(ty::UI.line_height).px(4.0).center_y().radius(theme::radius::CARD).fill(i.chip).help("Sign-in code").child(text(code).font(ty::UI_MEDIUM.features("'tnum' 1")).color(i.name)));
-    }
+    // No code on its own in a row: the sign-in strip over the list, on every tab, shows the
+    // newest with its key, spaced ("482 916"); with several, each row has its own Copy
+    // (signin::row_action), spaced the same. A bare "482916" here said it again, unspaced,
+    // beside the preview that already holds it (fresh-install recording, 2026-12-02).
     let g = smart::of_row(t)?;
     if matches!(g, Glance::Code(_)) {
         return None;
     }
     let s = said(mail, &t.key, &t.facts.sender, &g);
-    Some(icon(glyph_of(&g), 14.0).key("glance-mark").color(i.glyph).help(s.label))
+    Some(icon(glyph_of(&g), 14.0).key("glance-mark").color(i.faint).help(s.label))
 }
 
 /// Copy code, in the time's place under the pointer, on a row with a fresh code: the code and
@@ -280,23 +275,20 @@ pub fn copy_quick<S: Host>(k: &Kit, mail: &Mail, t: &Summary) -> Option<El> {
     let code = smart::fresh_code(mail, t)?;
     let i = theme::ink(k.dark);
     let event = Event::Glance(Act::CopyCode(t.key.clone(), code));
-    // As the row's other quick actions are (parts/actions.rs `quick`).
-    let [w, h] = crate::parts::actions::QUICK;
-    Some(
+    Some(k.interactive(
         row()
             .key("quick-copy")
             .role("button")
             .label(COPY_CODE)
             .help(COPY_CODE)
-            .size(w, h)
+            .size(28.0, 28.0)
             .center()
-            .radius(w / 2.0)
-            .hover_group()
-            .hover_motion(theme::motion::FADE, theme::motion::FADE)
+            .radius(7.0)
+            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
             .cursor(rune::Cursor::Pointer)
-            .child(icon(&COPY, 14.0).color(i.glyph).group_color(i.glyph_on).a11y_hidden())
+            .child(icon(&COPY, 15.0).color(i.muted).a11y_hidden())
             .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(event.clone(), tx)),
-    )
+    ))
 }
 
 /// A message's tracker services: those that serve the pictures the pass named, and those of
@@ -357,5 +349,5 @@ pub fn trackers_mark(k: &Kit, mail: &Mail, id: &str, prepared: Option<Vec<String
     }
     let i = theme::ink(k.dark);
     let said = if n == 1 { "1 tracker blocked".to_owned() } else { format!("{n} trackers blocked") };
-    Some(text(said.clone()).key("trackers").font(ty::UI).color(i.faint).label(said).help("What tells a sender you opened their mail isn't loaded."))
+    Some(text(said.clone()).key("trackers").font(ty::META).color(i.faint).label(said).help("What tells a sender you opened their mail isn't loaded."))
 }

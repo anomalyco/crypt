@@ -85,6 +85,9 @@ const FIRST_GATHER: f64 = 1.5;
 const PREVIEW_REST: f64 = 0.35;
 /// How long a conversation's messages wait for their text before showing as they are.
 const READER_HOLD: f64 = 0.35;
+/// How long an open from the list holds the list in view while the conversation's local page
+/// and formatting finish, so it appears whole in one frame instead of flashing a placeholder.
+const OPEN_HOLD: f64 = 0.15;
 /// The key of the current find match's highlight, and where the reader puts it.
 pub const FIND_CURRENT: &str = "find-current";
 pub const FIND_AT: f32 = 160.0;
@@ -95,9 +98,6 @@ pub const LONG_RUN: usize = 6;
 const READER_HOLD_LOCAL: f64 = 1.2;
 /// Message bodies fetched at once.
 const HYDRATING: usize = 4;
-/// A conversation opens scrolled to the message the engine reads first when at least this many
-/// messages come before it.
-const REVEAL_AFTER: usize = 6;
 /// How long G waits for its second key.
 const GO_SECS: f64 = 1.6;
 /// The label or folder the engine keeps reminders in.
@@ -106,8 +106,6 @@ const REMINDERS: &str = inbox_api::SNOOZE_LABEL;
 pub const WAKE: i64 = 0;
 /// Conversations longer than this open on their window (`Reader::windowed`).
 const WINDOW_AFTER: usize = 64;
-/// Read messages before the first new one for a conversation to open on it.
-const FIRST_NEW_AFTER: usize = 2;
 
 /// Where keyboard commands go while a conversation is open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -484,6 +482,14 @@ pub enum FocusTarget {
     Commands,
 }
 
+/// Where an open conversation's page goes as the reader first draws it (`Mail::opening`): a
+/// message's top at the reader's focus line (`thread::FOCUS_AT`), or a scroll offset.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Opening {
+    Message(String),
+    At(f32),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
     Save,
@@ -641,8 +647,8 @@ pub enum Event {
     SetMorningBrief(bool),
     /// Settings › Inbox › Conversations: turns or classic.
     SetReaderStyle(inbox_core::settings::ReaderStyle),
-    /// Settings › Appearance › Side pane: what the pane beside the list shows.
-    SetSidePane(inbox_core::settings::SidePane),
+    /// Settings › Appearance › Opening a conversation: instant or crossfade.
+    SetOpenMotion(inbox_core::settings::OpenMotion),
     /// Settings › Pictures: from Contacts (macOS asks once), from Gravatar.
     SetContactPictures(bool),
     SetGravatar(bool),
@@ -677,14 +683,9 @@ pub enum Event {
     SetAll(bool),
     SetScope(MailScope),
     ToggleCommands,
-    /// Settings' list (in the right pane); a second press closes it.
     OpenSettings,
-    /// Settings, at one section (its heading's key): that section's dialog, opened straight away
-    /// (⌘K's "Settings: …", G ;), so Escape closes Settings rather than going back to the list.
+    /// Settings, at one section (its heading's key).
     OpenSettingsAt(&'static str),
-    /// A section's dialog over Settings' list (`parts::settings::section_of`), or back to the list
-    /// (None; closes Settings when the dialog was opened straight away).
-    SettingsAt(Option<&'static str>),
     /// Check for new mail (⌘⇧N): every account, now.
     CheckMail,
     /// "Add Cc and Bcc" for the message being written.
@@ -908,6 +909,9 @@ pub enum Event {
     /// The pointer moved onto a row, at this point in the window: the row takes the cursor, as a
     /// key's move would. Only a new point counts, so a row sliding under a still pointer doesn't.
     Hover(Item, [f32; 2]),
+    /// The pointer left the list: the row it put the cursor on shows no fill (the keys' cursor
+    /// stays as it is).
+    Unhover,
     /// Shift-Z: do again what Z took back.
     Redo,
     /// The person is at the list's top: nothing new waits above.
@@ -1061,6 +1065,8 @@ pub enum Req {
     RowsInView { account: String, conversations: Vec<String> },
     /// The Drafts list: one account's, or every account's.
     DraftRows { account: Option<String> },
+    /// First page of a sibling inbox split warmed passively so tab switches swap in 0 ms.
+    WarmSplit { scope: MailScope, tab: &'static str, query: ViewQuery },
     /// A conversation's page read ahead of the cursor (no side effects: a local read).
     Ahead { key: Key },
     /// The HTML body of a message in a page read ahead.
@@ -1076,6 +1082,7 @@ pub enum Req {
     RespondInvitation { key: Key, message: String, uid: String, answer: invite::Partstat },
     AllowImages { sender: String, account: Option<String> },
     ForbidImages { sender: String },
+    SetAutoImages(bool),
     /// Knowing the mail (know.rs): a question asked of it.
     Know(inbox_api::know::Know),
     /// How many conversations in a scope match one of the person's splits and are unread.
@@ -1894,6 +1901,8 @@ pub struct Reader {
     /// Mail already on this computer that's only being formatted waits longer than mail still
     /// to be downloaded: it's coming, so loading lines would only flash.
     hold_local_until: Option<f64>,
+    /// Short hold when opening from the list so the reader mounts atomically once formatted.
+    hold_open_until: Option<f64>,
     /// The message the keys are on (N and P move it): what Enter folds, I details, Q quotes,
     /// Reply answers and ⇧C copies the address of. None until the person moves it.
     at: Option<String>,
@@ -1933,6 +1942,9 @@ pub struct Reader {
     /// The cursor came here from another conversation (not a first open): what isn't ready
     /// shows its quiet loading state at once rather than waiting unseen.
     stepped: bool,
+    /// Whether this reader session is currently open (Reading), cleared on Back to the list so
+    /// opening another conversation from the list is never misclassified as stepping.
+    was_open: bool,
     /// Finding in this conversation (⌘F with the reader's keys): what's typed and which match
     /// is the current one.
     find: Option<ThreadFind>,
@@ -2113,22 +2125,26 @@ struct Ahead {
 
 /// Pages kept read ahead or recently shown (a page and its HTML bodies: going back to one of
 /// the last few reads nothing again; their documents are Html's to keep or not).
-const AHEAD_KEEP: usize = 6;
+const AHEAD_KEEP: usize = 24;
 /// Conversations whose formatted mail is prepared ahead, in the direction of travel. (Their
 /// pages are read for one more, behind.) INBOX_READ_AHEAD overrides it, to measure.
-const HTML_AHEAD: usize = 2;
+const HTML_AHEAD: usize = 4;
 /// Formatted messages prepared ahead per conversation: those it opens unfolded, the newest
 /// first, at most this many (a long unread thread ahead doesn't prepare all of them).
 const HTML_AHEAD_EACH: usize = 4;
+/// Maximum immutable HTML bodies retained in the read-ahead cache across page invalidations.
+const AHEAD_BODIES_MAX: usize = 96;
 
 impl Ahead {
     fn forget(&mut self, key: &Key) {
-        if let Some(i) = self.pages.iter().position(|p| p.key == *key)
-            && let Some(page) = self.pages.remove(i)
-        {
-            for m in &page.messages {
-                self.bodies.remove(&m.header.id);
-            }
+        // Drop the stale page metadata (flags/messages may have changed), but keep immutable
+        // HTML bodies bounded in self.bodies so re-opening after mark-read skips re-decoding.
+        if let Some(i) = self.pages.iter().position(|p| p.key == *key) {
+            self.pages.remove(i);
+        }
+        if self.bodies.len() > AHEAD_BODIES_MAX {
+            let live: std::collections::HashSet<&str> = self.pages.iter().flat_map(|p| p.messages.iter().map(|m| m.header.id.as_str())).collect();
+            self.bodies.retain(|id, _| live.contains(id.as_str()));
         }
     }
     fn page(&self, key: &Key) -> Option<&ReaderPage> {
@@ -2530,10 +2546,6 @@ pub struct Mail {
     route: Route,
     selection: Selection,
     overlay: Overlay,
-    /// Settings' dialog over its list, by section (None: the list), and whether it was opened
-    /// straight away rather than from the list.
-    settings_at: Option<&'static str>,
-    settings_direct: bool,
     notice: Notice,
     reply: Reply,
     expanded: Vec<String>,
@@ -2661,6 +2673,10 @@ pub struct Mail {
     repair_now: RepairNow,
     want_reader: Option<(Key, bool, Option<String>)>,
     reader_busy: bool,
+    /// Writer-worker side-effect for opening a conversation (pinning, eager hydrate, demo read
+    /// mark, open_request), dispatched in parallel so the fast WAL reader never waits on it.
+    want_open: Option<Key>,
+    open_busy: bool,
     hydrate: Vec<(Key, String)>,
     /// Messages the reader shows in full whose text is still on its way: since when, and whether
     /// that has been long enough (`WAIT_SAYS`) for the reader to say it's coming.
@@ -2698,8 +2714,6 @@ pub struct Mail {
     preview_rests_at: Option<f64>,
     /// The default layout collects bundled mail into rows in its inbox (off by default).
     bundles: bool,
-    /// Scenes only: how the demo's accounts are said (`dress_accounts_for_scene`).
-    scene_dress: Vec<(String, String, Option<String>)>,
     finder: Option<Finder>,
     /// Searches the person opened a result from, newest first.
     recent: Vec<String>,
@@ -2772,6 +2786,9 @@ pub struct Mail {
     /// The point the pointer last moved to over a row: a row that slides under a still pointer
     /// doesn't take the cursor.
     hover_at: Option<[f32; 2]>,
+    /// The pointer put the cursor where it is and still rests over the list: its row shows the
+    /// cursor's fill, as the keys' cursor does (one highlight, never two).
+    pointed: bool,
     /// When the keys last stepped to a conversation, and when the window last had a key.
     stepped_at: f64,
     /// The right column's person.
@@ -2795,15 +2812,17 @@ pub struct Mail {
     placed_at: f64,
     /// Steps asked for while the row an undo brings back was on its way.
     land_step: i32,
-    /// Where the cursor was in each split left by Tab.
-    tab_places: HashMap<(String, &'static str), Item>,
     /// Rows an Undo put back here at once, until the engine's list has them again (land).
     put_back: Vec<(Key, Taken)>,
     /// Tab held down: until when the list waits, and whether a tab's list is waiting for it.
     tab_hold: f64,
     tab_due: bool,
-    /// How many times Tab has gone round the end of the tabs (the marker jumps then).
-    tab_wraps: u64,
+    /// Cached first page per (scope, inbox split tab) so split switches swap rows atomically on frame 0.
+    split_cache: HashMap<(MailScope, &'static str), ListPage>,
+    /// Sibling split currently being passively pre-warmed.
+    warm_split_asking: Option<(MailScope, &'static str)>,
+    /// True while processing Event::Hover so pointer sweeps don't hijack self.reader or thrash ahead.
+    hovering: bool,
     /// The list's page on screen (strip.rs).
     page: String,
     /// The drawer lists every account's labels (G L with no account in view).
@@ -2976,8 +2995,6 @@ impl Mail {
             route: Route::default(),
             selection: Selection::Empty,
             overlay: Overlay::None,
-            settings_at: None,
-            settings_direct: false,
             notice: Notice::None,
             reply: Reply::Closed,
             expanded: Vec::new(),
@@ -3039,6 +3056,8 @@ impl Mail {
             repair_now: RepairNow::Done,
             want_reader: None,
             reader_busy: false,
+            want_open: None,
+            open_busy: false,
             hydrate: Vec::new(),
             text_waits: HashMap::new(),
             earlier_wait: None,
@@ -3061,7 +3080,6 @@ impl Mail {
             nav_hidden: false,
             preview_rests_at: None,
             bundles: false,
-            scene_dress: Vec::new(),
             finder: None,
             recent: Vec::new(),
             bulk_when_held: None,
@@ -3107,6 +3125,7 @@ impl Mail {
             redoing: false,
             keys_driving: false,
             hover_at: None,
+            pointed: false,
             stepped_at: f64::NEG_INFINITY,
             who: person::Person::default(),
             browse: browse::Browse::default(),
@@ -3116,11 +3135,12 @@ impl Mail {
             beside: false,
             sent_done: None,
             all_labels: false,
-            tab_places: HashMap::new(),
             put_back: Vec::new(),
             tab_hold: f64::NEG_INFINITY,
             tab_due: false,
-            tab_wraps: 0,
+            split_cache: HashMap::new(),
+            warm_split_asking: None,
+            hovering: false,
             page: String::new(),
             land_step: 0,
             placed_at: f64::NEG_INFINITY,
@@ -3427,11 +3447,7 @@ impl Mail {
 
     /// The mailbox in view as the engine names it.
     fn scope_id(&self) -> String {
-        match &self.route.scope {
-            MailScope::Inboxes => "@inboxes".to_owned(),
-            MailScope::Starred => "@starred".to_owned(),
-            MailScope::Mailbox(id) => id.as_str().to_owned(),
-        }
+        self.route.scope.mailbox_id().to_owned()
     }
 
     /// When the date bubble is next to go (for the app's wake).
@@ -3573,11 +3589,7 @@ impl Mail {
 
     /// The engine's name for the mailbox in view.
     fn scope_string(&self) -> String {
-        match &self.route.scope {
-            MailScope::Inboxes => "@inboxes".to_owned(),
-            MailScope::Starred => "@starred".to_owned(),
-            MailScope::Mailbox(id) => id.as_str().to_owned(),
-        }
+        self.route.scope.mailbox_id().to_owned()
     }
 
     /// Where search looks: the mailbox in view, or everywhere but Spam and Trash.
@@ -4047,24 +4059,6 @@ impl Mail {
     pub fn directory(&self) -> &Dir {
         &self.dir
     }
-    /// Scenes only: the demo's accounts said as a person's own (kind, made-up address, IMAP
-    /// server), so Settings' account rows can be looked at; the mail stays the demo's.
-    /// Kept through the directory's refreshes (each would put the demo's back).
-    pub(crate) fn dress_accounts_for_scene(&mut self, dress: &[(&str, &str, Option<&str>)]) {
-        self.scene_dress = dress.iter().map(|(k, a, s)| ((*k).to_owned(), (*a).to_owned(), s.map(str::to_owned))).collect();
-        self.dress_dir();
-    }
-    fn dress_dir(&mut self) {
-        if self.scene_dress.is_empty() {
-            return;
-        }
-        for (a, (kind, address, server)) in self.dir.accounts.iter_mut().zip(&self.scene_dress) {
-            a.info.kind.clone_from(kind);
-            a.info.address = Some(address.clone());
-            a.server.clone_from(server);
-        }
-        self.revs.dir += 1;
-    }
     /// The last directory read failed.
     pub fn set_repair_now(&mut self, now: RepairNow) {
         if self.repair_now != now {
@@ -4105,15 +4099,6 @@ impl Mail {
     pub fn overlay(&self) -> &Overlay {
         &self.overlay
     }
-    /// Settings' dialog over its list (a section, `parts::settings::section_of`); None: the list.
-    pub fn settings_at(&self) -> Option<&'static str> {
-        self.settings_at
-    }
-    /// That dialog was opened straight away (⌘K, G ;): it shows without the list, and Escape
-    /// closes Settings.
-    pub fn settings_direct(&self) -> bool {
-        self.settings_direct
-    }
     pub fn notice(&self) -> &Notice {
         &self.notice
     }
@@ -4135,6 +4120,8 @@ impl Mail {
             && !self.dir_busy
             && self.want_reader.is_none()
             && !self.reader_busy
+            && self.want_open.is_none()
+            && !self.open_busy
             && self.acts.is_empty()
             && !self.act_busy
             && self.undos.is_empty()
@@ -4826,6 +4813,7 @@ impl Mail {
                 .flat_map(|b| match b.kind {
                     quote::Kind::Text => b.text.split("\n\n").map(str::to_owned).collect::<Vec<_>>(),
                     quote::Kind::Item => vec![b.text.split_once('\u{0}').map_or(b.text.clone(), |(_, w)| w.to_owned())],
+                    quote::Kind::DriveFile => vec![b.text.split('\u{0}').next().unwrap_or(&b.text).to_owned()],
                     _ => vec![b.text.clone()],
                 })
                 .collect()
@@ -4969,7 +4957,7 @@ impl Mail {
         let pages = self.reader.page.iter().chain(self.ahead.pages.iter());
         for p in pages {
             if let Some(m) = p.messages.iter().find(|m| m.header.id == id) {
-                if m.from_me || self.is_plain(id) || self.person_mail(&p.messages, m) {
+                if m.from_me || self.is_plain(id) {
                     return false;
                 }
                 let category = self.summary(&p.key).map(|s| s.facts.category.as_str()).unwrap_or("");
@@ -4977,13 +4965,6 @@ impl Mail {
             }
         }
         false
-    }
-
-    /// Whether message `id` in the reader or a page read ahead is a person's own words
-    /// (`person_mail`): its formatted body's unstyled text takes the primary text colour.
-    pub fn is_person(&self, id: &str) -> bool {
-        let mut pages = self.reader.page.iter().chain(self.ahead.pages.iter());
-        pages.find_map(|p| p.messages.iter().find(|m| m.header.id == id).map(|m| !self.is_plain(id) && self.person_mail(&p.messages, m))).unwrap_or(false)
     }
 
     /// The address message `id` in the reader came from, lower case.
@@ -5051,17 +5032,6 @@ impl Mail {
         let reach = self.dir.reach(account) == dir::Reach::Ok;
         let path = self.dir.account(account).map(|a| a.prefetch.path);
         reach && !matches!(path, Some(inbox_api::NetworkPath::Metered | inbox_api::NetworkPath::Constrained | inbox_api::NetworkPath::Offline))
-    }
-
-    /// Whether background read-ahead (including remote image prefetch around the cursor) is allowed
-    /// for `account`: demo accounts or reachable unmetered/unconstrained accounts.
-    pub fn is_unmetered(&self, account: &str) -> bool {
-        self.is_demo(account) || self.fetch_ahead(account)
-    }
-
-    /// Whether the person is actively stepping through conversations via held J/K keys.
-    pub fn is_stepping_keys(&self) -> bool {
-        self.stepping || self.reader.held_open
     }
 
     /// At launch, before the first list: the conversation the person left (open, or under the
@@ -5136,6 +5106,11 @@ impl Mail {
     pub fn reader_holding_local(&self) -> bool {
         self.reader.hold_local_until.is_some()
     }
+    /// Short hold while an open from the list waits for its local page + formatting so it mounts
+    /// atomically without flashing a placeholder header or blank body.
+    pub fn reader_holding_open(&self) -> bool {
+        self.reader.hold_open_until.is_some()
+    }
     /// Whether a message is new to the person: unread now, or when this conversation opened.
     pub fn was_unread(&self, m: &ReaderMessage) -> bool {
         m.header.unread || self.reader.was_unread.contains(&m.header.id)
@@ -5147,65 +5122,18 @@ impl Mail {
     pub fn run_shown(&self, first: &str) -> bool {
         self.runs.iter().any(|x| x == first)
     }
-    /// Who sent message `m`, as `machine` weighs a person's mail against a program's.
-    pub fn sent<'a>(&self, m: &'a ReaderMessage) -> machine::Sent<'a> {
-        machine::Sent {
-            me: m.from_me || m.header.from.address.as_deref().is_some_and(|a| self.own_account(a).is_some()),
-            address: m.header.from.address.as_deref(),
-            name: &m.header.from.name,
-            automated: m.header.automated,
-            unsubscribe: m.header.unsubscribe.is_some(),
-        }
-    }
-    /// How the open conversation reads (`machine::reading`): as turns (parts/thread/turns.rs)
-    /// when Settings › Conversations is Turns and it has two messages or more besides drafts, and
-    /// the person wrote in it or everyone else in it writes as a person (support desks too);
-    /// campaigns, notifications and single messages as they always have. Debug builds (or
-    /// INBOX_DEBUG_READER) log the signal that decided it, once per conversation and verdict.
-    pub fn reading(&self) -> machine::Reading {
-        use std::hash::{Hash, Hasher};
-        let Some(page) = self.reader.page.as_ref() else { return machine::Reading::Single };
-        let turns = self.settings.reader == inbox_core::settings::ReaderStyle::Turns;
-        let category = self.summary(&page.key).map(|s| s.facts.category.as_str()).unwrap_or("");
-        // Weighed once per conversation as it stands (its messages, drafts, filing and the
-        // setting): the reader asks many times a frame.
-        let mut h = std::hash::DefaultHasher::new();
-        (&page.key, turns, category).hash(&mut h);
-        for m in &page.messages {
-            (&m.header.id, crate::parts::thread::is_draft(self, m)).hash(&mut h);
-        }
-        let sig = h.finish();
-        thread_local! {
-            static LAST: std::cell::Cell<Option<(u64, machine::Reading)>> = const { std::cell::Cell::new(None) };
-            static LOGS: bool = cfg!(debug_assertions) || std::env::var_os("INBOX_DEBUG_READER").is_some();
-        }
-        if let Some((s, verdict)) = LAST.get()
-            && s == sig
-        {
-            return verdict;
-        }
-        let (verdict, why) = if !turns {
-            (machine::Reading::Setting, "Settings › Conversations is Classic".to_owned())
-        } else {
-            let sent: Vec<machine::Sent> = page.messages.iter().filter(|m| !crate::parts::thread::is_draft(self, m)).map(|m| self.sent(m)).collect();
-            machine::reading(category, &sent)
-        };
-        LAST.set(Some((sig, verdict)));
-        if LOGS.with(|on| *on) {
-            eprintln!("inbox: reader: {} reads {}: {why}", key_str(&page.key), if verdict.turns() { "as turns" } else { "as it came" });
-        }
-        verdict
-    }
-    /// Whether the open conversation reads as turns (`reading`).
+    /// Whether the open conversation reads as turns (parts/thread/turns.rs): Settings ›
+    /// Conversations is Turns, it has two messages or more besides drafts, and every one is from a
+    /// person (no list, bulk or automated mail, nothing filed as a program's). Campaigns,
+    /// newsletters, notifications and single messages read as they always have.
     pub fn turns(&self) -> bool {
-        self.reading().turns()
-    }
-    /// A person's own words, not a program's, in a conversation on `page`: a support desk's, or
-    /// a person's in a conversation the person wrote in. The reader sets them as a person's
-    /// (never machine mail's smaller type), whatever the headers' verdict.
-    pub fn person_mail(&self, page: &[ReaderMessage], m: &ReaderMessage) -> bool {
-        let s = self.sent(m);
-        !s.me && (machine::desk(&s) || (machine::program(&s).is_none() && page.iter().any(|x| self.sent(x).me)))
+        if self.settings.reader != inbox_core::settings::ReaderStyle::Turns {
+            return false;
+        }
+        let Some(page) = self.reader.page.as_ref() else { return false };
+        let category = self.summary(&page.key).map(|s| s.facts.category.clone()).unwrap_or_default();
+        let msgs: Vec<&ReaderMessage> = page.messages.iter().filter(|m| !crate::parts::thread::is_draft(self, m)).collect();
+        msgs.len() >= 2 && msgs.iter().all(|m| m.header.automated.is_none() && !machine::automated(&category, m.header.from.address.as_deref()))
     }
     /// Turns: whether a message shows as it came (O, "Show original").
     pub fn turn_original(&self, id: &str) -> bool {
@@ -5347,6 +5275,8 @@ impl Mail {
             || self.route.stack.is_some()
             || (self.route.all && !self.plain())
             || (self.plain() && matches!(self.selection, Selection::Reading { .. }))
+            // The keys' cursor shown in the list: Escape puts its fill away (back).
+            || (self.cursor_shown() && self.list_shown())
             || (self.shelved()
                 && match self.cursor() {
                     Some(Item::Thread(t)) => self.bundle_of(&t).is_some(),
@@ -5522,6 +5452,11 @@ impl Mail {
         self.hover_at
     }
 
+    /// The rows in sight, as the list last reported them.
+    pub fn visible(&self) -> Range<usize> {
+        self.visible.clone()
+    }
+
     pub fn set_visible(&mut self, range: Range<usize>) {
         // A jump of more than two screens at once (the scroll bar dragged, a fling, End): the
         // date bubble shows while it goes on, and a second after.
@@ -5529,12 +5464,16 @@ impl Mail {
         if self.list.total() > 200 && range.start.abs_diff(self.visible.start) > screens {
             self.bubble_until = self.last_now + 1.0;
         }
+        let moved = self.visible != range;
         self.visible = range;
         if self.list.has_unpublished() && self.list.published_end() < self.visible.end + PUBLISH_AHEAD {
             self.evict_and_publish();
         }
         if self.missing().is_some() {
             self.want_more = true;
+        }
+        if moved && self.open_key().is_none() {
+            self.plan_ahead();
         }
     }
 
@@ -5617,6 +5556,7 @@ impl Mail {
     pub fn engine_ready(&mut self) {
         self.ready = true;
         self.want_dir = true;
+        self.unsub_asks.push(Req::SetAutoImages(self.settings.auto_images));
         self.start_load(LoadKind::Replace);
     }
 
@@ -5701,7 +5641,8 @@ impl Mail {
                 self.start_load(LoadKind::Buffer);
             }
         }
-        if self.list_busy.is_none() {
+        let replace_ready = matches!(self.load, Some(Load { kind: LoadKind::Replace, round }) if self.list_busy != Some(round));
+        if self.list_busy.is_none() || replace_ready {
             if let Some(load) = self.load {
                 let (after, at, limit) = match &self.incoming {
                     Some(inc) => (inc.next.clone().or_else(|| Some(inc.cursor_at(inc.end()))), Some(inc.revision), PAGE),
@@ -5713,8 +5654,8 @@ impl Mail {
                         (Some(format!("date:{day}")), None, self.refresh_target(None).saturating_sub(self.visible.start).clamp(FIRST_PAGE, PAGE))
                     }
                     None if load.kind == LoadKind::Buffer && self.refresh_start() > 0 => {
-                        let rev = self.latest.max(self.list.revision);
-                        (Some(format!("page:{rev}:{}:{}", self.list.epoch, self.list.engine_index(self.refresh_start()))), None, self.refresh_target(None).saturating_sub(self.refresh_start()).clamp(FIRST_PAGE, PAGE))
+                        let start_idx = self.list.engine_index(self.refresh_start());
+                        (Some(format!("offset:{start_idx}")), None, PAGE)
                     }
                     None => (None, None, if load.kind == LoadKind::Buffer { self.refresh_target(None).clamp(FIRST_PAGE, PAGE) } else { FIRST_PAGE }),
                 };
@@ -5729,25 +5670,32 @@ impl Mail {
                 }
             }
         }
-        // Opening the demo's mail marks it read against the list's revision, so it waits for a
-        // list as fresh as the engine's; a real account's open marks nothing and goes at once.
+        // Fast WAL reader path: always runs on the independent reader thread with bodies bundled
+        // in one round-trip, never blocked behind list reloads or writer-worker sync/writes.
         let list_settled = self.load.is_none() && self.list_busy.is_none();
         if !self.reader_busy
-            && let Some((key, open, after)) = self.want_reader.clone()
-            && (!open || list_settled || !self.marks_on_open(&key))
+            && let Some((key, _open, after)) = self.want_reader.clone()
         {
             self.want_reader = None;
             self.reader_busy = true;
             // A windowed conversation reads again from its window, never all of it.
-            let tail = !open && after.is_none() && self.reader.tail && self.reader.key.as_ref() == Some(&key);
+            let tail = after.is_none() && self.reader.tail && self.reader.key.as_ref() == Some(&key);
             let after = after.or_else(|| self.reader.window_start.clone().filter(|_| !tail && self.reader.windowed && self.reader.key.as_ref() == Some(&key)));
-            out.push(if open {
-                Req::Open { key, query: self.query(None, None, FIRST_PAGE), revision: self.list.revision }
-            } else if tail {
+            out.push(if tail {
                 Req::Tail { key }
             } else {
                 Req::Reader { key, after }
             });
+        }
+        // Writer-worker side-effect for opening (Google pin/eager hydrate, open_request, demo
+        // read-mark) runs in parallel without blocking the reader's first frame.
+        if !self.open_busy
+            && let Some(key) = self.want_open.clone()
+            && (list_settled || !self.marks_on_open(&key))
+        {
+            self.want_open = None;
+            self.open_busy = true;
+            out.push(Req::Open { key, query: self.query(None, None, FIRST_PAGE), revision: self.list.revision });
         }
         if let Some((key, before)) = self.reader.want_earlier.take() {
             out.push(Req::Earlier { key, before, refresh: false });
@@ -5810,8 +5758,36 @@ impl Mail {
                 }
             }
         }
-        // Reading ahead waits for the reader's own requests: one page and two bodies at a time.
-        if !self.reader_busy && self.want_reader.is_none() && self.reader.want_body.is_empty() && self.reader.asking_body.is_empty() {
+        // Passively warm sibling inbox splits' first pages (routed to inbox-queries-bg) so
+        // clicking or Tabbing to any split swaps rows synchronously on Frame 0.
+        if self.splits_here()
+            && self.ready()
+            && self.load.is_none()
+            && self.list_busy.is_none()
+            && self.warm_split_asking.is_none()
+            && !self.in_drafts()
+            && !self.in_scheduled()
+            && self.route.stack.is_none()
+            && !self.route.more
+        {
+            let scope = self.route.scope.clone();
+            if let Some(tab) = self
+                .list
+                .sections
+                .iter()
+                .filter(|s| s.count.total > 0)
+                .map(|s| s.id)
+                .find(|&id| Some(id) != self.list.active_tab && !self.split_cache.contains_key(&(scope.clone(), id)))
+            {
+                let mut q = self.query(None, None, FIRST_PAGE);
+                q.route.tab = Some(tab);
+                q.passive = true;
+                self.warm_split_asking = Some((scope.clone(), tab));
+                out.push(Req::WarmSplit { scope, tab, query: q });
+            }
+        }
+        // Reading ahead waits for the reader's own requests and any tab/place navigation: one page and two bodies at a time.
+        if !self.reader_busy && self.want_reader.is_none() && self.reader.want_body.is_empty() && self.reader.asking_body.is_empty() && !matches!(self.load, Some(Load { kind: LoadKind::Replace, .. })) {
             if self.ahead.asking.is_none()
                 && let Some(key) = self.launch_read.clone().filter(|k| self.ahead.page(k).is_none() && self.reader.key.as_ref() != Some(k)).or_else(|| self.ahead.order.iter().find(|k| self.ahead.page(k).is_none() && self.reader.key.as_ref() != Some(*k)).cloned())
             {
@@ -5924,6 +5900,15 @@ impl Mail {
                 if turns {
                     peeks.extend(crate::parts::thread::turns::photos(m).into_iter().filter(|a| a.cached || (photos && a.downloadable && a.size <= files::PHOTO_MAX)).map(|a| (m.header.id.clone(), a.id.clone())));
                 }
+                if (turns || self.shows_in_full(page, n)) && m.header.text.as_deref().is_some_and(quote::has_image_placeholder) {
+                    peeks.extend(
+                        m.header
+                            .attachments
+                            .iter()
+                            .filter(|a| a.mime.starts_with("image/") && (a.cached || ((photos || (online && self.fetch_ahead(&page.key.account))) && a.downloadable && a.size <= files::PHOTO_MAX)))
+                            .map(|a| (m.header.id.clone(), a.id.clone())),
+                    );
+                }
             }
             let key = page.key.clone();
             for (m, a) in peeks {
@@ -5979,14 +5964,18 @@ impl Mail {
                 self.dir_busy = false;
                 self.want_dir = true;
             }
-            Req::View { query, .. } => {
-                self.list_busy = None;
+            Req::View { round, query } => {
+                if self.list_busy == Some(round) {
+                    self.list_busy = None;
+                }
                 if query.after.is_some() && self.load.is_none() {
                     self.want_more = true;
                 }
             }
-            Req::Changes { .. } => {
-                self.list_busy = None;
+            Req::Changes { round, .. } => {
+                if self.list_busy == Some(round) {
+                    self.list_busy = None;
+                }
                 self.schedule_reload();
             }
             Req::Probe { .. } => {
@@ -6014,8 +6003,8 @@ impl Mail {
             }
             Req::FindIn { .. } => {}
             Req::Open { key, .. } => {
-                self.reader_busy = false;
-                self.want_reader.get_or_insert((key, true, None));
+                self.open_busy = false;
+                self.want_open.get_or_insert(key);
             }
             Req::Hydrate { key, message } => {
                 self.hydrating.retain(|(k, m)| !(*k == key && *m == message));
@@ -6052,7 +6041,8 @@ impl Mail {
             Req::Attachment(a) => self.files.unsent(a),
             Req::CancelAttachment(_) => {}
             Req::Files(a) => self.browse_unsent(a),
-            r @ (Req::Unsubscribe { .. } | Req::AllowImages { .. } | Req::ForbidImages { .. } | Req::Invitation { .. } | Req::RespondInvitation { .. } | Req::SenderGroups | Req::SenderChoice { .. } | Req::ScreenedSenders | Req::Screener { .. }) => self.unsub_asks.push(r),
+            r @ (Req::Unsubscribe { .. } | Req::AllowImages { .. } | Req::ForbidImages { .. } | Req::SetAutoImages(_) | Req::Invitation { .. } | Req::RespondInvitation { .. } | Req::SenderGroups | Req::SenderChoice { .. } | Req::ScreenedSenders | Req::Screener { .. }) => self.unsub_asks.push(r),
+            Req::WarmSplit { .. } => self.warm_split_asking = None,
             Req::Ahead { .. } => self.ahead.asking = None,
             Req::AheadBody { key, message } => {
                 self.ahead.asking_body.retain(|(k, m)| !(*k == key && *m == message));
@@ -6301,6 +6291,8 @@ impl Mail {
         self.latest = 0;
         self.act_rev = 0;
         self.months = None;
+        self.split_cache.clear();
+        self.warm_split_asking = None;
         self.list.revision = self.list.revision.min(1);
         for e in &mut self.local {
             e.revision = 0;
@@ -6375,6 +6367,8 @@ impl Mail {
             (_, Some((_, keys))) => !keys.is_empty() && keys.iter().all(|k| k.account == account),
             _ => its(&u.selection),
         };
+        self.split_cache.clear();
+        self.warm_split_asking = None;
         self.history.retain(|u| !of(u));
         self.redone.retain(|u| !of(u));
         if matches!(&self.selection, Selection::Reading { .. }) && its(&self.selection) {
@@ -6473,7 +6467,6 @@ impl Mail {
                             _ => None,
                         };
                         self.dir.replace(page);
-                        self.dress_dir();
                         self.revs.dir += 1;
                         // from:me and to:me in search are the person's own addresses (find.rs).
                         find::set_me(self.dir.accounts.iter().flat_map(|a| a.info.address.iter().cloned().chain(a.identities.iter().map(|i| i.address.clone()))).collect());
@@ -6649,7 +6642,9 @@ impl Mail {
                         self.bulk_if_held(now, &mut fx);
                     }
                     Err(Fault::Stale) => {
-                        self.buffer_from_top = true;
+                        if query.after.as_deref().is_some_and(|a| a.starts_with("offset:")) {
+                            self.buffer_from_top = true;
+                        }
                         self.start_load(LoadKind::Buffer);
                     }
                     Err(Fault::Full) => {
@@ -6665,7 +6660,7 @@ impl Mail {
             Req::Earlier { key, refresh: false, .. } => self.answer_earlier(key, result),
             Req::Earlier { key, before, refresh: true } => self.answer_refreshed(key, before, result),
             Req::FindIn { key, text } => self.answer_find(key, text, result),
-            Req::Open { key, .. } => self.answer_reader(key, true, false, result, &mut fx),
+            Req::Open { key, .. } => self.answer_open(key, result, &mut fx),
             Req::Hydrate { key, message } => {
                 self.hydrating.retain(|(k, m)| !(*k == key && *m == message));
                 // The attachment browser lists the files that came with it (browse.rs).
@@ -6957,12 +6952,27 @@ impl Mail {
                 self.screen_refresh();
             }
             // The engine's list changed: the reader's page says who's allowed when read again.
+            Req::SetAutoImages(_) => {}
             Req::AllowImages { .. } | Req::ForbidImages { .. } => {
                 if let Err(f) = result {
                     self.show_notice(NoticeKind::Failed, format!("Couldn't change which senders' images show. {}", dir::sentence(f)), None, UndoRef::None, now, &mut fx);
                 }
                 if let Some(key) = self.reader.key.clone() {
                     self.want_reader.get_or_insert((key, false, None));
+                }
+            }
+            Req::WarmSplit { scope, tab, .. } => {
+                if self.warm_split_asking.as_ref() == Some(&(scope.clone(), tab)) {
+                    self.warm_split_asking = None;
+                }
+                if let Ok(Answer::View(mut page)) = result
+                    && page.active_tab == Some(tab)
+                {
+                    mark_sent_files(&mut page.rows, &self.sent_files);
+                    if self.split_cache.len() >= 12 && !self.split_cache.contains_key(&(scope.clone(), tab)) {
+                        self.split_cache.retain(|(s, _), _| *s == self.route.scope);
+                    }
+                    self.split_cache.insert((scope, tab), page);
                 }
             }
             Req::Ahead { key } => {
@@ -7179,6 +7189,45 @@ impl Mail {
             Req::SplitCount { id, scope, .. } => self.split_counted(id, scope, result),
         }
         fx
+    }
+
+    fn answer_open(&mut self, key: Key, result: Result<Answer, Fault>, fx: &mut Effects) {
+        self.open_busy = false;
+        match result {
+            Ok(Answer::Opened { reader: page, .. }) => {
+                if self.reader.key.as_ref() != Some(&page.key) {
+                    return;
+                }
+                // If the fast WAL ReaderWithBodies already landed this conversation with at least
+                // as fresh a revision and no newly-loaded message content, skip re-landing it so
+                // we never trigger a redundant Req::Body round-trip or re-render.
+                if let Some(shown) = self.reader.page.as_ref()
+                    && shown.key == page.key
+                    && shown.messages.len() == page.messages.len()
+                    && shown.messages.iter().zip(page.messages.iter()).all(|(a, b)| a.header.id == b.header.id && a.content == b.content)
+                {
+                    if self.reader.focus.is_none() && page.focus.is_some() {
+                        self.reader.focus = page.focus;
+                    }
+                    return;
+                }
+                self.accept_reader(page, false, fx);
+            }
+            Err(Fault::Stale) => {
+                self.want_open.get_or_insert(key);
+                if self.load.is_none() {
+                    self.start_load(LoadKind::Buffer);
+                }
+            }
+            Err(Fault::Full) => {
+                self.want_open.get_or_insert(key);
+            }
+            Err(f) if self.reader.key.as_ref() == Some(&key) && self.reader.page.is_none() && !self.reader_busy && self.want_reader.is_none() => {
+                self.reader.failed = Some(f);
+                self.revs.reader += 1;
+            }
+            _ => {}
+        }
     }
 
     fn answer_reader(&mut self, key: Key, open: bool, continues: bool, result: Result<Answer, Fault>, fx: &mut Effects) {
@@ -7754,21 +7803,28 @@ impl Mail {
         // A new place has nothing to do with where a move left the person.
         if matches!(kind, LoadKind::Replace) {
             self.move_anchor = None;
+            self.reload_due = None;
         }
         self.load = Some(Load { kind, round: self.round });
     }
 
     /// How many rows a refresh reloads before it replaces the list on screen.
     fn refresh_target(&self, total: Option<usize>) -> usize {
-        // What's in view and its read-ahead, not every row held (the engine's ask: a reload was
-        // up to 600 rows from the top for every change during a sync).
-        let want = (self.visible.end + AHEAD).max(FIRST_PAGE);
+        // What's in view and its read-ahead; when scrolled, keep within one PAGE of refresh_start()
+        // so refreshes complete in a single round-trip even under continuous background writes.
+        let want = if self.refresh_start() > 0 {
+            let start = self.refresh_start();
+            (self.visible.end + 48).max(start + FIRST_PAGE).min(start + PAGE)
+        } else {
+            (self.visible.end + AHEAD).max(FIRST_PAGE)
+        };
         total.map_or(want, |t| want.min(t))
     }
 
-    /// Where a refresh starts: the view's read-ahead above it.
+    /// Where a refresh starts: just above the viewport when scrolled so one PAGE covers the
+    /// viewport plus read-ahead below.
     fn refresh_start(&self) -> usize {
-        if self.buffer_from_top { 0 } else { self.visible.start.saturating_sub(AHEAD).min(self.list.total()) }
+        if self.buffer_from_top { 0 } else { self.visible.start.saturating_sub(16).min(self.list.total()) }
     }
 
     /// When the list is next read again for a change (reloads during a sync come at most every
@@ -7810,9 +7866,23 @@ impl Mail {
                 self.moved_from = Some(page.first_ordinal);
                 page.first_ordinal
             }
+            Some(a) if a.starts_with("offset:") => page.first_ordinal,
             a => a.and_then(|a| a.rsplit(':').next()).and_then(|n| n.parse::<usize>().ok()).unwrap_or(0),
         };
         let first = query.after.is_none() || (self.incoming.is_none() && matches!(self.load, Some(Load { kind: LoadKind::Buffer, .. })));
+        if query.after.is_none()
+            && at == 0
+            && self.splits_here()
+            && self.route.stack.is_none()
+            && !self.route.more
+            && let Some(tab) = page.active_tab
+        {
+            let key = (self.route.scope.clone(), tab);
+            if self.split_cache.len() >= 12 && !self.split_cache.contains_key(&key) {
+                self.split_cache.retain(|(s, _), _| *s == self.route.scope);
+            }
+            self.split_cache.insert(key, page.clone());
+        }
         match self.load {
             Some(Load { kind: LoadKind::Replace, .. }) if first => {
                 self.clock = page.clock;
@@ -7914,7 +7984,7 @@ impl Mail {
         }
         // An open still waiting to go again (the engine said Stale) has no read in any list
         // yet: its row stays read on this one.
-        if let Some((waiting, true, _)) = &self.want_reader
+        if let Some(waiting) = &self.want_open
             && let Some((_, at)) = self.open_reads.iter_mut().find(|(k, _)| *k == *waiting)
         {
             *at = revision;
@@ -8087,6 +8157,9 @@ impl Mail {
             // The cursor's row went (elsewhere): the cursor stays where it was in the list.
             let next = self.items_from(old_at.unwrap_or(0));
             self.set_selection(next.map_or(Selection::Empty, Selection::Cursor));
+        }
+        if self.open_key().is_none() {
+            self.plan_ahead();
         }
     }
 
@@ -8314,10 +8387,16 @@ impl Mail {
     }
 
     fn bodies_needed(&self, page: &ReaderPage) -> Vec<String> {
-        // Turns: the messages shown as they came are drawn as the reader draws a message.
-        let turns = self.turns();
+        let turns_mode = self.settings.reader == inbox_core::settings::ReaderStyle::Turns && page.messages.len() >= 2;
         (0..page.messages.len())
-            .filter(|&i| self.shows_in_full(page, i) || (turns && crate::parts::thread::turns::as_came(self, &page.messages[i])))
+            .filter(|&i| {
+                self.shows_in_full(page, i)
+                    || (turns_mode && {
+                        let m = &page.messages[i];
+                        m.header.attachments.iter().any(|a| a.inline && a.mime.starts_with("image/"))
+                            || m.header.text.as_deref().is_some_and(quote::has_image_placeholder)
+                    })
+            })
             .map(|i| &page.messages[i])
             .filter(|m| self.html_pending(m))
             .map(|m| m.header.id.clone())
@@ -8343,14 +8422,9 @@ impl Mail {
         self.reader.page = Some(page);
         self.reader.failed = None;
         self.revs.reader += 1;
-        // A long conversation opens on the message the engine reads first; a short one at its
-        // title, where that message is in view anyway.
-        // A conversation with new messages after ones already read opens on the first new one
-        // ("New" above its heading) once two or more read ones come before it.
-        let first_new = self.first_new().filter(|&i| i >= FIRST_NEW_AFTER);
         // Where it opens: where it came from asks (a notification: the newest; search: the
-        // message that matches), else where the person last read it this session, else the
-        // first new message, else the one read first.
+        // message that matches), else where the person last read it this session, else on its
+        // first new message, else its newest (`opens_on`).
         let arrive = self.reader.arrive.clone().and_then(|a| self.reader.page.as_ref().and_then(|p| self.arrival_target(p, &a)));
         let place = self.reader.key.as_ref().and_then(|k| self.places.get(&key_str(k)).copied());
         // A reply sent here: the page settles on it once it's in.
@@ -8375,17 +8449,10 @@ impl Mail {
             fx.push(if at == Some(0) { Effect::ScrollReader(0.0) } else { Effect::RevealMessage(id) });
         } else if first && let Some(y) = place {
             fx.push(Effect::ScrollReader(y));
-        } else if first
-            && let Some(page) = &self.reader.page
-            && let Some(i) = first_new
-        {
-            fx.push(Effect::RevealMessage(page.messages[i].header.id.clone()));
-        } else if first
-            && let Some(page) = &self.reader.page
-            && let Some(focus) = &self.reader.focus
-            && page.messages.iter().position(|m| m.header.id == *focus).is_some_and(|i| i >= REVEAL_AFTER)
-        {
-            fx.push(Effect::RevealMessage(focus.clone()));
+        } else if first {
+            // At its top where it opens there: the reader keeps its offset from one conversation
+            // to the next (J and K), so a short one would open part way down otherwise.
+            fx.push(self.opens_on().map_or(Effect::ScrollReader(0.0), Effect::RevealMessage));
         }
         if let Some(id) = kept {
             // Room below for the page to scroll into, so what was being read can stay put.
@@ -8456,6 +8523,36 @@ impl Mail {
         let page = self.reader.page.as_ref()?;
         let at = self.reader.at.as_deref()?;
         (page.messages.last().map(|m| m.header.id.as_str()) != Some(at) && page.messages.iter().any(|m| m.header.id == at)).then(|| at.to_owned())
+    }
+
+    /// The message a conversation opens on when nothing else asks for one: its first new message,
+    /// else its newest, its header just under the band with the end of the one before it above
+    /// (`thread::FOCUS_AT`). None for one at its first message, which opens at its title, and for
+    /// a conversation of one message. Ryan (2026-12-03, a six-message conversation that opened on
+    /// its first): "it should bring me to the bottom, right here, rather than the top." It used
+    /// to open on the engine's focus only with six or more messages before it, and on the first
+    /// new one only after two read ones.
+    fn opens_on(&self) -> Option<String> {
+        let page = self.reader.page.as_ref().filter(|p| Some(&p.key) == self.open_key())?;
+        let n = page.messages.len();
+        let i = page.messages.iter().position(|m| self.was_unread(m)).unwrap_or(n.saturating_sub(1));
+        (n > 1 && i > 0).then(|| page.messages[i].header.id.clone())
+    }
+
+    /// Where the open conversation's page goes the first frame it's on screen, when nothing it
+    /// came from asked for a place: where the person left it this session, else its first new or
+    /// newest message (`opens_on`), else its top (the reader keeps its offset from the last
+    /// conversation). Its page is often here before it opens (read ahead under the cursor), when
+    /// there's no reader to place: so the app asks this as the reader first draws it
+    /// (App::place_reader), not only as the page lands. None while its page isn't here: it's placed
+    /// as it lands (`land_reader`).
+    pub fn opening(&self) -> Option<Opening> {
+        let key = self.open_key()?;
+        if let Some(y) = self.places.get(&key_str(key)) {
+            return Some(Opening::At(*y));
+        }
+        self.reader.page.as_ref().filter(|p| p.key == *key)?;
+        Some(self.opens_on().map_or(Opening::At(0.0), Opening::Message))
     }
 
     /// The first message new to the person after one they've read: where "New" sits.
@@ -8558,27 +8655,50 @@ impl Mail {
         if std::env::var_os("INBOX_READ_AHEAD_OFF").is_some() {
             return;
         }
-        let items = self.cursor_items();
-        let cursor_key = match self.cursor() {
-            Some(Item::Thread(k)) => Some(k),
-            _ => None,
-        };
-        let Some(at) = self.reader.key.as_ref().or(cursor_key.as_ref()).and_then(|k| items.iter().position(|i| matches!(i, Item::Thread(t) if t == k))) else {
-            self.ahead.order.clear();
-            return;
-        };
-        let t = self.travel as i64;
-        let n = std::env::var("INBOX_READ_AHEAD").ok().and_then(|v| v.parse::<i64>().ok()).unwrap_or(HTML_AHEAD as i64);
+        let n = std::env::var("INBOX_READ_AHEAD").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(HTML_AHEAD);
         let mut order = Vec::new();
-        for step in (1..=n).map(|k| k * t).chain([-t]) {
-            let j = at as i64 + step;
-            if j >= 0
-                && let Some(Item::Thread(k)) = items.get(j as usize)
-            {
-                order.push(k.clone());
+        if self.open_key().is_none() && self.finder.is_none() {
+            // While browsing the list (full-width layout), pre-warm the cursor row and the top
+            // visible rows so clicking an inbox conversation opens in 0 ms with zero flicker.
+            let page_n = n.max(16);
+            if let Some(Item::Thread(k)) = self.cursor() {
+                order.push(k);
             }
+            let start = self.visible.start.max(self.list.lo());
+            let end = if self.visible.end > start {
+                self.visible.end.min(self.list.end())
+            } else {
+                (start + 16).min(self.list.end())
+            };
+            for i in start..end {
+                if order.len() >= page_n {
+                    break;
+                }
+                if let Some(Row::Thread(t) | Row::Member { row: t, .. }) = self.list.row(i)
+                    && !order.contains(&t.key)
+                {
+                    order.push(t.key.clone());
+                }
+            }
+            self.ahead.order = order;
+        } else {
+            let items = self.cursor_items();
+            let Some(at) = self.reader.key.as_ref().and_then(|k| items.iter().position(|i| matches!(i, Item::Thread(t) if t == k))) else {
+                self.ahead.order.clear();
+                return;
+            };
+            let t = self.travel as i64;
+            let n_i = n as i64;
+            for step in (1..=n_i).map(|k| k * t).chain([-t]) {
+                let j = at as i64 + step;
+                if j >= 0
+                    && let Some(Item::Thread(k)) = items.get(j as usize)
+                {
+                    order.push(k.clone());
+                }
+            }
+            self.ahead.order = order;
         }
-        self.ahead.order = order;
         // The next conversation's page may already be here (read when it was further ahead):
         // its text is downloaded now that it's next, where the network allows.
         if let Some(k) = self.ahead.order.first().cloned()
@@ -8595,21 +8715,47 @@ impl Mail {
         }
     }
 
+    pub(super) fn cache_drop_key(&mut self, key: &Key) {
+        for page in self.split_cache.values_mut() {
+            let before = page.rows.len();
+            page.rows.retain(|r| !matches!(r, Row::Thread(s) | Row::Member { row: s, .. } if s.key == *key));
+            let dropped = before - page.rows.len();
+            if dropped > 0 {
+                page.rows_total = page.rows_total.saturating_sub(dropped);
+                page.count.total = page.count.total.saturating_sub(dropped);
+            }
+        }
+    }
+
     /// HTML bodies of the conversations read ahead, nearest first, for the HTML worker to
-    /// prepare after the open conversation's, along with whether remote images may be prefetched
-    /// (unmetered network only, never spam/suspicious, honoring auto-load and trusted senders).
-    pub fn html_ahead(&self, trusts: &dyn Fn(&str) -> bool) -> Vec<(String, Arc<Body>, bool)> {
-        let n = std::env::var("INBOX_READ_AHEAD").ok().and_then(|v| v.parse().ok()).unwrap_or(HTML_AHEAD);
+    /// prepare after the open conversation's.
+    pub fn html_ahead(&self) -> Vec<(String, Arc<Body>, bool)> {
+        let base = std::env::var("INBOX_READ_AHEAD").ok().and_then(|v| v.parse().ok()).unwrap_or(HTML_AHEAD);
+        // While browsing the list, prepare all top visible rows fetched by plan_ahead (16+) so
+        // clicking any visible row opens with its HTML already prepared on Frame 1.
+        let n = if self.open_key().is_none() && self.finder.is_none() { base.max(16) } else { base };
         let mut out = Vec::new();
+        // When browsing the list (no conversation open), the cursor row's page & bodies live in
+        // self.reader (excluded from self.ahead), so include them first in html_ahead so Enter on
+        // the cursor row never cold-prepares HTML on demand.
+        if self.open_key().is_none()
+            && let Some(page) = self.reader.page.as_ref()
+        {
+            let ms: Vec<&ReaderMessage> = opens_in_full(page).collect();
+            for m in ms.iter().rev().take(HTML_AHEAD_EACH) {
+                if let Some(Some(b)) = self.reader.bodies.get(&m.header.id) {
+                    let wants = self.wants_remote_images(&page.key, m, false);
+                    out.push((m.header.id.clone(), b.clone(), wants));
+                }
+            }
+        }
         for key in self.ahead.order.iter().take(n) {
             let Some(page) = self.ahead.page(key) else { continue };
-            let unmetered = self.is_unmetered(&key.account);
             let ms: Vec<&ReaderMessage> = opens_in_full(page).collect();
             for m in ms.iter().rev().take(HTML_AHEAD_EACH) {
                 if let Some(Some(b)) = self.ahead.bodies.get(&m.header.id) {
-                    let trusted = m.header.from.address.as_deref().is_some_and(trusts);
-                    let prefetch_images = unmetered && self.wants_remote_images(key, m, trusted);
-                    out.push((m.header.id.clone(), b.clone(), prefetch_images));
+                    let wants = self.wants_remote_images(key, m, false);
+                    out.push((m.header.id.clone(), b.clone(), wants));
                 }
             }
         }
@@ -8634,14 +8780,22 @@ impl Mail {
             }
             // The page left keeps a while (going back shows it at once), with its bodies.
             let left = std::mem::take(&mut self.reader);
-            let stepped = left.key.is_some();
+            // Stepped is true only when moving directly between two open conversations, never
+            // when opening a conversation from the list after pressing Back.
+            let stepped = left.key.is_some() && left.was_open;
             if let Some(page) = left.page.filter(|p| p.next.is_none()) {
                 for (id, b) in left.bodies {
                     self.ahead.bodies.insert(id, b);
                 }
                 self.ahead.keep(page);
             }
-            self.reader = Reader { key: Some(key.clone()), stepped, held_open: self.stepping, ..Reader::default() };
+            self.reader = Reader {
+                key: Some(key.clone()),
+                stepped,
+                was_open: open || matches!(self.selection, Selection::Reading { .. }),
+                held_open: self.stepping,
+                ..Reader::default()
+            };
             self.revs.reader += 1;
             // Reached through a search: it opens on the message that matches.
             if let Some(q) = self.finder.as_ref().map(|f| f.query.trim().to_owned()).filter(|q| !q.is_empty()) {
@@ -8690,7 +8844,21 @@ impl Mail {
         if let Some(id) = in_split {
             self.split_count_moved(&id, -1);
         }
-        self.want_reader = Some((key, open, None));
+        if open {
+            self.reader.was_open = true;
+        }
+        // Only issue a WAL ReaderWithBodies read when the page isn't already landed or in
+        // from_ahead/held; writer-side open effects (pin, eager hydrate, demo mark-read) run
+        // in parallel via want_open so the reader never waits on the writer worker.
+        let have_page = self.reader.from_ahead.as_ref().is_some_and(|p| p.key == key)
+            || self.reader.held.as_ref().is_some_and(|p| p.key == key)
+            || self.reader.page.as_ref().is_some_and(|p| p.key == key);
+        if !have_page {
+            self.want_reader = Some((key.clone(), false, None));
+        }
+        if open {
+            self.want_open = Some(key);
+        }
         // Opened deliberately (Enter, a click) after the keys stepped onto it: read now.
         if open && !self.stepping {
             self.reader.held_open = false;
@@ -8707,6 +8875,7 @@ impl Mail {
     pub fn step(&mut self, event: Event, now: f64) -> Effects {
         self.last_now = now;
         let previewed = self.reader.key.clone();
+        let was_open = self.open_key().is_some();
         let sheet = |o: &Overlay| matches!(o, Overlay::Settings | Overlay::AddAccount { .. } | Overlay::DeleteLabel { .. } | Overlay::Rule { .. } | Overlay::Shortcuts);
         let was_sheet = sheet(&self.overlay);
         let mut fx = self.step_inner(event, now);
@@ -8739,6 +8908,22 @@ impl Mail {
             let local = now + rest + READER_HOLD_LOCAL;
             self.reader.hold_local_until = Some(local);
             fx.push(Effect::WakeAt(local));
+        }
+        if self.open_key().is_some() && !was_open && !self.reader.stepped {
+            let open_due = now + OPEN_HOLD;
+            self.reader.hold_open_until = Some(open_due);
+            fx.push(Effect::WakeAt(open_due));
+            if self.reader.hold_local_until.is_none() {
+                let local = now + READER_HOLD_LOCAL;
+                self.reader.hold_local_until = Some(local);
+                fx.push(Effect::WakeAt(local));
+            }
+        }
+        if let Some(due) = self.reader.hold_open_until
+            && now >= due
+        {
+            self.reader.hold_open_until = None;
+            self.revs.reader += 1;
         }
         if let Some(due) = self.reader.hold_local_until
             && now >= due
@@ -8857,18 +9042,31 @@ impl Mail {
             }
             // In the list Back lets them go; reading a conversation, it goes to the list and keeps them.
             if matches!(event, Event::Back) && !matches!(self.selection, Selection::Reading { .. }) {
-                self.clear_picks();
+                self.let_picks_go();
                 return fx;
             }
         }
         match &event {
             Event::TogglePick => {
                 if let Some(Item::Thread(k)) = self.cursor() {
+                    // X acts on the cursor's row, so the keys are driving it from here: the next J
+                    // or K moves on from that row. Hidden (after Esc, or never shown), the first J
+                    // would only show it there, and the X after it would let the same row go.
+                    if !self.keys_driving {
+                        self.keys_driving = true;
+                        self.revs.list += 1;
+                    }
                     self.toggle_pick(k);
                 }
                 return fx;
             }
             Event::TogglePickOf(k) => {
+                // A click (or Cmd-click) picks or lets go: the pointer acted, so the cursor's fill
+                // goes as it does when the pointer moves (hover); J shows it again where it is.
+                if self.keys_driving {
+                    self.keys_driving = false;
+                    self.revs.list += 1;
+                }
                 self.toggle_pick(k.clone());
                 return fx;
             }
@@ -8915,7 +9113,7 @@ impl Mail {
                 return fx;
             }
             Event::ClearPicks => {
-                self.clear_picks();
+                self.let_picks_go();
                 return fx;
             }
             _ => {}
@@ -8983,13 +9181,27 @@ impl Mail {
         match event {
             Event::Move(delta) => {
                 self.stepped_at = now;
+                let shown = self.cursor_shown();
                 if !self.keys_driving {
                     self.keys_driving = true;
                     self.revs.list += 1;
+                    // The cursor wasn't shown (list.rs state_of): the first J or K shows it where
+                    // it is in the list, rather than one row past a row never seen filled. One the
+                    // pointer showed is seen: J goes on from the row under it.
+                    if !shown && self.list_shown() && matches!(self.selection, Selection::Cursor(_)) && delta.abs() == 1 && self.gap.is_none() {
+                        return fx;
+                    }
                 }
                 self.move_cursor(delta, &mut fx);
             }
             Event::Hover(item, at) => self.hover(item, at, now),
+            Event::Unhover => {
+                if self.pointed {
+                    self.pointed = false;
+                    self.revs.list += 1;
+                }
+                self.hover_at = None;
+            }
             Event::Activate(item) => self.activate(item, Focus::List, &mut fx),
             Event::ActivateBeside(key) => {
                 self.beside = true;
@@ -9116,6 +9328,8 @@ impl Mail {
                         Selection::Reading { thread, focus } => Some((thread.clone(), Some(*focus))),
                         _ => None,
                     };
+                    self.split_cache.clear();
+                    self.warm_split_asking = None;
                     self.settings.preset = id;
                     self.view = self.settings.view();
                     let mut route = Route { scope: self.route.scope.clone(), all: id == PresetId::Column, ..Route::default() };
@@ -9173,14 +9387,14 @@ impl Mail {
                 self.settings.spellcheck = on;
                 self.look_changed(&mut fx);
             }
+            Event::SetOpenMotion(motion) => {
+                self.settings.open_motion = motion;
+                self.look_changed(&mut fx);
+            }
             Event::SetReaderStyle(style) => {
                 self.settings.reader = style;
                 self.revs.reader += 1;
                 self.want_bodies();
-                self.look_changed(&mut fx);
-            }
-            Event::SetSidePane(pane) => {
-                self.settings.side_pane = pane;
                 self.look_changed(&mut fx);
             }
             Event::SetContactPictures(on) => {
@@ -9215,6 +9429,7 @@ impl Mail {
             }
             Event::SetAutoImages(on) => {
                 self.settings.auto_images = on;
+                self.unsub_asks.push(Req::SetAutoImages(on));
                 self.revs.reader += 1;
                 self.look_changed(&mut fx);
             }
@@ -9241,15 +9456,14 @@ impl Mail {
             }
             Event::SetTab(tab) => {
                 let scope = if self.splits_here() { self.route.scope.clone() } else { self.home.clone() };
-                // Each split keeps its own place: the cursor comes back to the row it was on.
-                if self.splits_here()
-                    && let (Some(from), Selection::Cursor(item)) = (self.list.active_tab, self.selection.clone())
-                {
-                    self.tab_places.insert((self.scope_id(), from), item);
-                }
-                self.set_route(Route { scope, stack: None, tab: Some(tab), all: self.plain(), more: false, ..self.route.clone() }, &mut fx);
-                if let Some(item) = self.tab_places.remove(&(self.scope_id(), tab)) {
-                    self.landing = Some(Landing::On(item));
+                // A split opens at its top, its cursor on its first row (Ryan, 2026-12-03: "when I
+                // go to a new tab, it should scroll all the way up and show me the top"). Each split
+                // used to come back to the row and scroll it was left at (tab_places, turn's
+                // SCROLLS). The scroll is the app's (shell/turn.rs tend, App::send).
+                let target = Route { scope, stack: None, tab: Some(tab), all: self.plain(), more: false, ..self.route.clone() };
+                if target != self.route {
+                    self.landing = Some(Landing::First);
+                    self.set_route(target, &mut fx);
                 }
                 fx.push(Effect::RevealTab(format!("split-{tab}")));
             }
@@ -9423,6 +9637,8 @@ impl Mail {
             },
             Event::SetBundles(on) => {
                 if self.bundles != on {
+                    self.split_cache.clear();
+                    self.warm_split_asking = None;
                     // The cursor (and the conversation previewed beside it) stays on the same
                     // conversation through the change: the new list lands on it (it was emptied).
                     let keep = self.selection.clone();
@@ -9706,43 +9922,12 @@ impl Mail {
                     self.revs.overlay += 1;
                 }
             }
-            // The list of settings; the gear (or ⌘,) again closes it.
-            Event::OpenSettings => {
-                if self.overlay == Overlay::Settings && self.settings_at.is_none() {
-                    self.set_overlay(Overlay::None);
-                } else {
-                    self.settings_at = None;
-                    self.settings_direct = false;
-                    self.set_overlay(Overlay::Settings);
-                    // The list takes the keys (J / K, Return) in the right pane too, where it isn't
-                    // a modal that would.
-                    fx.push(Effect::FocusKey("settings-list".to_owned()));
-                }
-            }
-            // ⌘K's "Settings: Appearance" and the like: that section's dialog, scrolled to the
-            // key asked for (round 17). Opened from the list, Escape goes back to it.
+            Event::OpenSettings => self.set_overlay(Overlay::Settings),
+            // ⌘K's "Settings: Appearance" and the like: the sheet, scrolled to that section's
+            // heading (round 17).
             Event::OpenSettingsAt(heading) => {
-                let open = self.overlay == Overlay::Settings;
-                self.settings_direct = if !open { true } else { self.settings_at.is_some() && self.settings_direct };
-                self.settings_at = Some(crate::parts::settings::section_of(heading));
                 self.set_overlay(Overlay::Settings);
                 fx.push(Effect::RevealKey(heading.to_owned(), 0.0));
-            }
-            Event::SettingsAt(at) => {
-                if self.overlay != Overlay::Settings {
-                    self.settings_direct = at.is_some();
-                    self.set_overlay(Overlay::Settings);
-                } else if self.settings_at.is_none() {
-                    self.settings_direct = false;
-                }
-                if at.is_none() && self.settings_direct {
-                    self.settings_at = None;
-                    self.settings_direct = false;
-                    self.set_overlay(Overlay::None);
-                } else {
-                    self.settings_at = at;
-                    self.revs.overlay += 1;
-                }
             }
             Event::CheckMail => fx.push(Effect::CheckMail),
             Event::ShowCc => fx.push(Effect::ShowCc),
@@ -9774,13 +9959,6 @@ impl Mail {
                 Overlay::Rule { .. } => self.rule_sheet_closes(&mut fx),
                 // The drawer waiting for the place picked in it: the keys go to that place's list.
                 Overlay::Switcher { .. } if self.drawer_until.is_some() => self.drawer_closes(&mut fx),
-                // Settings opens on its list next time.
-                Overlay::Settings => {
-                    self.settings_at = None;
-                    self.settings_direct = false;
-                    self.set_overlay(Overlay::None);
-                    fx.push(Effect::Focus(FocusTarget::List));
-                }
                 _ => self.set_overlay(Overlay::None),
             },
             Event::CommandQuery(text) => {
@@ -9940,15 +10118,10 @@ impl Mail {
                     self.reader.at = Some(id);
                 }
             }
-            // Turns: O shows the message the keys are on as it came, or back as its turn; on an
-            // earlier turn folded above "New", it shows that turn.
+            // Turns: O shows the message the keys are on as it came, or back as its turn.
             Event::ToggleAt if self.turns() => {
                 if let Some(id) = self.message_at().map(|m| m.header.id.clone()) {
-                    if crate::parts::thread::turns::folded(self, &id) {
-                        self.turn_more.push(id.clone());
-                    } else {
-                        toggle(&mut self.turn_originals, id.clone());
-                    }
+                    toggle(&mut self.turn_originals, id.clone());
                     self.revs.reader += 1;
                     self.want_bodies();
                     fx.push(Effect::FocusMessage(id));
@@ -10473,6 +10646,7 @@ impl Mail {
                     let here = self.reminders_here();
                     if here {
                         self.list.remove(&Item::Thread(key.clone()));
+                        self.cache_drop_key(&key);
                         self.revs.list += 1;
                     }
                     self.wake(&key);
@@ -10487,6 +10661,7 @@ impl Mail {
                     let u = self.history.remove(at);
                     self.undos.push_back(op);
                     let next = self.next_after(&Item::Thread(key.clone()));
+                    self.cache_drop_key(&key);
                     self.list.remove(&Item::Thread(key));
                     self.revs.list += 1;
                     self.advance(next, now, &mut fx);
@@ -10676,7 +10851,7 @@ impl Mail {
             let before = f.hits.len();
             f.hits.extend(page.hits.into_iter().filter(|h| !have.contains(&h.row.key)));
             // Best first: the engine's order is kept.
-            if !f.ranked {
+            if !f.ranked && f.split.is_none() {
                 f.hits[before..].sort_by_key(|h| std::cmp::Reverse(h.row.facts.date));
             }
             dry = f.hits.len() == before;
@@ -10701,7 +10876,7 @@ impl Mail {
             f.hits = page.hits.into_iter().enumerate().filter(|(i, h)| *i < top || !firsts.contains(&h.row.key)).map(|(_, h)| h).collect();
             f.top = f.hits[..top].iter().map(|h| h.row.key.clone()).collect();
             // Under their days, newest first; ranked hits keep the engine's order.
-            if !f.ranked {
+            if !f.ranked && f.split.is_none() {
                 f.hits[top..].sort_by_key(|h| std::cmp::Reverse(h.row.facts.date));
             }
             f.gone.clear();
@@ -10869,11 +11044,6 @@ impl Mail {
         self.tab_due.then_some(self.tab_hold)
     }
 
-    /// How many times Tab has gone round the end of the tabs.
-    pub fn tab_wraps(&self) -> u64 {
-        self.tab_wraps
-    }
-
     /// Tells the engine which scope is on screen for each account it fetches ahead for (Google),
     /// so the conversations it keeps ready are the ones in view. Every inbox is its default.
     fn tell_scope(&mut self) {
@@ -10930,6 +11100,7 @@ impl Mail {
         if !self.arriving() {
             self.held = None;
         }
+        let prev_scope = self.route.scope.clone();
         if route.scope != self.route.scope && self.ready() && !self.list.is_empty() && self.held.is_none() {
             self.held = Some((self.title(), self.live_tabs(), self.route.scope.clone()));
             self.held_splits = self.splits_here();
@@ -10939,10 +11110,50 @@ impl Mail {
         if self.in_drafts() || self.in_scheduled() {
             self.held = None;
         }
-        self.navigate();
-        let keep_open = matches!(self.selection, Selection::Reading { .. }) && !self.plain();
-        if !keep_open {
-            self.set_selection(Selection::Empty);
+        let warm = if self.splits_here()
+            && self.route.stack.is_none()
+            && !self.route.more
+            && self.route.all == self.plain()
+            && let Some(tab) = self.route.tab
+        {
+            self.split_cache.get(&(self.route.scope.clone(), tab)).cloned()
+        } else {
+            None
+        };
+        if let Some(mut cached) = warm {
+            // Carry forward fresher tab counts from the same inbox scope so the band counts
+            // never flash back to an older count before the silent refresh lands.
+            if prev_scope == self.route.scope && self.list.revision >= cached.revision && !self.list.sections.is_empty() {
+                cached.sections = self.list.sections.clone();
+            }
+            let stale = cached.revision < self.latest || !self.local.is_empty();
+            self.epoch += 1;
+            self.round += 1;
+            self.tab_due = false;
+            self.load = None;
+            self.incoming = None;
+            self.list_busy = None;
+            self.want_more = false;
+            self.visible = 0..20;
+            self.buffer_from_top = true;
+            let keep_open = matches!(self.selection, Selection::Reading { .. }) && !self.plain();
+            if !keep_open {
+                self.set_selection(Selection::Empty);
+            }
+            self.clock = cached.clock;
+            let list = List::from_page(cached);
+            self.land(list, false, fx);
+            self.tell_scope();
+            if stale {
+                self.buffer_from_top = true;
+                self.start_load(LoadKind::Buffer);
+            }
+        } else {
+            self.navigate();
+            let keep_open = matches!(self.selection, Selection::Reading { .. }) && !self.plain();
+            if !keep_open {
+                self.set_selection(Selection::Empty);
+            }
         }
         fx.push(Effect::Focus(FocusTarget::List));
     }
@@ -10955,6 +11166,7 @@ impl Mail {
         // The default layout previews the cursor's conversation beside the list without
         // reading it.
         if self.previews()
+            && !(self.hovering && self.open_key().is_none())
             && let Selection::Cursor(Item::Thread(k)) = &next
             && self.reader.key.as_ref() != Some(k)
         {
@@ -11137,8 +11349,17 @@ impl Mail {
                 Some(Item::Thread(key)) => Some(key),
                 _ => None,
             };
+            self.hovering = true;
             self.point(item);
+            self.hovering = false;
+            if self.open_key().is_none() {
+                self.plan_ahead();
+            }
             self.who.hold(shown, here, now);
+            if !self.pointed {
+                self.pointed = true;
+                self.revs.list += 1;
+            }
         }
     }
 
@@ -11351,6 +11572,8 @@ impl Mail {
             if self.in_drafts() && let Some(n) = self.draft_open_at() {
                 self.draft_at = n;
             }
+            self.reader.was_open = false;
+            self.reader.hold_open_until = None;
             let item = Item::Thread(thread);
             let item = match self.opened_from.take() {
                 Some((from, opened)) if self.finder.is_none() && item == Item::Thread(opened.clone()) && self.list.position(&from).is_some() => from,
@@ -11358,6 +11581,7 @@ impl Mail {
             };
             fx.push(Effect::Reveal(item_key(&item)));
             self.set_selection(Selection::Cursor(item));
+            self.plan_ahead();
             fx.push(Effect::Focus(FocusTarget::List));
             return;
         }
@@ -11396,6 +11620,13 @@ impl Mail {
             self.navigate();
             self.set_selection(Selection::Empty);
             fx.push(Effect::Focus(FocusTarget::List));
+        } else if self.cursor_shown() {
+            // Nothing else to go back from: the cursor's fill goes, as before the keys or the
+            // pointer moved it (list.rs state_of). The cursor stays where it was for the next key;
+            // the pointer's next move shows it again.
+            self.keys_driving = false;
+            self.pointed = false;
+            self.revs.list += 1;
         }
     }
 
@@ -11578,6 +11809,12 @@ impl Mail {
         }
         let e = LocalEdit { act: id, target: target.clone(), edit, revision: self.list.revision, answered: false, answered_at: 0.0, op: None, stays };
         self.list.apply(&e);
+        if matches!(e.edit, Edit::Archive | Edit::Trash)
+            && !e.stays
+            && let Target::Thread(ref k) = e.target
+        {
+            self.cache_drop_key(k);
+        }
         self.local.push(e);
         self.revs.list += 1;
         self.revs.reader += 1;
@@ -12621,9 +12858,38 @@ impl Mail {
         }
     }
 
-    /// The keys are moving the cursor, so a still pointer's row shows no hover.
+    /// Escape, or Clear, lets every pick go and nothing stays filled: the cursor's fill goes with
+    /// them, as a second Escape would have put it away (Ryan: Esc clears). J shows it again where
+    /// it is.
+    fn let_picks_go(&mut self) {
+        self.clear_picks();
+        if self.cursor_shown() {
+            self.keys_driving = false;
+            self.pointed = false;
+            self.revs.list += 1;
+        }
+    }
+
+    /// The keys are moving the cursor: its row shows filled (list.rs state_of).
     pub fn keys_driving(&self) -> bool {
         self.keys_driving
+    }
+
+    /// The cursor's row shows filled: the keys moved it, or the pointer put it there and rests
+    /// over the list (Ryan, 2026-12-03: "when I hover over … Fish Audio and press E it should E
+    /// whatever I'm hovering over"). Either way the keys act on that row.
+    pub fn cursor_shown(&self) -> bool {
+        self.keys_driving || self.pointed
+    }
+
+    /// The cursor was put where it is by the app (the first row of a list that came up with
+    /// none), not by the keys: it isn't shown until a key moves it.
+    pub fn cursor_unshown(&mut self) {
+        if self.cursor_shown() {
+            self.keys_driving = false;
+            self.pointed = false;
+            self.revs.list += 1;
+        }
     }
 
     /// Where the person is (less the list's scroll and an open draft, which the app adds).
@@ -13121,7 +13387,6 @@ fn reveal_in_route(route: &mut Route, s: &Summary, view: &View) {
         category: category(&s.facts.category),
         team: s.facts.team,
         unread: s.facts.unread,
-        unread_tail: 1,
         starred: s.facts.starred,
         last_ms: s.facts.date,
         has_attachments: s.facts.attachment,
