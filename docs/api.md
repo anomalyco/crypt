@@ -658,10 +658,10 @@ The person's own agents (OpenCode, Claude Code, any MCP client) reach the mail o
 
 Set it up once, with the paths this Mac has (Settings › Agents copies the line with them filled in):
 
-    opencode mcp add crypt --global -- '/Applications/Crypt.app/Contents/Helpers/crypt' --profile '<profile>' mcp --client opencode
-    claude mcp add --scope user crypt -- '/Applications/Crypt.app/Contents/Helpers/crypt' --profile '<profile>' mcp --client claude-code
+    opencode mcp add inbox --global -- '/Applications/Crypt.app/Contents/Helpers/inboxctl' --profile '<profile>' mcp --client opencode
+    claude mcp add --scope user inbox -- '/Applications/Crypt.app/Contents/Helpers/inboxctl' --profile '<profile>' mcp --client claude-code
 
-`crypt mcp` carries MCP over stdio to the running service: one JSON-RPC message a line, each posted to `POST /mcp` with the registration's secret (read again for every message, so a restarted service is found). When the service isn't running a request is answered `-31000` ("Crypt isn't running on this Mac."). `POST /mcp` itself is this computer's programs' alone (the `Local` principal); a request with an `Origin` is `403`, so no page reaches it. `GET /mcp` is `405`; `DELETE /mcp` ends an earlier revision's session.
+`inboxctl mcp` carries MCP over stdio to the running service: one JSON-RPC message a line, each posted to `POST /mcp` with the registration's secret (read again for every message, so a restarted service is found). When the service isn't running a request is answered `-31000` ("Crypt isn't running on this Mac."). `POST /mcp` itself is this computer's programs' alone (the `Local` principal); a request with an `Origin` is `403`, so no page reaches it. `GET /mcp` is `405`; `DELETE /mcp` ends an earlier revision's session.
 
 ### What each agent may do
 
@@ -671,7 +671,7 @@ The owner binds a stable ID in the bridge launch command (`mcp --client opencode
 | --- | --- | --- |
 | read | lists, search, reading, status, the hooks | always |
 | organize | what undo takes back, drafts, labels and reminders | always |
-| send | sending, scheduling, unsubscribing, answering invitations | Settings › Agents, or `crypt agents allow CLIENT send` typed at a terminal |
+| send | sending, scheduling, unsubscribing, answering invitations | Settings › Agents, or `inboxctl agents allow CLIENT send` typed at a terminal |
 | manage | accounts, other Macs, remote access, devices, desktop settings and views | the same, with `manage` |
 
 No tool changes a tier, reads the service's password, or confirms another Mac's pairing code (the person compares it on both Macs). No answer carries a secret: keys named like a password, secret or token are hidden. A send goes through the hold and the engine's never-twice rule, as the app's does. The tiers shape what an agent's tools will do; a program that already runs as the person can read the registration secret itself.
@@ -684,18 +684,19 @@ The native app seeds missing desktop preferences from the person's existing sett
 
 ### Tools
 
-MCP `tools/list` and `crypt help GROUP --json` are projections of the same registry. Each tool includes `inputSchema`, `description`, `x-crypt-group` and `x-crypt-tier`. Confirmed mutations require the literal JSON boolean `confirm: true`. See the [grouped command index](crypt.md#desktop-controls) for the catalog. The legacy tools below are also present.
+MCP `tools/list` and `inboxctl help GROUP --json` are projections of the same registry. Each tool includes `inputSchema`, `description`, `x-crypt-group` and `x-crypt-tier`. Confirmed mutations require the literal JSON boolean `confirm: true`. See the [grouped command index](inboxctl.md#desktop-controls) for the catalog. The legacy tools below are also present.
 
 | Tool | Tier | What |
 | --- | --- | --- |
 | `list_mailboxes` | read | accounts and every mailbox, unified scopes first |
-| `list_conversations` | read | a mailbox's conversations (default `@inboxes`), with a cursor |
-| `search_mail` | read | the app's search words (`from:`, `subject:`, `newer_than:`…) |
+| `list_conversations` | read | a mailbox’s conversations (default `@inboxes`); 30 per page by default, up to 200, with a matching total and next cursor |
+| `search_mail` | read | the app’s search words (`from:`, `subject:`, `newer_than:`…); same page sizes and triage fields as `list_conversations` |
 | `read_conversation` | read | the newest messages of a conversation as text; fetches text not here yet, marks nothing read |
 | `new_mail` | read | arrivals since a seq (`last` back as `after`) |
-| `update_conversations` | organize | done, inbox, read, unread, star, unstar, trash, spam, not_spam, add_label, remove_label, move; each answer has the operation for `undo` |
+| `update_conversations` | organize | done, inbox, read, unread, star, unstar, trash, spam, not_spam, add_label, remove_label, move; 1–200 ids or a local search query (optional split and account or mailbox, limit 1–500). Preview a query with `dry_run:true` for count and up to ten rows. A write returns the changed count and one `undo_id` for the whole batch (`undo.operation`; null if nothing changed) |
 | `undo` | organize | takes a change back |
 | `write_draft` | organize | a new message, reply, reply all or forward, saved in Drafts |
+| `send_email`, `reply`, `forward` | send | Create and queue in one call. Reply and forward quote the latest non-draft in the conversation; `reply_all:true` includes other recipients. Each returns `undo_id` for `undo_send.operation`, `state` and the hold deadline. Each supports an attachments array of local paths or base64. |
 | `send_draft` | send | sends a draft: held about ten seconds first |
 | `undo_send` | organize | takes a held send back to a draft |
 | `status` | read | each account's state, OpenCode, the Macs, and what this agent may do |
@@ -706,7 +707,11 @@ MCP `tools/list` and `crypt help GROUP --json` are projections of the same regis
 | `list_hooks`, `set_hooks` | read, manage | what runs when new mail comes in (below) |
 | `list_actions`, `set_actions` | read, manage | the person's own buttons in the app (below) |
 
-From a shell, `crypt --profile P tool NAME '{"…":…}'` runs any of these as the client "inboxctl", held to its tier like any other.
+Conversation rows include `message_count` and four booleans: `last_sender_is_me` recognizes configured addresses and aliases; `has_unsubscribe` checks the latest message’s List-Unsubscribe header; `is_automated` also considers the reader’s machine-mail classifier; `awaiting_my_reply` marks recent unanswered questions in the inbox, excluding automated mail.
+
+For an outgoing attachment, supply `{"path":"/absolute/path","name":"optional.pdf"}` or `{"bytes":"<base64>","name":"file.pdf","mime":"application/pdf"}`. `attach_file` takes the path form; `attach_bytes` and the one-call send tools take either. Inline base64 is limited to 2 MiB per file. Paths use the engine’s normal file and provider limits. Use ordinary files in the user’s home or temporary directories, outside hidden configuration, application data and the Crypt profile. `save_attachments.directory` chooses an absolute destination directory (created if needed); without it each export gets a new private temporary directory. Existing files are never overwritten.
+
+From a shell, `inboxctl --profile P tool NAME '{"…":…}'` runs any of these as the client "inboxctl", held to its tier like any other.
 
 Several Macs: each Mac's agents, and what each may do, are that Mac's own. What an agent changes goes through this Mac's engine, which hands it on as the app's changes are; a send goes from this Mac.
 

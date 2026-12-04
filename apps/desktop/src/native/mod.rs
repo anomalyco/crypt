@@ -68,8 +68,8 @@ const FALLBACK_SIZE: (f32, f32) = (1280.0, 820.0);
 /// its margins, `column::READER_ROOM`) make 1,680, at 16:10; wider only spreads the same
 /// composition and costs memory (the renderer grows with the window's area), so a large
 /// display gets a comfortable page, never the whole display.
-const FIRST_SHARE: f64 = if cfg!(windows) { 0.85 } else { 0.92 };
-const FIRST_MIN: (f64, f64) = if cfg!(windows) { (0.0, 0.0) } else { (1000.0, 700.0) };
+const FIRST_SHARE: f64 = 0.92;
+const FIRST_MIN: (f64, f64) = (1000.0, 700.0);
 const FIRST_MAX: (f64, f64) = (1680.0, 1050.0);
 
 /// The smallest window every layout still reads well in (the layouts' own: `shell`).
@@ -86,11 +86,8 @@ const SAVE_WITHIN: Duration = Duration::from_millis(1000);
 #[derive(Default)]
 pub struct Native {
     handle: Option<AppHandle<App>>,
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(target_os = "windows")]
     pub(super) window: Option<rune::WindowHandle>,
-    #[cfg(windows)]
-    pub(crate) system_dark: Option<bool>,
-    stop_service_on_quit: bool,
     headless: bool,
     menu: menu::Bar,
     /// The window's title, as last set.
@@ -166,9 +163,6 @@ pub struct Native {
     forwards: Vec<forward_attachment::Export>,
     /// Where updating stood at the last poll: the window is drawn again when it moves.
     update_seen: Update,
-    /// Scenes only: the system's answer about notifications as the scene says it (a headless
-    /// run isn't a bundled app, so the system gives it none).
-    pub(crate) scene_permission: Option<inbox_mac::Permission>,
 }
 
 impl Native {
@@ -261,8 +255,8 @@ pub fn run() {
     rune::prewarm_gpu();
     let size = if headless { FALLBACK_SIZE } else { window_size() };
     let spec = AppSpec {
-        min_size: Some((MIN_SIZE.0.min(size.0), MIN_SIZE.1.min(size.1))),
-        scenes: scenes::SCENES,
+        min_size: Some(MIN_SIZE),
+        scenes: scenes::all(),
         setup: Some(app::setup),
         poll: Some(poll),
         on_key: Some(app::on_key),
@@ -301,16 +295,12 @@ pub fn run() {
             if std::mem::replace(&mut once, true) {
                 return;
             }
-            #[cfg(not(any(windows, target_os = "linux")))]
+            #[cfg(not(target_os = "windows"))]
             let _ = win;
-            #[cfg(any(windows, target_os = "linux"))]
+            #[cfg(target_os = "windows")]
             {
                 let win_handle = win.clone();
-                ready.update(move |s, _| {
-                    s.native.window = Some(win_handle);
-                    #[cfg(target_os = "linux")]
-                    s.native.title.clear();
-                });
+                ready.update(move |s, _| s.native.window = Some(win_handle));
             }
             // Waking from sleep: AppKit's notification on macOS, `inbox-platform`'s elsewhere.
             #[cfg(target_os = "macos")]
@@ -409,12 +399,13 @@ pub(crate) fn tend(s: &mut App, tx: &mut Tx) {
         if !s.native.tidied {
             s.native.tidied = inbox_mac::tidy_menus();
         }
-        // The first click into a window that isn't key only brings it forward. Install once winit's view class exists.
+        // The first click into a window that isn't key only brings it forward (Ryan, 2026-12-03:
+        // "it should just focus it, not click on an email"). Once winit's view class exists.
         if !s.native.first_click {
             s.native.first_click = inbox_mac::first_click_only_activates();
         }
         // The pointer's shape changes in the frame the layout under it does, not at the next
-        // mouse move.
+        // mouse move (Ryan, 2026-12-03: "Why is my cursor a typing cursor?").
         if !s.native.cursor_follows {
             s.native.cursor_follows = inbox_mac::cursor_follows_layout();
         }
@@ -427,19 +418,11 @@ pub(crate) fn tend(s: &mut App, tx: &mut Tx) {
         s.native.login.get_or_insert(inbox_mac::LoginItem::Unavailable);
         read_login(s, None);
         read_mail_links(s);
-        // What Settings says of notifications and the Dock badge.
-        #[cfg(target_os = "macos")]
-        inbox_mac::refresh_permission();
     }
     s.native.settings_seen = settings;
     let title = menu::title(s);
     if title != s.native.title {
-        let caption = if cfg!(any(windows, target_os = "linux")) { format!("Crypt — {title}") } else { title.clone() };
-        #[cfg(target_os = "linux")]
-        let native_title = s.native.window.as_ref().is_some_and(|w| window_chrome::x11_title(w, &caption));
-        #[cfg(not(target_os = "linux"))]
-        let native_title = false;
-        if !native_title { tx.set_title(caption); }
+        tx.set_title(if cfg!(any(windows, target_os = "linux")) { format!("Crypt — {title}") } else { title.clone() });
         s.native.title = title;
     }
     s.native.typing = app::typing(tx);
@@ -834,8 +817,6 @@ pub(crate) fn foreground(s: &mut App, on: bool) {
         if on && *s.mail.overlay() == crate::mail::Overlay::Settings {
             read_login(s, None);
             read_mail_links(s);
-            #[cfg(target_os = "macos")]
-            inbox_mac::refresh_permission();
         }
     }
 }
@@ -1021,14 +1002,7 @@ fn read_mail_links(_: &App) {}
 /// What Settings shows of the Mac choices.
 pub(crate) fn mac_state(s: &App) -> MacState {
     let login = s.native.login.unwrap_or(inbox_mac::LoginItem::Unavailable);
-    // Only macOS hides a badge the app sets (Windows' taskbar and Linux's launcher show it).
-    #[cfg(target_os = "macos")]
-    let badge_allowed = inbox_mac::badge_allowed();
-    #[cfg(not(target_os = "macos"))]
-    let badge_allowed = None;
-    // A scene's answer stands for the badge's too.
-    let badge_allowed = s.native.scene_permission.map_or(badge_allowed, |p| Some(p == inbox_mac::Permission::Allowed));
-    MacState { prefs: s.native.prefs.clone(), permission: s.native.scene_permission.unwrap_or_else(platform_permission), badge_allowed, login, login_error: s.native.login_error.clone(),
+    MacState { prefs: s.native.prefs.clone(), permission: platform_permission(), login, login_error: s.native.login_error.clone(),
         mail_links: s.native.mail_links.clone().unwrap_or(inbox_mac::MailLinks::Unknown),
         update: update_state(s),
     }
@@ -1038,14 +1012,7 @@ pub(crate) fn mac_state(s: &App) -> MacState {
 pub(crate) fn mac_change(s: &mut App, change: MacChange, tx: &mut Tx) {
     match change {
         MacChange::Update => return update_now(s, tx),
-        MacChange::Badge(b) => {
-            s.native.prefs.set_badge(b);
-            // Turned on by the person before the system ever asked: it asks now (macOS hides the
-            // badge of an app not allowed it).
-            if b != Badge::Off && !s.native.prefs.asked && !s.native.headless {
-                watch::ask(s);
-            }
-        }
+        MacChange::Badge(b) => s.native.prefs.set_badge(b),
         MacChange::KeepRunning(on) => s.native.prefs.keep_running = on,
         MacChange::Notify(n) => {
             s.native.prefs.notify = n;
@@ -1091,16 +1058,12 @@ pub(crate) fn on_ctrl_chord(s: &mut App, ev: &rune::KeyEvent, tx: &mut Tx) -> bo
     menu::run_ctrl_chord(s, ev, tx)
 }
 
-/// The window closed. The message being written is saved at
+/// The window closed (hidden: the app keeps running). The message being written is saved at
 /// once (the process may be ended before the composer's pause is over); the menus follow once
 /// the window is gone.
 fn on_close(s: &mut App, tx: &mut Tx) {
     let _kept = s.save_writing(None);
     foreground(s, false);
-    // A bare last-window close in Rune skips the quit hook. Ask the app to quit
-    // through the same path as Ctrl+Q, so the service preference applies to both.
-    #[cfg(target_os = "linux")]
-    if let Some(app) = &s.native.handle { app.quit(); }
     tx.wake_after(Duration::from_millis(30));
 }
 
@@ -1125,22 +1088,16 @@ fn on_quit(s: &mut App, _: &mut Tx) {
     if std::env::var_os("INBOX_METRICS").is_some() {
         eprintln!("inbox: writing saved in {:.1} ms", started.elapsed().as_secs_f64() * 1000.0);
     }
-    let Some(mut engine) = s.take_engine() else {
-        #[cfg(windows)]
-        if s.native.stop_service_on_quit {
-            crate::mailer::stop_service(s.profile_path(), STOP_WITHIN);
-        }
-        return;
-    };
+    let Some(mut engine) = s.take_engine() else { return };
     let stopping = Instant::now();
     let mut stopped = engine.stop_within(STOP_WITHIN);
     // The service goes on without the app, unless the person chose otherwise: then it stops with
     // it, in the time the engine in this process would have had.
     #[cfg(all(crypt_release, not(debug_assertions)))]
-    let updating = saved && !s.native.stop_service_on_quit && s.native.updates.ready();
+    let updating = saved && s.native.updates.ready();
     #[cfg(not(all(crypt_release, not(debug_assertions))))]
     let updating = false;
-    if engine.remote() && (!s.native.prefs.keep_running || s.native.stop_service_on_quit || updating) {
+    if engine.remote() && (!s.native.prefs.keep_running || updating) {
         #[cfg(not(target_arch = "wasm32"))]
         {
             stopped = crate::mailer::stop_service(s.profile_path(), STOP_WITHIN);

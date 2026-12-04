@@ -25,7 +25,10 @@ serde_json = "=1.0.154"
 idna = "=1.1.0"
 # OpenCode's API, on this Mac or the tailnet: plain HTTP/1.1, and TLS checked against the
 # system's roots (a server of the person's own, over https).
-reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls-native-roots"] }
+reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls-native-roots", "rustls-tls-manual-roots", "http2"] }
+rustls = { version = "=0.23.46", default-features = false, features = ["std", "ring", "tls12"] }
+rustls-platform-verifier = "=0.7.1"
+url = "=2.5.9"
 jiff = "=0.2.46"
 uuid = { version = "=1.29.3", features = ["v4"] }
 

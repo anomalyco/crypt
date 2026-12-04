@@ -1,5 +1,5 @@
 //! Send-as identities' facts (round 12): which addresses the account has had (so one Gmail no
-//! longer lists shows as gone), and each address's last identities check (crypt
+//! longer lists shows as gone), and each address's last identities check (inboxctl
 //! delivery-check --identities or --from).
 use super::*;
 pub use inbox_api::mail::IdentityFact;

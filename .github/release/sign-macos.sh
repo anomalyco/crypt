@@ -7,17 +7,27 @@ mkdir -p "$out"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 app="$work/Crypt.app"
-python3 - "$archive" "$work" <<'PY'
+case "$CRYPT_CLI" in crypt|inboxctl) ;; *) exit 1 ;; esac
+python3 - "$archive" "$work" "$CRYPT_CLI" <<'PY'
 import pathlib, shutil, sys, tarfile
 root = pathlib.Path(sys.argv[2])
 prefix = 'Crypt.app/Contents/'
-programs = {'MacOS/inbox', 'MacOS/inbox-network-path', 'Helpers/inboxctl', 'Helpers/inbox-network-path'}
+cli = sys.argv[3]
+programs = {'MacOS/inbox', 'MacOS/inbox-network-path', 'Helpers/' + cli, 'Helpers/inbox-network-path'}
 required = {prefix + p for p in programs | {'Info.plist'}}
+alias = prefix + 'Helpers/inboxctl'
+if cli == 'crypt':
+    required.add(alias)
 allowed = required | {prefix + 'Resources/Inbox.icns'}
 seen = set()
 with tarfile.open(sys.argv[1], 'r:') as tar:
     for entry in tar:
         if entry.isdir() and any(name.startswith(entry.name.rstrip('/')+'/') for name in allowed):
+            continue
+        if cli == 'crypt' and entry.name == alias:
+            if alias in seen or not entry.issym() or entry.linkname != 'crypt':
+                sys.exit('invalid CLI compatibility link')
+            seen.add(alias)
             continue
         if entry.name not in allowed or entry.name in seen or not entry.isfile() or not 0 < entry.size < 512*1024*1024:
             sys.exit('unexpected entry in unsigned archive')
@@ -29,6 +39,8 @@ with tarfile.open(sys.argv[1], 'r:') as tar:
         dest.chmod(0o755 if entry.name[len(prefix):] in programs else 0o644)
 if required-seen:
     sys.exit('incomplete unsigned archive')
+if cli == 'crypt':
+    (root / alias).symlink_to('crypt')
 PY
 plist="$app/Contents/Info.plist"
 check() { [[ "$(plutil -extract "$1" raw "$plist")" == "$2" ]]; }
@@ -46,13 +58,46 @@ monitor="$app/Contents/Helpers/inbox-network-path"
 cmp "$monitor" "$app/Contents/MacOS/inbox-network-path"
 sign --identifier ly.anoma.inbox.network-path -r="designated => $issuer and identifier \"ly.anoma.inbox.network-path\"" "$monitor"
 cp "$monitor" "$app/Contents/MacOS/inbox-network-path"
-sign --identifier ly.anoma.inbox.inboxctl -r="designated => $dr" "$app/Contents/Helpers/inboxctl"
+sign --identifier ly.anoma.inbox.inboxctl -r="designated => $dr" "$app/Contents/Helpers/$CRYPT_CLI"
 sign --identifier ly.anoma.inbox -r="designated => $dr" "$app"
 codesign --verify --strict --deep "$app"
 notarize() {
-  xcrun notarytool submit "$1" --key "$CRYPT_NOTARY_KEY" --key-id "$CRYPT_NOTARY_KEY_ID" \
-    --issuer "$CRYPT_NOTARY_ISSUER" --wait --timeout 45m --output-format json > "$work/notary.json"
-  [[ "$(plutil -extract status raw "$work/notary.json")" == Accepted ]]
+  local -a auth=(--key "$CRYPT_NOTARY_KEY" --key-id "$CRYPT_NOTARY_KEY_ID" --issuer "$CRYPT_NOTARY_ISSUER")
+  local id
+  xcrun notarytool submit "$1" "${auth[@]}" --no-wait --output-format json > "$work/notary.json"
+  id=$(plutil -extract id raw -expect string "$work/notary.json")
+  printf 'Notarization submission for %s: %s\n' "${1##*/}" "$id"
+
+  # A timed-out status request does not cancel Apple's submission. Bound the requests as
+  # well as the sleeps so an unresponsive service cannot hold the signer indefinitely.
+  python3 - "$id" "${auth[@]}" <<'PY'
+import json, subprocess, sys, time, uuid
+
+submission = str(uuid.UUID(sys.argv[1]))
+query = ["xcrun", "notarytool", "info", submission, *sys.argv[2:], "--output-format", "json"]
+deadline = time.monotonic() + 30 * 60
+delay = 15
+while (remaining := deadline - time.monotonic()) > 0:
+    try:
+        result = subprocess.run(query, stdout=subprocess.PIPE, timeout=min(90, remaining))
+    except subprocess.TimeoutExpired:
+        print(f"Status request timed out for {submission}", file=sys.stderr)
+    else:
+        if result.returncode == 0:
+            info = json.loads(result.stdout)
+            if str(info.get("id")).lower() != submission:
+                sys.exit(f"Notary status response does not match submission {submission}")
+            status = info.get("status")
+            if status == "Accepted":
+                sys.exit(0)
+            if status != "In Progress":
+                sys.exit(f"Notarization {submission}: unexpected or unsuccessful status {status!r}")
+        else:
+            print(f"Status request for {submission} exited {result.returncode}", file=sys.stderr)
+    time.sleep(min(delay, max(0, deadline - time.monotonic())))
+    delay = min(2 * delay, 60)
+sys.exit(f"Timed out after 30 minutes waiting for notarization {submission}")
+PY
 }
 /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$app" "$work/notarize.zip"
 notarize "$work/notarize.zip"
@@ -63,6 +108,7 @@ spctl --assess --type execute "$app"
 mkdir "$work/disk"
 /usr/bin/ditto "$app" "$work/disk/Crypt.app"
 ln -s /Applications "$work/disk/Applications"
+cp "$(dirname "$0")/macos-dmg-layout.dsstore" "$work/disk/.DS_Store"
 dmg="$out/Crypt-macos-$arch.dmg"
 hdiutil create -fs APFS -format UDZO -volname Crypt -srcfolder "$work/disk" "$dmg"
 sign "$dmg"

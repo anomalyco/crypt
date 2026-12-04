@@ -161,7 +161,7 @@ pub fn linkify(s: &str, refs: &[(String, String)]) -> Linked {
                     && trimmed.is_char_boundary(trimmed.len() - addr.len())
                     && trimmed[trimmed.len() - addr.len()..].eq_ignore_ascii_case(addr)
                 {
-                    // Duplicate `name@example.com <mailto:name@example.com>`: drop the repeat.
+                    // Duplicate `name@x.com <mailto:name@x.com>`: drop the repeat.
                     text.truncate(trimmed.len());
                 } else if let Some((label, trunc_to)) = angle_label_range(&text, &links) {
                     text.truncate(trunc_to);

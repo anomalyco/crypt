@@ -44,7 +44,7 @@ pub const STREAM: &str = "gmail-history-v1";
 /// the app was closed meanwhile; what came since is in no page of it.
 pub const FRONT_STREAM: &str = "gmail-front-v1";
 
-/// Round 12 (crypt parse-check): one Gmail answer of the mail API read by the parser the
+/// Round 12 (inboxctl parse-check): one Gmail answer of the mail API read by the parser the
 /// source uses for that call, then checked as the source checks it: "ok …", "unreadable …"
 /// (the message is listed as one that couldn't be read, nothing stops), or the error with its
 /// field path. None: a kind this doesn't know.
@@ -1984,8 +1984,15 @@ impl Gmail {
     /// Message keys Gmail's own search finds (messages.list q=, 500 a page, 5 units a page),
     /// spam and trash included.
     pub async fn search_keys(&self, q: &str, page: Option<String>) -> Result<(Vec<String>, Option<String>)> {
+        self.search_key_page(q, page, 500, true, None).await
+    }
+
+    async fn search_key_page(&self, q: &str, page: Option<String>, limit: usize, everywhere: bool, collection: Option<&str>) -> Result<(Vec<String>, Option<String>)> {
         self.verify_identity().await?;
-        let mut qq = query(&[("q", q), ("maxResults", "500"), ("includeSpamTrash", "true"), ("fields", "messages(id,threadId),nextPageToken")]);
+        let mut qq = query(&[("q", q), ("maxResults", &limit.clamp(1,500).to_string()), ("includeSpamTrash", if everywhere { "true" } else { "false" }), ("fields", "messages(id,threadId),nextPageToken")]);
+        if let Some(key) = collection {
+            qq.push(("labelIds".into(), self.label_id(key)?.to_owned()));
+        }
         if let Some(p) = page {
             qq.push(("pageToken".into(), p));
         }
@@ -2304,6 +2311,12 @@ impl s::Source for Gmail {
                 Err(e) if e.not_found() => Ok(None),
                 Err(e) => Err(e),
             }
+        })
+    }
+    fn search(&self, q: s::RemoteQuery) -> s::Call<'_, s::HitPage> {
+        Box::pin(async move {
+            let (entries, continuation) = self.search_key_page(&q.query,q.continuation,q.limit,q.include_spam_trash,q.collection.as_deref()).await?;
+            Ok(s::HitPage { entries,complete:continuation.is_none(),continuation })
         })
     }
     fn find_mail<'a>(

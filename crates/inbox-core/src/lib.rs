@@ -13,6 +13,7 @@ pub mod list;
 pub mod mailbox;
 pub mod model;
 mod random;
+pub mod search_text;
 pub mod settings;
 pub mod signin;
 pub mod themes;

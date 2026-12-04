@@ -114,7 +114,7 @@ impl Worker {
         let Ok(got) = result else { return };
         let mut keys = vec![];
         for (e, h) in got {
-            let none = inbox_source::MailHeaders { unsubscribe: None, unsubscribe_post: false, bcc: vec![], delivery_addresses: vec![], mid: String::new(), refs: vec![], reply_to: vec![], subject: String::new(), signals: Default::default(), authenticated: None };
+            let none = inbox_source::MailHeaders { unsubscribe: None, unsubscribe_post: false, bcc: vec![], delivery_addresses: Default::default(), mid: String::new(), refs: vec![], reply_to: vec![], subject: String::new(), signals: Default::default(), authenticated: None };
             let r = match &h {
                 Some(h) => self.store.refresh_headers(&a, &e, h),
                 None => self.store.refresh_headers(&a, &e, &none),

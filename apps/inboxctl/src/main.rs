@@ -21,17 +21,7 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
-#[cfg(not(feature = "lab"))]
-const USAGE: &str = "usage: crypt [--profile PATH] COMMAND
-  help [GROUP [--json]]       list available mail and settings controls
-  control NAME [JSON|-]       run a named control
-  mcp [--client ID]           start the MCP interface on standard input/output
-  service status|stop         inspect or stop the background service
-  --version                  show the version, build number and commit";
-
-#[cfg(feature = "lab")]
-const USAGE: &str = "usage: crypt [--profile PATH] [--fixture] COMMAND
-  --version (version, build number and commit)
+const USAGE: &str = "usage: inboxctl [--profile PATH] [--fixture] COMMAND
   view --preset column|runway|editorial|shelf [--scope inboxes|starred|BOX] [--rows] [--page-size N --pages N] [--stack ID | --open-bundle ID | --tab ID | --all | --more]
   perf [--preset LAYOUT] [--samples N] [--sync ACCOUNT] (warm store latency and process RSS on POSIX)\n  read-timing NAME [--uncached [--pair]] [--during-backfill | --offline] [--diagnose-http] (counts, timings and optional redacted part structure)\n  preview-timing IMAP_ID [--cancel] | read-close-check GOOGLE_ID THREAD\n  directory | open ACCOUNT THREAD [--preset editorial] | reader ACCOUNT THREAD [--hydrate] | action ACCOUNT THREAD read|unread|star|unstar|archive|delete | action --stack ID archive | undo-local ID
   watch --events projection,account [--poll-ms N] [--duration-ms N] [--stall-ms N]
@@ -202,7 +192,7 @@ fn run(args: &[&str]) -> Result<()> {
     // Test profiles, stand-in servers and file credentials exist only in a build with the test
     // mode (the `lab` feature, on in development builds; the release is built without it).
     if !inbox_engine::LAB && command.iter().any(|a| matches!(*a, "--fixture" | "--api-base" | "--test-ca" | "--fixture-secret-file")) {
-        return Err("this crypt has no test mode: --fixture, --api-base, --test-ca and --fixture-secret-file exist only in a development build".into());
+        return Err("this inboxctl has no test mode: --fixture, --api-base, --test-ca and --fixture-secret-file exist only in a development build".into());
     }
     let (fixture, command) = if let ["--fixture", rest @ ..] = command {
         (true, rest)
@@ -500,14 +490,13 @@ fn main() -> ExitCode {
                 if let ["--profile", path, ..] = args.iter().map(String::as_str).collect::<Vec<_>>().as_slice()
                     && let Some(pid) = service::owner(Path::new(path))
                 {
-                    eprintln!("crypt: Crypt's service has this profile open (process {pid}). Stop it with \"crypt --profile PATH service stop\" (and quit Crypt, which starts it again), then run this again. Nothing was done.");
+                    eprintln!("inboxctl: Crypt's service has this profile open (process {pid}). Stop it with \"inboxctl --profile PATH service stop\" (and quit Crypt, which starts it again), then run this again. Nothing was done.");
                     return ExitCode::from(75);
                 }
-                let quit = if cfg!(target_os = "macos") { "⌘Q" } else { "Ctrl+Q" };
-                eprintln!("crypt: Crypt (or another crypt) has this profile open. Quit Crypt ({quit}), then run this again. Nothing was done.");
+                eprintln!("inboxctl: Crypt (or another inboxctl) has this profile open. Quit Crypt (⌘Q), then run this again. Nothing was done.");
                 return ExitCode::from(75);
             }
-            eprintln!("crypt: {e}");
+            eprintln!("inboxctl: {e}");
             ExitCode::FAILURE
         }
     }

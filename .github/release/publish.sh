@@ -38,7 +38,6 @@ if [[ "$mode" != check ]]; then
   esac
 fi
 mkdir "$work/files"
-sed "s/@CRYPT_UPDATE_PUBLIC_KEY@/$CRYPT_UPDATE_PUBLIC_KEY/" "$release/install-linux.sh" > "$work/files/install-crypt.sh"
 targets=()
 hashes='{}'
 add() {
@@ -52,14 +51,20 @@ for arch in arm64 x64; do
     add "macos-$arch" "$dist/mac-$arch/Crypt-macos-$arch.zip"
     add "macos-$arch-dmg" "$dist/mac-$arch/Crypt-macos-$arch.dmg"
   fi
-  add "linux-$arch-appimage" "$dist/linux-$arch/Crypt-linux-$arch.AppImage"
-  add "linux-$arch-deb" "$dist/linux-$arch/Crypt-linux-$arch.deb"
+  if [[ "$mode" != stable ]]; then
+    add "linux-$arch-appimage" "$dist/linux-$arch/Crypt-linux-$arch.AppImage"
+    add "linux-$arch-deb" "$dist/linux-$arch/Crypt-linux-$arch.deb"
+  fi
 done
-if [[ "$windows" == true ]]; then
+if [[ "$mode" != stable && "$windows" == true ]]; then
   add windows-x64-setup "$dist/win-setup/Crypt-windows-x64-setup.exe"
   add windows-x64 "$dist/win-package/Crypt-windows-x64.zip"
 fi
-add linux-install "$work/files/install-crypt.sh"
+# The stable feed offers macOS only; dev and check keep every enabled platform.
+if [[ "$mode" != stable ]]; then
+  sed "s/@CRYPT_UPDATE_PUBLIC_KEY@/$CRYPT_UPDATE_PUBLIC_KEY/" "$release/install-linux.sh" > "$work/files/install-crypt.sh"
+  add linux-install "$work/files/install-crypt.sh"
+fi
 meta="$work/files/Crypt-update.json"
 jq -n --arg c "$CRYPT_RELEASE_CHANNEL" --arg v "$CRYPT_RELEASE_VERSION" --argjson n "$CRYPT_BUILD_NUMBER" --argjson h "$hashes" \
   '{app:"crypt",artifact:"desktop",channel:$c,version:$v,build:$n,targets:$h}' > "$meta"

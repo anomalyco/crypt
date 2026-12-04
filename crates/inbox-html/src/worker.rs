@@ -18,6 +18,38 @@ mod native {
         rx.recv()
     }
 
+    fn run_loop(rx: mpsc::Receiver<WorkerCmd>, mut state: WorkerState) {
+        let mut interactive: std::collections::VecDeque<WorkerCmd> = std::collections::VecDeque::new();
+        let mut prepares: std::collections::VecDeque<WorkerCmd> = std::collections::VecDeque::new();
+        let push = |cmd: WorkerCmd, interactive: &mut std::collections::VecDeque<WorkerCmd>, prepares: &mut std::collections::VecDeque<WorkerCmd>| {
+            if matches!(cmd, WorkerCmd::Prepare { .. }) {
+                prepares.push_back(cmd);
+            } else {
+                interactive.push_back(cmd);
+            }
+        };
+        loop {
+            while let Ok(cmd) = rx.try_recv() {
+                push(cmd, &mut interactive, &mut prepares);
+            }
+            let next = interactive.pop_front().or_else(|| prepares.pop_front());
+            let cmd = match next {
+                Some(c) => c,
+                None => match rx.recv() {
+                    Ok(c) => {
+                        push(c, &mut interactive, &mut prepares);
+                        continue;
+                    }
+                    Err(_) => break,
+                },
+            };
+            // A panic in any command (a paint, a relayout, a hit test) costs that one
+            // answer, never the worker: the caller's reply channel closes and it falls
+            // back (a blank tile, the old height), and later messages still render.
+            let _ = catch_unwind(AssertUnwindSafe(|| state.handle(cmd))).ok();
+        }
+    }
+
     /// The worker thread, and how long its fonts took to be ready (milliseconds).
     pub(crate) fn start() -> (Tx, f64) {
         let (tx, rx) = mpsc::channel::<WorkerCmd>();
@@ -32,45 +64,47 @@ mod native {
                 let font_ctx = fonts::build_font_context();
                 let init_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 let _ = ready_tx.send(init_ms).ok();
-                let mut state = WorkerState::new(font_ctx);
-                let mut interactive: std::collections::VecDeque<WorkerCmd> = std::collections::VecDeque::new();
-                let mut prepares: std::collections::VecDeque<WorkerCmd> = std::collections::VecDeque::new();
-                let push = |cmd: WorkerCmd, interactive: &mut std::collections::VecDeque<WorkerCmd>, prepares: &mut std::collections::VecDeque<WorkerCmd>| {
-                    if matches!(cmd, WorkerCmd::Prepare { .. }) {
-                        prepares.push_back(cmd);
-                    } else {
-                        interactive.push_back(cmd);
-                    }
-                };
-                loop {
-                    while let Ok(cmd) = rx.try_recv() {
-                        push(cmd, &mut interactive, &mut prepares);
-                    }
-                    let next = interactive.pop_front().or_else(|| prepares.pop_front());
-                    let cmd = match next {
-                        Some(c) => c,
-                        None => match rx.recv() {
-                            Ok(c) => {
-                                push(c, &mut interactive, &mut prepares);
-                                continue;
-                            }
-                            Err(_) => break,
-                        },
-                    };
-                    // A panic in any command (a paint, a relayout, a hit test) costs that one
-                    // answer, never the worker: the caller's reply channel closes and it falls
-                    // back (a blank tile, the old height), and later messages still render.
-                    let _ = catch_unwind(AssertUnwindSafe(|| state.handle(cmd))).ok();
-                }
+                run_loop(rx, WorkerState::new(font_ctx));
             })
             .ok();
         let init_ms = ready_rx.recv().unwrap_or(0.0);
         (tx, init_ms)
     }
+
+    /// Two dedicated worker threads (interactive UI and speculative background read-ahead)
+    /// that share one initialized font index and decoded image cache, so background read-ahead
+    /// prepares never head-of-line block an interactive open or tile paint.
+    pub(crate) fn start_pair() -> (Tx, Tx, f64) {
+        let (ui_tx, ui_rx) = mpsc::channel::<WorkerCmd>();
+        let (bg_tx, bg_rx) = mpsc::channel::<WorkerCmd>();
+        let (ready_tx, ready_rx) = mpsc::channel::<f64>();
+        let _ = std::thread::Builder::new()
+            .name("inbox-html-ui".into())
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || {
+                let t0 = Instant::now();
+                let font_ctx = fonts::build_font_context();
+                let init_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let ui_state = WorkerState::new(font_ctx.clone());
+                let bg_cache = ui_state.shared_image_cache();
+                let _ = std::thread::Builder::new()
+                    .name("inbox-html-bg".into())
+                    .stack_size(64 * 1024 * 1024)
+                    .spawn(move || {
+                        run_loop(bg_rx, WorkerState::with_cache(font_ctx, bg_cache));
+                    })
+                    .ok();
+                let _ = ready_tx.send(init_ms).ok();
+                run_loop(ui_rx, ui_state);
+            })
+            .ok();
+        let init_ms = ready_rx.recv().unwrap_or(0.0);
+        (ui_tx, bg_tx, init_ms)
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use native::{Tx, answer, start};
+pub(crate) use native::{Tx, answer, start, start_pair};
 
 #[cfg(target_arch = "wasm32")]
 mod web {
@@ -125,6 +159,11 @@ mod web {
             STATE.with(|s| *s.borrow_mut() = Some(state));
         }
         (Tx(()), t0.elapsed().as_secs_f64() * 1000.0)
+    }
+
+    pub(crate) fn start_pair() -> (Tx, Tx, f64) {
+        let (tx, ms) = start();
+        (Tx(()), tx, ms)
     }
 
     impl Tx {
@@ -214,4 +253,4 @@ mod web {
 #[cfg(target_arch = "wasm32")]
 pub use web::{add_font, set_fonts};
 #[cfg(target_arch = "wasm32")]
-pub(crate) use web::{Tx, answer, start};
+pub(crate) use web::{Tx, answer, start, start_pair};

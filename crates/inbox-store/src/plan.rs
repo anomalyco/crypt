@@ -1,5 +1,5 @@
 //! What the next start of this build would do to a profile, read without writing anything
-//! (round 10: `crypt first-launch-plan`). The profile's database is opened read-only with no
+//! (round 10: `inboxctl first-launch-plan`). The profile's database is opened read-only with no
 //! owner lock, as `schema` does; no credential is read. The shape this build gives a profile is
 //! read from a fresh one made in a temporary folder and removed.
 use super::*;

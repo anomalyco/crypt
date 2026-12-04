@@ -186,14 +186,11 @@ pub(crate) fn normalize_cid(raw: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// Bounded LRU cache of decoded, display-sized RGBA images and intrinsic URL dimensions shared
-/// across preparations on the HTML worker so streaming image arrivals, resizes and re-opens never
-/// re-decode unchanged bytes or shift layout on previously seen URLs.
+/// Bounded LRU cache of decoded, display-sized RGBA images shared across preparations on the
+/// HTML worker so streaming image arrivals, resizes and re-opens never re-decode unchanged bytes.
 pub(crate) struct ImageCache {
     entries: HashMap<(u64, u32), CachedImage>,
     bytes: usize,
-    /// Intrinsic `(width, height, tick)` keyed by parsed/normalized URL.
-    url_dims: HashMap<String, (u32, u32, u64)>,
     tick: u64,
 }
 
@@ -206,40 +203,10 @@ pub(crate) struct CachedImage {
 }
 
 const IMAGE_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
-const URL_DIMS_MAX_ENTRIES: usize = 4096;
-
-pub(crate) fn normalize_url(raw: &str) -> String {
-    let trimmed = raw.trim();
-    blitz_traits::net::Url::parse(trimmed)
-        .map(|u| u.to_string())
-        .unwrap_or_else(|_| trimmed.to_owned())
-}
 
 impl ImageCache {
     pub(crate) fn new() -> Self {
-        Self { entries: HashMap::new(), bytes: 0, url_dims: HashMap::new(), tick: 0 }
-    }
-
-    pub(crate) fn insert_dims(&mut self, url: &str, width: u32, height: u32) {
-        if width == 0 || height == 0 {
-            return;
-        }
-        self.tick = self.tick.wrapping_add(1);
-        let key = normalize_url(url);
-        self.url_dims.insert(key, (width, height, self.tick));
-        if self.url_dims.len() > URL_DIMS_MAX_ENTRIES
-            && let Some(victim) = self.url_dims.iter().min_by_key(|(_, (_, _, t))| *t).map(|(k, _)| k.clone())
-        {
-            self.url_dims.remove(&victim);
-        }
-    }
-
-    pub(crate) fn get_dims(&self, url: &str) -> Option<(u32, u32)> {
-        let trimmed = url.trim();
-        self.url_dims
-            .get(trimmed)
-            .or_else(|| self.url_dims.get(&normalize_url(trimmed)))
-            .map(|&(w, h, _)| (w, h))
+        Self { entries: HashMap::new(), bytes: 0, tick: 0 }
     }
 
     pub(crate) fn get(&mut self, hash: u64, max_side: u32) -> Option<(u32, u32, Arc<Vec<u8>>)> {
@@ -409,14 +376,6 @@ impl MailNetProvider {
             return;
         }
         let dims = image_size(&bytes);
-        if let Some((w, h)) = dims
-            && w > 0
-            && h > 0
-            && (url.starts_with("http://") || url.starts_with("https://"))
-            && let Ok(mut cache) = self.cache.lock()
-        {
-            cache.insert_dims(&url, w, h);
-        }
         let px = dims.map_or(0, |(w, h)| {
             // Downscaled images consume at most max_side^2 pixels in memory.
             let (sw, sh) = if w > self.max_side || h > self.max_side {

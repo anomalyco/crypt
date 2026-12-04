@@ -293,6 +293,7 @@ fn dispatch(cl: &mut Client, c: &[&str], path: &Path) -> Result<()> {
             let e::Answer::RichBody(Some(b)) = cl.ask(e::Command::RichBody {
                 key: key.clone(),
                 message: m.to_string(),
+                passive: false,
             })?
             else {
                 return Err("HTML not cached".into());
@@ -1447,11 +1448,11 @@ fn dispatch(cl: &mut Client, c: &[&str], path: &Path) -> Result<()> {
                 let e::Answer::Reader(p) = cl.ask(e::Command::Reader { key: key.clone(), after: None })? else { return Err("bad reader".into()) };
                 let newest = p.messages.last().map(|m| m.header.id.clone());
                 for m in p.messages.iter().filter(|m| m.header.unread || Some(&m.header.id) == newest.as_ref()) {
-                    cl.ask(e::Command::RichBody { key: key.clone(), message: m.header.id.clone() })?;
+                    cl.ask(e::Command::RichBody { key: key.clone(), message: m.header.id.clone(), passive: false })?;
                 }
                 two.push(t.elapsed().as_secs_f64() * 1000.0);
                 let t = Instant::now();
-                let e::Answer::ReaderWithBodies { bodies, .. } = cl.ask(e::Command::ReaderWithBodies { key: key.clone(), after: None, bodies: None })? else { return Err("bad reply".into()) };
+                let e::Answer::ReaderWithBodies { bodies, .. } = cl.ask(e::Command::ReaderWithBodies { key: key.clone(), after: None, bodies: None, passive: false })? else { return Err("bad reply".into()) };
                 one.push(t.elapsed().as_secs_f64() * 1000.0);
                 count = bodies.len();
             }
@@ -1934,7 +1935,7 @@ fn dispatch(cl: &mut Client, c: &[&str], path: &Path) -> Result<()> {
         ["new-mail", args @ ..] => {
             // Test mail only: prints senders and subjects.
             let after = opt(args, "--after").map(str::parse).transpose()?.unwrap_or(0);
-            if let e::Answer::Arrivals(p) = cl.ask(e::Command::NewMail { after, limit: 100 })? {
+            if let e::Answer::Arrivals(p) = cl.ask(e::Command::NewMail { after, limit: 100, for_notification: false })? {
                 println!("arrivals={} last={}", p.items.len(), p.last);
                 for a in p.items {
                     println!("  seq={} from={:?} subject={:?}", a.seq, a.from, a.subject);

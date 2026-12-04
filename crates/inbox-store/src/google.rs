@@ -300,6 +300,14 @@ impl Store {
         }
         Ok(known.into_values().collect())
     }
+    /// Resolve a batch with primary-key lookups (the conversations key is account, id).
+    pub fn thread_owners(&self, ids: &[String]) -> Result<std::collections::BTreeMap<String, String>> {
+        let ids = serde_json::to_string(ids).map_err(|_| Error::Invalid("conversation ids"))?;
+        Ok(self.db.prepare_cached(
+            "SELECT c.id,c.a FROM accounts a CROSS JOIN json_each(?1) k
+             CROSS JOIN conversations c ON (c.a,c.id)=(a.id,k.value)"
+        )?.query_map([ids], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+    }
     pub fn thread_owner(&self, id: &str) -> Result<String> {
         Ok(self
             .db

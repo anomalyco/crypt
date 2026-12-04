@@ -9,7 +9,7 @@ use crate::{Result, Store};
 use rusqlite::{OptionalExtension, params};
 
 /// Index version: raise to rebuild every profile's search index once.
-const SEARCH_INDEX: i64 = 3;
+const SEARCH_INDEX: i64 = 4;
 /// Messages indexed per writer transaction; the rest follow in later ones.
 pub const INDEX_BATCH: usize = 2000;
 
@@ -438,7 +438,7 @@ impl Store {
         } else {
             None
         };
-        if built != Some(SEARCH_INDEX) {
+        if !matches!(built, Some(3 | SEARCH_INDEX)) {
             self.db.execute_batch("DROP TABLE IF EXISTS mail_fts;")?;
         }
         self.db.execute_batch(
@@ -450,6 +450,12 @@ impl Store {
              CREATE TRIGGER IF NOT EXISTS search_entry_u AFTER UPDATE OF conversation,preview ON entries BEGIN INSERT OR IGNORE INTO search_dirty VALUES(new.row_id); END;
              CREATE TRIGGER IF NOT EXISTS search_part_u AFTER UPDATE OF readable ON parts BEGIN INSERT OR IGNORE INTO search_dirty SELECT row_id FROM entries WHERE (a,id)=(new.a,new.entry); END;",
         )?;
+        if self.db.prepare("SELECT 1 FROM sqlite_master WHERE name='compose_headers'")?.exists([])? {
+            self.db.execute_batch("CREATE TRIGGER IF NOT EXISTS search_header_i AFTER INSERT ON compose_headers BEGIN
+                INSERT OR IGNORE INTO search_dirty SELECT row_id FROM entries WHERE (a,id)=(new.a,new.entry); END;
+                CREATE TRIGGER IF NOT EXISTS search_header_u AFTER UPDATE OF subject ON compose_headers WHEN old.subject IS NOT new.subject BEGIN
+                INSERT OR IGNORE INTO search_dirty SELECT row_id FROM entries WHERE (a,id)=(new.a,new.entry); END;")?;
+        }
         let v: Option<i64> = self.db.query_row("SELECT v FROM search_index", [], |r| r.get(0)).optional()?;
         if v != Some(SEARCH_INDEX) {
             let tx = self.db.unchecked_transaction()?;
@@ -470,13 +476,17 @@ impl Store {
             .prepare("SELECT row FROM search_dirty ORDER BY row DESC LIMIT ?1")?
             .query_map([INDEX_BATCH as i64], |r| r.get::<_, i64>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut read = tx.prepare(
+        // Minimal stores can index before provider header storage is installed.
+        let subject = if tx.prepare_cached("SELECT 1 FROM sqlite_master WHERE name='compose_headers'")?.exists([])? {
+            "coalesce((SELECT subject FROM compose_headers WHERE (a,entry)=(e.a,e.id)),c.title)"
+        } else { "c.title" };
+        let mut read = tx.prepare(&format!(
             "SELECT e.author||' '||coalesce(e.endpoint,''),
                (SELECT group_concat(r.name||' '||coalesce(r.endpoint,''),' ') FROM recipients r WHERE (r.a,r.entry)=(e.a,e.id)),
-               c.title,
+               {subject},
                coalesce((SELECT substr(readable,1,65536) FROM parts p WHERE (p.a,p.entry)=(e.a,e.id) AND p.readable IS NOT NULL ORDER BY p.mime='text/plain' DESC LIMIT 1),e.preview)
              FROM entries e JOIN conversations c ON (c.a,c.id)=(e.a,e.conversation) WHERE e.row_id=?1",
-        )?;
+        ))?;
         for row in &rows {
             tx.execute("DELETE FROM mail_fts WHERE rowid=?1", [row])?;
             if let Some((s, r, t, b)) = read
@@ -555,6 +565,16 @@ impl Store {
     pub fn search_all(&self, p: &Parsed, scope: &str, now_ms: i64) -> Result<HitPage> {
         self.search_all_in(p, scope, now_ms, None)
     }
+    /// All keys matching the additional text inside a recent inbox. The tab intersection
+    /// happens before paging; applying the ordinary search's display cap first would lose rows.
+    pub fn inbox_search_keys(&self, p: &Parsed, scope: &str, now_ms: i64) -> Result<Vec<Hit>> {
+        if !scope.starts_with(inbox_api::SPLIT_SCOPE) { return Err(crate::Error::Invalid("inbox split scope")); }
+        let matches = self.search_query(p, scope, 0, i64::MAX as usize, now_ms, false, None)?;
+        if !p.rejected.is_empty() || !matches.rejected.is_empty() {
+            return Err(crate::Error::Invalid("rejected inbox split filter"));
+        }
+        Ok(matches.hits)
+    }
     /// As search_all, but a search whose words are worth ranking (not filters alone, not one
     /// or two letters, not the person's own name) comes best first: the words matched with
     /// their other forms and near spellings (`Store::term_variants`), each conversation ranked
@@ -571,50 +591,9 @@ impl Store {
         page.total = page.hits.len();
         Ok(page)
     }
-    #[allow(clippy::too_many_arguments, reason = "one query, each argument a distinct part of it")]
-    fn search_query(&self, p: &Parsed, scope: &str, offset: usize, limit: usize, now_ms: i64, count: bool, cache: Option<&crate::intent::Cache>) -> Result<HitPage> {
+    fn entry_filters(&self, p: &Parsed, now_ms: i64, args: &mut Vec<rusqlite::types::Value>,
+        cond: &mut Vec<String>, rejected: &mut Vec<(String, &'static str)>) -> Result<()> {
         use rusqlite::types::Value;
-        let mut rejected = vec![];
-        let visible = "SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic')";
-        let mut args: Vec<Value> = vec![];
-        let mut cond = vec![format!("e.a IN({visible})")];
-        let split = scope.strip_prefix(inbox_api::SPLIT_SCOPE);
-        let scope = split.unwrap_or(scope);
-        let account = scope.strip_prefix("@account:");
-        if let Some(id) = account {
-            args.push(Value::Text(id.to_owned()));
-            cond.push("e.a=?1".into());
-        }
-        let scope = if account.is_some() { "@everywhere" } else { scope };
-        let expr = match_expr(p);
-        let fts = expr.is_some();
-        // Short or filter-only queries are newest first; others rank by bm25 with the sender
-        // (40) and subject (30) far above recipients (8) and body (1), scaled down with age
-        // (half weight at a year), so a name or subject match beats a passing mention.
-        // So is one that is only the person's own name or address: it is on all their mail, and
-        // says nothing of which comes first.
-        let short = !fts || p.terms.iter().all(|(t, _, prefix)| *prefix && t.chars().count() < 3) || self.names_the_person(p)?;
-        // Ranked only when the caller brought what the words mean (search_all_with) and there
-        // is text worth ranking: a letter or two, a filter by itself or the person's own name
-        // is not. Its match takes each word's other forms and near spellings too (ranked_expr).
-        let cache = cache.filter(|_| fts && !short);
-        let (expr, words) = if cache.is_some() { ranked_expr(self, p)? } else { (expr, vec![]) };
-        // Only text decides the match (no filter or mailbox narrows it later), so the best
-        // 20,000 text matches hold the first 1,000 conversations.
-        let f0 = &p.filters;
-        let plain = account.is_none() && f0.before_ms.is_none() && f0.after_ms.is_none() && f0.unread.is_none() && f0.starred.is_none() && f0.attachment.is_none() && f0.mailbox.is_empty() && f0.filename.is_empty() && f0.waiting.is_none() && matches!(scope, "@live" | "@everywhere");
-        let mut with = String::new();
-        if let Some(x) = &expr {
-            args.push(Value::Text(x.clone()));
-            with = format!(
-                // Ranked: only the 20,000 best text matches go on to be joined, dated and grouped
-                // (a common word at 500,000 messages took 340 ms; a page needs the best 1,000).
-                "WITH m AS MATERIALIZED (SELECT rowid id,{} r FROM mail_fts WHERE mail_fts MATCH ?{}{}) ",
-                if short { "0.0" } else { "bm25(mail_fts,40.0,8.0,30.0,1.0)" },
-                args.len(),
-                if short || !plain { "" } else { " ORDER BY r LIMIT 20000" }
-            );
-        }
         let f = &p.filters;
         if let Some(b) = f.before_ms {
             args.push(Value::Integer(b));
@@ -671,6 +650,53 @@ impl Store {
                 role.map(|r| format!(" OR b.role='{r}'")).unwrap_or_default()
             ));
         }
+        Ok(())
+    }
+    #[allow(clippy::too_many_arguments, reason = "one query, each argument a distinct part of it")]
+    fn search_query(&self, p: &Parsed, scope: &str, offset: usize, limit: usize, now_ms: i64, count: bool, cache: Option<&crate::intent::Cache>) -> Result<HitPage> {
+        use rusqlite::types::Value;
+        let mut rejected = vec![];
+        let visible = "SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic')";
+        let mut args: Vec<Value> = vec![];
+        let mut cond = vec![format!("e.a IN({visible})")];
+        let split = scope.strip_prefix(inbox_api::SPLIT_SCOPE);
+        let scope = split.unwrap_or(scope);
+        let account = scope.strip_prefix("@account:");
+        if let Some(id) = account {
+            args.push(Value::Text(id.to_owned()));
+            cond.push("e.a=?1".into());
+        }
+        let scope = if account.is_some() { "@everywhere" } else { scope };
+        let expr = match_expr(p);
+        let fts = expr.is_some();
+        // Short or filter-only queries are newest first; others rank by bm25 with the sender
+        // (40) and subject (30) far above recipients (8) and body (1), scaled down with age
+        // (half weight at a year), so a name or subject match beats a passing mention.
+        // So is one that is only the person's own name or address: it is on all their mail, and
+        // says nothing of which comes first.
+        let short = split.is_some() || !fts || p.terms.iter().all(|(t, _, prefix)| *prefix && t.chars().count() < 3) || self.names_the_person(p)?;
+        // Ranked only when the caller brought what the words mean (search_all_with) and there
+        // is text worth ranking: a letter or two, a filter by itself or the person's own name
+        // is not. Its match takes each word's other forms and near spellings too (ranked_expr).
+        let cache = cache.filter(|_| fts && !short);
+        let (expr, words) = if cache.is_some() { ranked_expr(self, p)? } else { (expr, vec![]) };
+        // Only text decides the match (no filter or mailbox narrows it later), so the best
+        // 20,000 text matches hold the first 1,000 conversations.
+        let f0 = &p.filters;
+        let plain = account.is_none() && f0.before_ms.is_none() && f0.after_ms.is_none() && f0.unread.is_none() && f0.starred.is_none() && f0.attachment.is_none() && f0.mailbox.is_empty() && f0.filename.is_empty() && f0.waiting.is_none() && matches!(scope, "@live" | "@everywhere");
+        let mut with = String::new();
+        if let Some(x) = &expr {
+            args.push(Value::Text(x.clone()));
+            with = format!(
+                // Ranked: only the 20,000 best text matches go on to be joined, dated and grouped
+                // (a common word at 500,000 messages took 340 ms; a page needs the best 1,000).
+                "WITH m AS MATERIALIZED (SELECT rowid id,{} r FROM mail_fts WHERE mail_fts MATCH ?{}{}) ",
+                if short { "0.0" } else { "bm25(mail_fts,40.0,8.0,30.0,1.0)" },
+                args.len(),
+                if short || !plain { "" } else { " ORDER BY r LIMIT 20000" }
+            );
+        }
+        self.entry_filters(p, now_ms, &mut args, &mut cond, &mut rejected)?;
         // Scope: a list scope narrows to its conversations; "@everywhere" keeps spam and trash.
         // Drive from the FTS matches and look entries up by row (never the other way round).
         let recent_date = if split.is_some() {
@@ -684,7 +710,7 @@ impl Store {
         let filt = cond.join(" AND ");
         // A short query that few messages match is cheaper to drive from its matches.
         let few = match &expr {
-            Some(x) if short => self.db.query_row("SELECT count(*) FROM (SELECT 1 FROM mail_fts WHERE mail_fts MATCH ?1 LIMIT 5000)", [x], |r| r.get::<_, usize>(0))? < 5000,
+            Some(x) if short && split.is_none() => self.db.query_row("SELECT count(*) FROM (SELECT 1 FROM mail_fts WHERE mail_fts MATCH ?1 LIMIT 5000)", [x], |r| r.get::<_, usize>(0))? < 5000,
             _ => false,
         };
         let (count_sql, page_sql) = if short && !few {
@@ -1013,4 +1039,172 @@ pub fn ranges(text: &str, words: &[String]) -> Vec<(usize, usize)> {
         }
     }
     merged
+}
+
+impl Store {
+    pub fn message_headers(&self, account: &str, id: &str) -> Result<inbox_api::MessageHeaders> {
+        let row = self
+            .db
+            .prepare_cached(
+                "SELECT nullif(mid,''),reply_to,unsub,delivered_to
+            FROM compose_headers WHERE a=?1 AND entry=?2",
+            )?
+            .query_row([account, id], |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            })
+            .optional()?;
+        let Some((mid, reply, list_unsubscribe, delivery)) = row else {
+            return Ok(Default::default());
+        };
+        let parse = |s: &str| {
+            serde_json::from_str(s).map_err(|_| crate::Error::Invalid("invalid header list"))
+        };
+        Ok(inbox_api::MessageHeaders {
+            message_id_header: mid.map(|m| format!("<{}>", m.trim_matches(['<', '>']))),
+            reply_to: if reply.is_empty() {
+                vec![]
+            } else {
+                parse(&reply)?
+            },
+            list_unsubscribe,
+            delivered_to: delivery.as_deref().map(parse).transpose()?,
+        })
+    }
+
+    /// UNION by entry identity before sorting/paging. A provider can match a word
+    /// in an uncached body; re-running FTS alone would silently lose that hit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn message_hits(
+        &self,
+        p: &Parsed,
+        scope: &str,
+        now: i64,
+        remote: &[inbox_api::Key],
+        within: Option<&[inbox_api::Key]>,
+        after: Option<(i64, String, String)>,
+        limit: usize,
+        conversations: bool,
+    ) -> Result<(Vec<inbox_api::MessageHit>, usize)> {
+        use rusqlite::types::Value;
+        let mut args = vec![];
+        let mut local = vec![];
+        if let Some(expr) = match_expr(p) {
+            args.push(Value::Text(expr));
+            local.push("e.row_id IN (SELECT rowid FROM mail_fts WHERE mail_fts MATCH ?1)".into());
+        }
+        self.entry_filters(p, now, &mut args, &mut local, &mut vec![])?;
+        let mut matched = if local.is_empty() {
+            "1".into()
+        } else {
+            local.join(" AND ")
+        };
+        if !remote.is_empty() {
+            args.push(Value::Text(crate::submission::json(&remote)?));
+            matched = format!(
+                "({matched}) OR (e.a,e.id) IN (SELECT value->>'account',value->>'id' FROM json_each(?{}))",
+                args.len()
+            );
+        }
+        let mut conditions = vec![format!("({matched})"), "e.a IN (SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic'))".into()];
+        if let Some(a) = scope.strip_prefix("@account:") {
+            args.push(Value::Text(a.into()));
+            conditions.push(format!("e.a=?{}", args.len()));
+        } else if scope != "@everywhere" {
+            args.push(Value::Text(scope.into()));
+            let n = args.len();
+            conditions.push(format!("EXISTS(SELECT 1 FROM scope_slot x WHERE (x.scope,x.a,x.id)=(?{n},e.a,e.conversation))"));
+            // Split tabs select whole conversations. An ordinary mailbox search for
+            // messages must not return a sibling filed only in a different mailbox.
+            if !conversations && within.is_none() {
+                let pending = self.db.prepare_cached("SELECT 1 FROM ops WHERE state='queued' UNION ALL SELECT 1 FROM write_job WHERE state IN ('queued','handed','sending','uncertain','waiting','accepted') LIMIT 1")?.exists([])?;
+                let edges = if pending { "write_memberships" } else { "memberships" };
+                let member = format!("SELECT 1 FROM {edges} m JOIN collections b ON (b.a,b.id)=(m.a,m.box)
+                    WHERE (m.a,m.entry)=(e.a,e.id)");
+                if scope != "@trash" && scope != "@junk" {
+                    conditions.push(format!("NOT EXISTS({member} AND b.role IN ('trash','junk'))"));
+                }
+                match scope {
+                    "@live" => (),
+                    "@starred" => conditions.push("e.starred".into()),
+                    "@inboxes" => conditions.push(format!("EXISTS({member} AND b.role='inbox')")),
+                    "@sent" | "@drafts" | "@trash" | "@junk" => conditions.push(format!("EXISTS({member} AND '@'||b.role=?{n})")),
+                    _ => conditions.push(format!("(EXISTS({member} AND b.id=?{n}) OR EXISTS(SELECT 1 FROM collections b JOIN accounts a ON a.id=b.a WHERE b.a=e.a AND b.id=?{n} AND b.role='all' AND a.filing='labels'))")),
+                }
+            }
+        }
+        if let Some(keys) = within {
+            args.push(Value::Text(crate::submission::json(&keys)?));
+            conditions.push(format!("(e.a,e.conversation) IN (SELECT value->>'account',value->>'id' FROM json_each(?{}))",args.len()));
+        }
+        let group = if conversations {
+            ",row_number() OVER(PARTITION BY e.a,e.conversation ORDER BY e.date_ms DESC,e.id DESC) AS pick"
+        } else {
+            ""
+        };
+        let keep = if conversations { " WHERE pick=1" } else { "" };
+        let mut sql = format!("WITH hits AS (SELECT e.a,e.id,e.conversation,e.date_ms {group} FROM entries e WHERE {}),
+            counted AS (SELECT a,id,conversation,date_ms,count(*) OVER() AS total FROM hits{keep})
+            SELECT a,id,conversation,date_ms,total FROM counted",conditions.join(" AND "));
+        if let Some((ms, a, id)) = after {
+            let n = args.len();
+            args.extend([Value::Integer(ms), Value::Text(a), Value::Text(id)]);
+            sql.push_str(&format!(
+                " WHERE (date_ms,a,id)<(?{},?{},?{})",
+                n + 1,
+                n + 2,
+                n + 3
+            ));
+        }
+        args.push(Value::Integer(limit as i64));
+        sql.push_str(&format!(
+            " ORDER BY date_ms DESC,a DESC,id DESC LIMIT ?{}",
+            args.len()
+        ));
+        let mut hits = Vec::new();
+        let mut total = 0;
+        let mut stmt = self.db.prepare_cached(&sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(args))?;
+        while let Some(row) = rows.next()? {
+            let a: String = row.get(0)?;
+            let id: String = row.get(1)?;
+            let (subject,snippet,from,unread)=self.db.prepare_cached("SELECT coalesce(h.subject,c.title),coalesce(nullif(e.preview,''),s.text,''),e.author,e.endpoint,e.unread
+                FROM entries e JOIN conversations c ON (c.a,c.id)=(e.a,e.conversation)
+                LEFT JOIN compose_headers h ON (h.a,h.entry)=(e.a,e.id) LEFT JOIN imap_snippet s ON (s.a,s.entry)=(e.a,e.id)
+                WHERE e.a=?1 AND e.id=?2")?.query_row([&a,&id],|r| Ok((r.get(0)?,r.get(1)?,inbox_api::mail::Person{name:r.get(2)?,address:r.get(3)?},r.get(4)?)))?;
+            let (mut to, mut cc) = (Vec::new(), Vec::new());
+            let mut recipients=self.db.prepare_cached("SELECT role,name,endpoint FROM recipients WHERE a=?1 AND entry=?2 ORDER BY role,ordinal")?;
+            let mut people = recipients.query([&a, &id])?;
+            while let Some(person) = people.next()? {
+                let list = match person.get::<_, String>(0)?.as_str() {
+                    "to" => &mut to,
+                    "cc" => &mut cc,
+                    _ => continue,
+                };
+                list.push(inbox_api::mail::Person {
+                    name: person.get(1)?,
+                    address: person.get(2)?,
+                });
+            }
+            total = row.get(4)?;
+            hits.push(inbox_api::MessageHit {
+                headers: self.message_headers(&a, &id)?,
+                account: a,
+                message_id: id,
+                conversation_id: row.get(2)?,
+                date_ms: row.get(3)?,
+                subject,
+                snippet,
+                from,
+                to,
+                cc,
+                unread,
+            });
+        }
+        Ok((hits, total))
+    }
 }

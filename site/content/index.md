@@ -37,6 +37,16 @@ Crypt's use and transfer to any other app of information received from Google AP
 - Linux arm64 (AppImage): https://anoma.ly/release/crypt/desktop/dev/linux-arm64-appimage
 - Linux install script (run with `CRYPT_CHANNEL=dev bash install-crypt.sh`): https://anoma.ly/release/crypt/desktop/dev/linux-install
 
+### Headless Linux server
+
+Point your HTTPS proxy at Crypt’s loopback service, then run:
+
+```sh
+curl -fsSL %VITE_SITE_URL%/install | CRYPT_CHANNEL=dev sh -s -- --server --host mail.example.com
+```
+
+Open the one-time sign-in link the installer prints. The server starts at boot and needs no desktop.
+
 ## Policies
 
 - Privacy policy: https://anoma.ly/crypt/privacy/

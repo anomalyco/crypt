@@ -440,7 +440,10 @@ impl Mail {
         self.list.begin_batch();
         for k in &held {
             match &what {
-                _ if leaving => self.list.remove(&Item::Thread(k.clone())),
+                _ if leaving => {
+                    self.cache_drop_key(k);
+                    self.list.remove(&Item::Thread(k.clone()));
+                }
                 Bulk::Star(v) => {
                     if let Some(s) = self.list.summary_mut(k) {
                         s.facts.starred = *v;

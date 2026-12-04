@@ -156,7 +156,7 @@ fn skip(chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>, end: usize) 
 fn web(s: &str) -> bool {
     ["http://", "https://", "www."].iter().any(|p| s.get(..p.len()).is_some_and(|h| h.eq_ignore_ascii_case(p)))
 }
-/// Whether an address at `at` starts a word: a URL-like substring inside a word is not a separate URL.
+/// Whether an address at `at` starts a word: "xhttps://…" and "me@www.x" are words, not addresses.
 fn word_start(s: &str, at: usize) -> bool {
     s[..at]
         .chars()

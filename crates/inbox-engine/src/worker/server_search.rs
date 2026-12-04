@@ -1,35 +1,48 @@
-//! Round 13: search run by the providers themselves (IMAP SEARCH) for the IMAP and Microsoft
-//! accounts of a scope: mail not downloaded or indexed here yet is found, fetched (headers, as a
-//! sync would) and answered as list rows marked server (docs/engine.md "Round 13").
+//! Fetch matching headers without advancing the provider's sync checkpoint. Use
+//! Gmail's native q= once per account and IMAP SEARCH once per selected folder.
 use super::*;
 
-/// Per account: the keys the server found and the changes read for those not here yet.
-pub(super) type Results = Vec<(String, Result<(Vec<String>, Vec<s::Change>)>)>;
-/// One account's part: its key, its source, the folders to search, the messages it has here.
-type Plan = (String, google::Remote, Vec<String>, std::collections::HashSet<String>);
+#[derive(Default)]
+pub(super) struct AccountHits {
+    keys: Vec<String>,
+    headers: Vec<(String, Vec<s::Change>)>,
+    partial: bool,
+}
+pub(super) type Results = Vec<(String, Result<AccountHits>)>;
 
 impl Worker {
-    pub(super) fn search_server(&mut self, id: u64, text: &str, scope: &str, limit: usize) -> Result<()> {
-        if text.trim().is_empty() || text.len() > 1024 {
+    pub(super) fn search_server(
+        &mut self,
+        id: u64,
+        text: &str,
+        scope: &str,
+        limit: usize,
+    ) -> Result<()> {
+        if text.len() > 2048 {
             return Err(Fault::Invalid);
         }
+        let limit = limit.clamp(1, 200);
         let clock = LocalClock::now();
         let p = inbox_store::search::parse(text, clock.now_ms, i64::from(clock.offset_s) * 1000);
         let cat = self.store.catalog()?;
-        let imap: BTreeMap<String,String> = self.store.imap_accounts()?.into_iter().map(|c| (c.name,c.caps)).collect();
-        let mut not_searched: Vec<(String, String)> = vec![];
-        // Accounts of the scope: a mailbox's own account, else every visible account.
-        let own = cat.boxes.iter().find(|b| b.id == scope).map(|b| b.account.clone());
-        let accounts: Vec<String> = cat.accounts.iter().map(|a| a.id.clone()).filter(|a| own.as_ref().is_none_or(|o| o == a)).collect();
-        let why = if p.order.iter().any(|o| o.2) {
-            Some("orNotOnServer")
-        } else if p.filters.attachment.is_some() || !p.filters.mailbox.is_empty() || p.filters.waiting.is_some() {
-            Some("filterNotOnServer")
-        } else {
-            None
-        };
-        let q = s::RemoteQuery {
-            collection_scope: own.is_some(),
+        let own = scope.strip_prefix("@account:").or_else(|| {
+            cat.boxes
+                .iter()
+                .find(|b| b.id == scope)
+                .map(|b| b.account.as_str())
+        });
+        let account_wide = scope.starts_with("@account:");
+        let everywhere = account_wide || scope == "@everywhere";
+        let imap: BTreeMap<_, _> = self
+            .store
+            .imap_accounts()?
+            .into_iter()
+            .map(|c| (c.name, c.caps))
+            .collect();
+        let template = s::RemoteQuery {
+            query: text.into(),
+            include_spam_trash: everywhere || !matches!(scope, "@live" | "@inboxes"),
+            collection_scope: own.is_some() && !account_wide,
             text: p.terms.iter().map(|t| t.0.clone()).collect(),
             from: p.filters.from.clone(),
             to: p.filters.to.clone(),
@@ -40,123 +53,220 @@ impl Worker {
             starred: p.filters.starred,
             collection: None,
             continuation: None,
-            limit: limit.clamp(1, 200),
+            limit,
         };
-        let mut plans: Vec<Plan> = vec![];
-        for a in accounts {
-            let Some(caps) = imap.get(&a) else {
-                not_searched.push((a, "notImap".into()));
-                continue;
-            };
-            if let Some(w) = why {
-                not_searched.push((a, w.into()));
+        let mut plans = Vec::new();
+        let mut not_searched = Vec::new();
+        for account in &cat.accounts {
+            let a = &account.id;
+            if own.is_some_and(|owner| owner != a) {
                 continue;
             }
-            let all_mail = caps.split_whitespace().any(|c| c.eq_ignore_ascii_case("X-GM-EXT-1"))
-                && cat.boxes.iter().any(|b| b.account == a && b.role == "archive" && !b.assigned);
-            let role_of = |b: &inbox_store::projection::BoxInfo| b.role.clone();
-            let folders: Vec<String> = cat
-                .boxes
-                .iter()
-                .filter(|b| b.account == a)
-                .filter(|b| match scope {
-                    _ if own.is_some() => b.id == scope,
-                    "@everywhere" if all_mail => matches!(b.role.as_str(), "archive" | "junk" | "trash"),
-                    "@live" if all_mail => b.role == "archive",
-                    "@everywhere" => true,
-                    "@inboxes" | "@inbox" => role_of(b) == "inbox",
-                    "@sent" => role_of(b) == "sent",
-                    "@drafts" => role_of(b) == "drafts",
-                    "@trash" => role_of(b) == "trash",
-                    "@spam" | "@junk" => role_of(b) == "junk",
-                    _ => !matches!(role_of(b).as_str(), "trash" | "junk"),
-                })
-                .map(|b| b.id.clone())
-                .take(64)
-                .collect();
-            let remote = match self.remote(&a) {
-                Ok(r) => r,
-                Err(f) => {
-                    not_searched.push((a, format!("{f:?}")));
-                    continue;
-                }
+            let is_imap = imap.contains_key(a);
+            if account.kind != "google" && !is_imap {
+                not_searched.push((a.clone(), "noProviderSearch".into()));
+                continue;
+            }
+            if p.filters.waiting.is_some()
+                || is_imap
+                    && (p.filters.attachment.is_some()
+                        || !p.filters.mailbox.is_empty()
+                        || !p.filters.filename.is_empty()
+                        || p.order.iter().any(|o| o.2))
+            {
+                not_searched.push((a.clone(), "filterNotOnServer".into()));
+                continue;
+            }
+            let mut q = template.clone();
+            let boxes = cat.boxes.iter().filter(|b| b.account == *a);
+            let all_mail = imap.get(a).is_some_and(|caps| {
+                caps.split_whitespace()
+                    .any(|c| c.eq_ignore_ascii_case("X-GM-EXT-1"))
+            }) && boxes.clone().any(|b| b.role == "archive" && !b.assigned);
+            let folders: Vec<Option<String>> = if !is_imap && (everywhere || scope == "@live") {
+                vec![None]
+            } else if !is_imap && scope == "@starred" {
+                q.query = format!("is:starred {}", q.query);
+                vec![None]
+            } else {
+                boxes
+                    .filter(|b| match scope {
+                        _ if q.collection_scope => b.id == scope,
+                        _ if everywhere && all_mail => {
+                            matches!(b.role.as_str(), "archive" | "junk" | "trash")
+                        }
+                        _ if everywhere => true,
+                        "@live" if all_mail => b.role == "archive",
+                        "@live" | "@starred" => !matches!(b.role.as_str(), "trash" | "junk"),
+                        "@inboxes" | "@inbox" => b.role == "inbox",
+                        "@sent" => b.role == "sent",
+                        "@drafts" => b.role == "drafts",
+                        "@trash" => b.role == "trash",
+                        "@spam" | "@junk" => b.role == "junk",
+                        _ => false,
+                    })
+                    .map(|b| Some(b.id.clone()))
+                    .collect()
             };
-            let known = self.store.entry_ids(&a)?;
-            plans.push((a, remote, folders, known));
+            if folders.is_empty() {
+                not_searched.push((a.clone(), "noMatchingMailbox".into()));
+                continue;
+            }
+            if is_imap && scope == "@starred" {
+                q.starred = Some(true);
+            }
+            match self.remote(a) {
+                Ok(remote) => plans.push((a.clone(), remote, folders, q)),
+                Err(f) => not_searched.push((a.clone(), f.to_string())),
+            }
         }
         let dir = self.dir.clone();
-        let scope = scope.to_owned();
         self.server_searches += 1;
         self.jobs.spawn(async move {
-            let mut results = vec![];
-            for (a, remote, folders, known) in plans {
-                let r = Lane::new(Priority::Interactive)
-                    .run(async {
+            let mut results = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            for (a, remote, folders, q) in plans {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    not_searched.push((a, "searchDeadline".into()));
+                    continue;
+                }
+                let search = Lane::new(Priority::Interactive);
+                let result = tokio::time::timeout(
+                    remaining.min(Duration::from_secs(20)),
+                    search.run(async {
                         let (src, _, _) = remote.open_source(&dir, false).await?;
-                        let mut keys: Vec<String> = vec![];
-                        for f in folders {
+                        let mut hits = AccountHits::default();
+                        let mut seen = std::collections::HashSet::new();
+                        let mut searched = false;
+                        hits.partial = folders.len() > 64;
+                        for f in folders.into_iter().take(64) {
                             let mut one = q.clone();
-                            one.collection = Some(f);
+                            one.collection = f;
                             match src.search(one).await {
-                                Ok(page) => keys.extend(page.entries),
-                                // A folder the server won't search (or a word it can't take): the rest go on.
-                                Err(s::SourceError::Unsupported | s::SourceError::Gone) => {}
+                                Ok(page) => {
+                                    searched = true;
+                                    hits.partial |= !page.complete;
+                                    hits.keys.extend(
+                                        page.entries.into_iter().filter(|k| seen.insert(k.clone())),
+                                    );
+                                }
+                                Err(s::SourceError::Gone | s::SourceError::Unsupported) => {
+                                    hits.partial = true
+                                }
                                 Err(e) => return Err(Fault::from(e)),
                             }
                         }
-                        let mut unique = std::collections::HashSet::new();
-                        keys.retain(|key| unique.insert(key.clone()));
-                        // Not downloaded yet: read now, as a sync would (headers).
-                        let mut changes = vec![];
-                        for k in keys.iter().filter(|k| !known.contains(*k)).take(200) {
-                            match src.reread(k).await {
-                                Ok(c) => changes.extend(c),
+                        if !searched {
+                            return Err(Fault::Invalid);
+                        }
+                        // Never carry a WAL reader over a network wait.
+                        let missing = {
+                            let store = Store::open(&dir, false)?;
+                            let mut missing = Vec::new();
+                            for k in &hits.keys {
+                                if store.entry_conversation(&a, k)?.is_none() {
+                                    missing.push(k.clone());
+                                }
+                            }
+                            missing
+                        };
+                        hits.partial |= missing.len() > limit;
+                        for k in missing.into_iter().take(limit) {
+                            match src.reread(&k).await {
+                                Ok(changes) => hits.headers.push((k, changes)),
                                 Err(s::SourceError::Gone) => {}
                                 Err(e) => return Err(Fault::from(e)),
                             }
                         }
-                        Ok::<_, Fault>((keys, changes))
-                    })
-                    .await;
-                results.push((a, r));
+                        Ok(hits)
+                    }),
+                )
+                .await
+                .unwrap_or(Err(Fault::Offline));
+                results.push((a, result));
             }
-            Done::ServerSearch { id, scope, results, not_searched }
+            Done::ServerSearch {
+                id,
+                results,
+                not_searched,
+            }
         });
         Ok(())
     }
-    pub(super) fn finish_server_search(&mut self, id: u64, scope: String, results: Results, mut not_searched: Vec<(String, String)>) {
+
+    pub(super) fn finish_server_search(
+        &mut self,
+        id: u64,
+        results: Results,
+        mut not_searched: Vec<(String, String)>,
+    ) {
         self.server_searches = self.server_searches.saturating_sub(1);
-        let r = (|| -> Result<Answer> {
-            let mut searched = vec![];
-            let mut convs: Vec<Key> = vec![];
-            let mut touched = vec![];
+        let result = (|| -> Result<Answer> {
+            let ran = !results.is_empty();
+            let mut searched = Vec::new();
+            let mut partial = Vec::new();
+            let mut messages = Vec::new();
+            let mut convs = std::collections::BTreeSet::new();
+            let mut touched = Vec::new();
             for (a, r) in results {
-                match r {
-                    Ok((keys, changes)) => {
-                        if !changes.is_empty() {
-                            self.store.ingest_target(&a, changes)?;
-                            touched.push(a.clone());
-                        }
-                        for k in keys {
-                            if let Some(c) = self.store.entry_conversation(&a, &k)? {
-                                let key = Key::new(&a, &c);
-                                if !convs.contains(&key) {
-                                    convs.push(key);
-                                }
-                            }
-                        }
-                        searched.push(a);
+                let hits = match r {
+                    Ok(h) => h,
+                    Err(f) => {
+                        not_searched.push((a, f.to_string()));
+                        continue;
                     }
-                    Err(f) => not_searched.push((a, format!("{f:?}"))),
+                };
+                let mut changes = Vec::new();
+                for (key, headers) in hits.headers {
+                    // A concurrent sync may already have stored (and hydrated) it.
+                    if self.store.entry_conversation(&a, &key)?.is_none() {
+                        changes.extend(headers);
+                    }
                 }
+                if !changes.is_empty() {
+                    self.store.ingest_target(&a, changes)?;
+                    touched.push(a.clone());
+                }
+                for id in hits.keys {
+                    if let Some(c) = self.store.entry_conversation(&a, &id)? {
+                        convs.insert(Key::new(&a, c));
+                        messages.push(Key::new(&a, id));
+                    }
+                }
+                if hits.partial {
+                    partial.push(a.clone());
+                }
+                searched.push(a);
             }
             if !touched.is_empty() {
                 self.changed(touched, vec![], true, true, true, false)?;
             }
-            let mut rows = crate::list::summaries(&self.store, &scope, &convs)?;
-            rows.sort_by_key(|x| std::cmp::Reverse(x.facts.date));
-            Ok(Answer::ServerSearch(ServerSearch { hits: rows.into_iter().map(|row| SearchHit { row, matches: Matches::default(), server: true }).collect(), searched, not_searched }))
+            let keys = convs
+                .into_iter()
+                .map(|k| inbox_store::search::Hit {
+                    account: k.account,
+                    conversation: k.id,
+                })
+                .collect::<Vec<_>>();
+            let mut rows = crate::list::hit_rows(&self.store, &keys)?;
+            rows.sort_by_key(|r| std::cmp::Reverse(r.facts.date));
+            Ok(Answer::ServerSearch(ServerSearch {
+                ran,
+                hits: rows
+                    .into_iter()
+                    .map(|row| SearchHit {
+                        row,
+                        matches: Matches::default(),
+                        server: true,
+                    })
+                    .collect(),
+                messages,
+                searched,
+                partial,
+                not_searched,
+            }))
         })();
-        self.reply(id, r);
+        self.reply(id, result);
     }
 }

@@ -21,10 +21,10 @@ pub trait SecretStore {
 #[cfg(target_os = "linux")]
 mod linux_files;
 #[cfg(target_os = "linux")]
-pub use linux_files::{enable as enable_file_credentials, has_secret_service, label_accounts};
+pub use linux_files::{enable as enable_file_credentials, has_secret_service};
 
 pub const SERVICE: &str = "ly.anoma.inbox.imap";
-/// What this process may do with the credential store (round 11): every crypt command
+/// What this process may do with the credential store (round 11): every inboxctl command
 /// declares it, and the engine lowers it for a copy of a profile. Test profiles' private files
 /// aren't the credential store and aren't governed by it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -274,15 +274,6 @@ pub fn open_in(
     fixture: bool,
     file: bool,
 ) -> Result<Box<dyn SecretStore>> {
-    open_labeled(_dir, service, key, host, fixture, file, None)
-}
-
-/// Keep using the opaque handle for lookup; only the item's display label names the mailbox.
-pub fn open_account(dir: &Path, key: &str, host: &str, fixture: bool, file: bool, address: &str) -> Result<Box<dyn SecretStore>> {
-    open_labeled(dir, SERVICE, key, host, fixture, file, Some(address))
-}
-
-fn open_labeled(_dir: &Path, service: &'static str, key: &str, host: &str, fixture: bool, file: bool, _address: Option<&str>) -> Result<Box<dyn SecretStore>> {
     if key.len() != 36 || !key.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-') {
         return Err("invalid credential handle".into());
     }
@@ -336,7 +327,7 @@ fn open_labeled(_dir: &Path, service: &'static str, key: &str, host: &str, fixtu
     #[cfg(target_os = "windows")]
     let backend: Arc<keyring_core::CredentialStore> = windows_native_keyring_store::Store::new()?;
     #[cfg(target_os = "linux")]
-    return linux_files::open(_dir, service, key, _address);
+    return linux_files::open(_dir, service, key);
     #[cfg(target_os = "macos")]
     {
         Ok(Box::new(Governed(Box::new(Keychain(keyring_core::Entry::new_in_store(
@@ -685,10 +676,10 @@ fn unlink(path: &Path) -> Result<()> {
 pub const HELPER_REQUIREMENT: &str = concat!(
     "identifier \"ly.anoma.inbox.inboxctl\" and (", include_str!("../../../.github/release/macos-mail.req"), ")"
 );
-/// Whether this program is the released, signed crypt helper (checked by the system against
+/// Whether this program is the released, signed inboxctl helper (checked by the system against
 /// the running code; false for a debug, ad-hoc or unsigned build).
 pub fn signed_release_helper() -> bool {
-    // A Developer ID-signed debug crypt (bundle-mac.sh --sign-debug) carries the same
+    // A Developer ID-signed debug inboxctl (bundle-mac.sh --sign-debug) carries the same
     // identifier and team as the release, so the requirement alone would let it through (Mac
     // round 15, the same hole the app's guard had in round 13). A debug build passes only while
     // it keeps every secret in a test keychain (INBOX_TEST_KEYCHAIN), so it can be rehearsed on

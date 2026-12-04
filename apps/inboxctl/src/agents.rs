@@ -47,7 +47,7 @@ pub fn run(profile: &Path, c: &[&str]) -> Result<()> {
             let row = call(profile, "PUT", &format!("/api/agents/clients/{id}"), Some(&json!({ *tier: *verb == "allow" })))?;
             println!("client={} send={} manage={}", row.get("id").and_then(Value::as_str).unwrap_or(id), row.get("send").and_then(Value::as_bool).unwrap_or(false), row.get("manage").and_then(Value::as_bool).unwrap_or(false));
         }
-        ["agents", "forget", id] => return Err(format!("forgetting {id} removes it and what it was allowed: run \"crypt agents forget {id} --confirm\" if that is what you mean. Nothing was changed.").into()),
+        ["agents", "forget", id] => return Err(format!("forgetting {id} removes it and what it was allowed: run \"inboxctl agents forget {id} --confirm\" if that is what you mean. Nothing was changed.").into()),
         ["agents", "forget", id, "--confirm"] => {
             call(profile, "DELETE", &format!("/api/agents/clients/{id}"), None)?;
             println!("forgot client={id}");
@@ -84,7 +84,7 @@ fn tool(profile: &Path, name: &str, arguments: Option<&str>) -> Result<()> {
 fn control(profile: &Path, name: &str, arguments: Option<&str>) -> Result<()> {
     let catalog = command_catalog();
     if !catalog.iter().any(|definition| field(definition, "name") == Some(name) && field(definition, "x-crypt-group").is_some()) {
-        return Err(format!("no control named {name:?}; run \"crypt help\" for the groups").into());
+        return Err(format!("no control named {name:?}; run \"inboxctl help\" for the groups").into());
     }
     call_tool(profile, name, arguments, &catalog)
 }
@@ -95,7 +95,7 @@ fn help(group: Option<&str>, full: bool) -> Result<()> {
     let catalog = command_catalog();
     let groups = group_names(&catalog);
     let Some(group) = group else {
-        println!("usage: crypt help GROUP | crypt control NAME [JSON|-]");
+        println!("usage: inboxctl help GROUP | inboxctl control NAME [JSON|-]");
         for name in groups {
             let controls = catalog.iter().filter(|definition| field(definition, "x-crypt-group") == Some(name)).count();
             println!("group={name} controls={controls}");
@@ -235,7 +235,7 @@ fn call_tool(profile: &Path, name: &str, arguments: Option<&str>, catalog: &[Val
             "name": name, "arguments": arguments,
             "_meta": {
                 "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-                "io.modelcontextprotocol/clientInfo": { "name": "crypt", "version": env!("CARGO_PKG_VERSION") },
+                "io.modelcontextprotocol/clientInfo": { "name": "inboxctl", "version": env!("CARGO_PKG_VERSION") },
                 "io.modelcontextprotocol/clientCapabilities": {},
             },
         },

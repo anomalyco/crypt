@@ -403,6 +403,298 @@ fn percent(value: &str, plus: bool) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Remote picture URLs extracted from a message's HTML for prefetching and instant display,
+/// together with every URL the tracker rules marked as a tracker (never requested).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RemoteImages {
+    /// Non-tracker HTTPS picture URLs (canonicalized via `url::Url`), deduplicated in document
+    /// order, capped at 64. Callers still apply host/network allow-lists and tracker `url_key`
+    /// checks.
+    pub urls: Vec<String>,
+    /// Canonical HTTPS URLs marked as trackers in this message (by host/path rules, pixel
+    /// dimensions, or hidden styling). Never requested, even if reused on another tag or reached
+    /// via redirect.
+    pub tracker_urls: Vec<String>,
+}
+
+/// Maximum number of non-tracker remote picture URLs extracted per message.
+const MAX_REMOTE_IMAGES: usize = 64;
+
+/// Fast, browser-accurate extraction of non-tracker remote picture URLs from a message's HTML
+/// using `html5ever`'s tokenizer (handles comments, `<script>`, `<style>`, `<noscript>`,
+/// `<template>`, unquoted attributes, and HTML entities without building a DOM).
+pub fn extract_remote_images(html: &str) -> RemoteImages {
+    use html5ever::tokenizer::{
+        BufferQueue, EndTag, StartTag, Token, TokenSink, TokenSinkResult, Tokenizer,
+        states::RawKind,
+    };
+    use std::cell::{Cell, RefCell};
+    use std::collections::HashSet;
+
+    fn parse_px(raw: &str) -> Option<u32> {
+        let s = raw.trim();
+        let s = match s.get(s.len().saturating_sub(2)..) {
+            Some(px) if px.eq_ignore_ascii_case("px") => &s[..s.len() - 2],
+            _ => s,
+        };
+        s.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0).map(|v| v.round() as u32)
+    }
+
+    fn css_px_decl(style: &str, prop: &str) -> Option<u32> {
+        let val = style
+            .split(';')
+            .filter_map(|d| d.split_once(':'))
+            .rfind(|(k, _)| k.trim().eq_ignore_ascii_case(prop))
+            .map(|(_, v)| v.trim())?;
+        let val = val
+            .strip_suffix("!important")
+            .or_else(|| val.strip_suffix("!IMPORTANT"))
+            .unwrap_or(val)
+            .trim();
+        if val.ends_with('%') || val.eq_ignore_ascii_case("auto") {
+            return None;
+        }
+        parse_px(val)
+    }
+
+    fn style_display_none(style: &str) -> bool {
+        style.split(';').filter_map(|d| d.split_once(':')).any(|(k, v)| {
+            let v = v.trim();
+            let v = v.strip_suffix("!important").or_else(|| v.strip_suffix("!IMPORTANT")).unwrap_or(v).trim();
+            k.trim().eq_ignore_ascii_case("display") && v.eq_ignore_ascii_case("none")
+        })
+    }
+
+    fn canonical_https(raw: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.len() > 4096 {
+            return None;
+        }
+        let owned;
+        let s = if trimmed.starts_with("//") {
+            owned = format!("https:{trimmed}");
+            owned.as_str()
+        } else {
+            trimmed
+        };
+        let parsed = url::Url::parse(s).ok()?;
+        (parsed.scheme() == "https").then(|| parsed.to_string())
+    }
+
+    fn inline_bg_urls(style: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for decl in style.split(';') {
+            let Some((prop, val)) = decl.split_once(':') else { continue };
+            let p = prop.trim();
+            if !(p.eq_ignore_ascii_case("background") || p.eq_ignore_ascii_case("background-image")) {
+                continue;
+            }
+            let lower = val.to_ascii_lowercase();
+            if lower.contains("image-set(") {
+                continue;
+            }
+            let mut rest = val;
+            while let Some(at) = rest.as_bytes().windows(4).position(|w| w.eq_ignore_ascii_case(b"url(")) {
+                rest = &rest[at + 4..];
+                let Some((inner, tail)) = rest.split_once(')') else { break };
+                let u = inner.trim().trim_matches(['"', '\'']).trim();
+                if let Some(canon) = canonical_https(u) {
+                    out.push(canon);
+                }
+                rest = tail;
+            }
+        }
+        out
+    }
+
+    struct Sink {
+        candidates: RefCell<Vec<String>>,
+        trackers: RefCell<Vec<String>>,
+        tracker_set: RefCell<HashSet<String>>,
+        svg_depth: Cell<u32>,
+        skip_depth: Cell<u32>,
+        hidden_stack: RefCell<Vec<String>>,
+    }
+
+    impl Sink {
+        fn push_tracker(&self, url: String) {
+            if self.tracker_set.borrow_mut().insert(url.clone()) {
+                self.trackers.borrow_mut().push(url);
+            }
+        }
+    }
+
+    impl TokenSink for Sink {
+        type Handle = ();
+        fn process_token(&self, token: Token, _: u64) -> TokenSinkResult<()> {
+            let Token::TagToken(tag) = token else {
+                return TokenSinkResult::Continue;
+            };
+            let name = tag.name.as_ref();
+            if tag.kind == EndTag {
+                if name == "svg" {
+                    self.svg_depth.set(self.svg_depth.get().saturating_sub(1));
+                } else if matches!(name, "noscript" | "template") {
+                    self.skip_depth.set(self.skip_depth.get().saturating_sub(1));
+                }
+                let mut hs = self.hidden_stack.borrow_mut();
+                if hs.last().is_some_and(|t| t == name) {
+                    hs.pop();
+                }
+                return TokenSinkResult::Continue;
+            }
+            if tag.kind != StartTag {
+                return TokenSinkResult::Continue;
+            }
+            if matches!(name, "script" | "style" | "title" | "textarea" | "xmp" | "iframe" | "noembed" | "noframes") {
+                return TokenSinkResult::RawData(if name == "script" {
+                    RawKind::ScriptData
+                } else {
+                    RawKind::Rawtext
+                });
+            }
+            if matches!(name, "noscript" | "template") {
+                if !tag.self_closing {
+                    self.skip_depth.set(self.skip_depth.get().saturating_add(1));
+                }
+                return TokenSinkResult::Continue;
+            }
+            if name == "svg" {
+                if !tag.self_closing {
+                    self.svg_depth.set(self.svg_depth.get().saturating_add(1));
+                }
+                return TokenSinkResult::Continue;
+            }
+            if self.skip_depth.get() > 0 || self.svg_depth.get() > 0 {
+                return TokenSinkResult::Continue;
+            }
+
+            let mut src: Option<&str> = None;
+            let mut data_src: Option<&str> = None;
+            let mut width: Option<&str> = None;
+            let mut height: Option<&str> = None;
+            let mut style: Option<&str> = None;
+            let mut background: Option<&str> = None;
+            let mut has_hidden_attr = false;
+            for a in &tag.attrs {
+                let k = a.name.local.as_ref();
+                let v = a.value.as_ref();
+                match k {
+                    "src" if src.is_none() => src = Some(v),
+                    "data-src" if data_src.is_none() => data_src = Some(v),
+                    "width" if width.is_none() => width = Some(v),
+                    "height" if height.is_none() => height = Some(v),
+                    "style" if style.is_none() => style = Some(v),
+                    "background" if background.is_none() => background = Some(v),
+                    "hidden" => has_hidden_attr = true,
+                    _ => {}
+                }
+            }
+
+            let self_hidden = has_hidden_attr || style.is_some_and(style_display_none);
+            let is_void = tag.self_closing
+                || matches!(name, "br" | "hr" | "img" | "image" | "meta" | "link" | "input" | "area" | "col" | "wbr");
+            if !is_void && self_hidden {
+                self.hidden_stack.borrow_mut().push(name.to_owned());
+            }
+            let ancestor_hidden = !self.hidden_stack.borrow().is_empty();
+
+            // Outside <svg>, html5ever parses <image> as <img>.
+            if matches!(name, "img" | "image") {
+                let effective_src = match src.map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(s) if s.starts_with("data:image/gif;base64,R0lGODlhAQAB") => data_src.or(Some(s)),
+                    Some(s) => Some(s),
+                    None => data_src,
+                };
+                if let Some(canon) = effective_src.and_then(canonical_https) {
+                    let w_str = width.unwrap_or("");
+                    let h_str = height.unwrap_or("");
+                    let s_str = style.unwrap_or("");
+                    let attr_w = parse_px(w_str);
+                    let attr_h = parse_px(h_str);
+                    let css_w = css_px_decl(s_str, "width");
+                    let css_h = css_px_decl(s_str, "height");
+                    let attr_tracker = attr_w.is_some_and(|v| v <= 2) && attr_h.is_some_and(|v| v <= 2);
+                    let attr_rule = matches!((attr_w, attr_h), (Some(a), Some(b)) if a.max(b) >= 100 && a.min(b) <= 2);
+                    let css_rule = matches!((css_w, css_h), (Some(a), Some(b)) if a.max(b) >= 100 && a.min(b) <= 2);
+                    let rule = !attr_tracker && (attr_rule || css_rule);
+                    let tiny = !rule
+                        && (attr_w.is_some_and(|v| v <= 2)
+                            || attr_h.is_some_and(|v| v <= 2)
+                            || css_w.is_some_and(|v| v <= 2)
+                            || css_h.is_some_and(|v| v <= 2));
+                    let tracked = tiny
+                        || self_hidden
+                        || pixel_attributes(w_str, h_str, s_str)
+                        || is_tracker(&canon);
+                    if tracked {
+                        self.push_tracker(canon);
+                    } else if !ancestor_hidden {
+                        self.candidates.borrow_mut().push(canon);
+                    }
+                }
+                return TokenSinkResult::Continue;
+            }
+
+            if !self_hidden && !ancestor_hidden {
+                if matches!(name, "table" | "td" | "th" | "tr" | "body" | "tbody" | "thead" | "tfoot")
+                    && let Some(canon) = background.and_then(canonical_https)
+                {
+                    if is_tracker(&canon) {
+                        self.push_tracker(canon);
+                    } else {
+                        self.candidates.borrow_mut().push(canon);
+                    }
+                }
+                if let Some(s_str) = style {
+                    for canon in inline_bg_urls(s_str) {
+                        if is_tracker(&canon) {
+                            self.push_tracker(canon);
+                        } else {
+                            self.candidates.borrow_mut().push(canon);
+                        }
+                    }
+                }
+            }
+            TokenSinkResult::Continue
+        }
+    }
+
+    let input = first_mib(html);
+    let tok = Tokenizer::new(
+        Sink {
+            candidates: RefCell::new(Vec::new()),
+            trackers: RefCell::new(Vec::new()),
+            tracker_set: RefCell::new(HashSet::new()),
+            svg_depth: Cell::new(0),
+            skip_depth: Cell::new(0),
+            hidden_stack: RefCell::new(Vec::new()),
+        },
+        Default::default(),
+    );
+    let q = BufferQueue::default();
+    q.push_back(input.into());
+    let _res = tok.feed(&q);
+    tok.end();
+
+    let tracker_set = tok.sink.tracker_set.into_inner();
+    let tracker_urls = tok.sink.trackers.into_inner();
+    let mut seen = HashSet::new();
+    let mut urls = Vec::new();
+    for u in tok.sink.candidates.into_inner() {
+        if tracker_set.contains(&u) || is_tracker(&u) {
+            continue;
+        }
+        if seen.insert(u.clone()) {
+            urls.push(u);
+            if urls.len() >= MAX_REMOTE_IMAGES {
+                break;
+            }
+        }
+    }
+    RemoteImages { urls, tracker_urls }
+}
+
 /// The address a redirector names, when it is one to open: http(s), at most 2048 bytes, one
 /// line, and not the redirector itself. Read as a browser reads it, and opened as the parser
 /// writes that reading, so the host the foot shows is the host that opens.
@@ -487,6 +779,33 @@ mod tests {
         assert!(in_message(&many).pictures.is_empty());
         let wide = r#"<img alt="é—ü" src="https://x.example/é—ü.png" style="width:1px; height:1px;">"#;
         assert_eq!(in_message(wide).pictures, ["https://x.example/é—ü.png"]);
+    }
+
+    #[test]
+    fn extract_remote_images_finds_real_images_and_blocks_trackers() {
+        let html = r#"<!DOCTYPE html><html><head><style>
+.hero-img { width: 100%; height: 240px; display: block; border: 0; }
+</style></head><body>
+<img src="https://127.0.0.1:49852/masthead.png" width="560" height="120" alt="Fieldnotes Weekly">
+<img class="hero-img" src="https://127.0.0.1:49852/hero-css.png" alt="Workshop">
+<img src="https://127.0.0.1:49852/inline-card.png" width="200" height="80" style="margin-bottom:16px">
+<img src="https://127.0.0.1:49852/open.gif" width="1" height="1" alt="">
+<img src="https://127.0.0.1:49852/track/open" width="50" height="50" alt="">
+<div style="display:none"><img src="https://127.0.0.1:49852/hidden.png" width="200" height="200"></div>
+<!--><img src="https://127.0.0.1:49852/after-comment.gif" width="1" height="1">
+</body></html>"#;
+        let out = extract_remote_images(html);
+        assert_eq!(
+            out.urls,
+            vec![
+                "https://127.0.0.1:49852/masthead.png",
+                "https://127.0.0.1:49852/hero-css.png",
+                "https://127.0.0.1:49852/inline-card.png",
+            ]
+        );
+        assert!(out.tracker_urls.contains(&"https://127.0.0.1:49852/open.gif".to_owned()));
+        assert!(out.tracker_urls.contains(&"https://127.0.0.1:49852/track/open".to_owned()));
+        assert!(out.tracker_urls.contains(&"https://127.0.0.1:49852/after-comment.gif".to_owned()));
     }
 
     #[test]

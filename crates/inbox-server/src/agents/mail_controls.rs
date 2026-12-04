@@ -9,9 +9,6 @@ use super::catalog::{Action, Spec, object};
 
 /// An account as the engine names it ("gmail:<uuid>").
 const ACCOUNT: &str = "^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,127}$";
-/// The base64 of 2 MiB, the most one attach_bytes call carries: 4 characters for every 3 bytes.
-const ATTACHED: usize = 2_796_204;
-
 /// This file's tools' definitions, in order.
 pub(super) fn commands() -> Vec<Spec> {
     vec![
@@ -84,20 +81,6 @@ pub(super) fn commands() -> Vec<Spec> {
         },
         Spec {
             group: "Mail",
-            name: "discard_draft",
-            description: "Discards a draft at its current revision. It leaves Drafts and nothing is sent.",
-            tier: Tier::Organize,
-            confirm: true,
-            schema: object(json!({
-                "draft": { "type": "string", "minLength": 1, "description": "The draft's id from list_drafts or read_draft." },
-                "revision": { "type": "integer", "minimum": 1, "description": "The draft's current revision." }
-            }), &["draft", "revision"]),
-            action: Action::Engine(|a| json!({ "DiscardDraft": {
-                "id": a["draft"], "revision": a["revision"]
-            }})),
-        },
-        Spec {
-            group: "Mail",
             name: "send_later",
             description: "Sends a draft later: it waits in the outbox and goes at a time at least ten seconds ahead (Unix milliseconds in UTC). undo_send takes it back to a draft until then.",
             tier: Tier::Send,
@@ -143,22 +126,6 @@ pub(super) fn commands() -> Vec<Spec> {
                 "conversation": { "account": a["account"], "id": a["conversation"] },
                 "after": a["cursor"],
                 "limit": a["limit"].as_u64().unwrap_or(100)
-            }})),
-        },
-        Spec {
-            group: "Mail",
-            name: "attach_bytes",
-            description: "Adds a file to a draft from base64 bytes, with its name and type; Crypt copies the bytes, so the message is complete on its own. At most 2 MiB in one call.",
-            tier: Tier::Organize,
-            confirm: false,
-            schema: object(json!({
-                "draft": { "type": "string", "minLength": 1, "description": "The draft's id from write_draft or list_drafts." },
-                "name": { "type": "string", "minLength": 1, "maxLength": 255, "description": "The file's name, extension included, as the message will carry it." },
-                "mime": { "type": "string", "minLength": 1, "maxLength": 255, "description": "The file's type, such as application/pdf." },
-                "bytes": { "type": "string", "minLength": 1, "maxLength": ATTACHED, "description": "The bytes, standard base64 (padded); at most 2 MiB." }
-            }), &["draft", "name", "mime", "bytes"]),
-            action: Action::Engine(|a| json!({ "AttachBytes": {
-                "draft": a["draft"], "name": a["name"], "mime": a["mime"], "bytes": a["bytes"]
             }})),
         },
         Spec {

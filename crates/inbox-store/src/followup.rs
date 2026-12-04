@@ -59,6 +59,10 @@ impl Store {
     pub fn followup_end_draft(&mut self, a: &str, draft: &str) -> Result<bool> {
         Ok(self.db.execute("DELETE FROM followups WHERE a=?1 AND draft=?2 AND conversation IS NULL", params![a, draft])? > 0)
     }
+    /// Whether any follow-up rows exist in the store (used to route FollowUps reads off the writer when empty).
+    pub fn has_followups(&self) -> Result<bool> {
+        Ok(self.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM followups)")?.query_row([], |r| r.get(0))?)
+    }
     pub fn followups(&self, a: Option<&str>) -> Result<Vec<FollowUp>> {
         Ok(self.db.prepare(&format!("SELECT {FOLLOWUP_COLUMNS} FROM followups WHERE (?1 IS NULL OR a=?1) AND state IN ('waiting','returned') ORDER BY until_ms,id"))?
             .query_map(params![a], followup_row)?.collect::<rusqlite::Result<_>>()?)
@@ -77,7 +81,10 @@ impl Store {
     /// returned row older than 30 days goes. Their (account, conversation), for the caller's
     /// change notice.
     pub fn followups_settle(&mut self, now: i64) -> Result<Vec<(String, String)>> {
-        let accounts: Vec<String> = self.db.prepare("SELECT DISTINCT a FROM followups")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        let accounts: Vec<String> = self.db.prepare_cached("SELECT DISTINCT a FROM followups")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        if accounts.is_empty() {
+            return Ok(vec![]);
+        }
         let mut own: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
         for a in accounts {
             own.insert(a.clone(), self.own_addresses(&a)?.into_iter().map(|v| v.trim().to_lowercase()).collect());

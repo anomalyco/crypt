@@ -2,7 +2,7 @@
 //! Drawn for the eye only; the control they sit on carries the shortcut for screen readers.
 
 use inbox_core::Hotkey;
-use rune::{Color, El, row, text};
+use rune::{El, row, text};
 use rune_kit::Kit;
 
 use crate::keys;
@@ -10,24 +10,15 @@ use crate::theme::{self, ty, weight};
 
 /// A keycap chip: "E", "⌘K", "Esc".
 pub fn chip(k: &Kit, label: &str) -> El {
-    chip_on(k, label, theme::ink(k.dark).chip)
-}
-
-/// A keycap on a fill of its own (the command menu's, a step darker than its panel). As
-/// Superhuman's keys: radius 3, padding 1 / 5 / 5 round 12/12 at 600 (18 tall), at least 19
-/// wide, its letters at 80.
-pub fn chip_on(k: &Kit, label: &str, fill: Color) -> El {
     let i = theme::ink(k.dark);
     row()
-        .min_w(19.0)
+        .min_w(18.0)
         .h(18.0)
-        .pt(1.0)
         .px(5.0)
-        .pb(5.0)
         .center()
-        .radius(theme::radius::KEY)
-        .fill(fill)
-        .child(text(label.to_owned()).font(ty::KEY).color(i.name))
+        .radius(5.0)
+        .fill(i.chip)
+        .child(text(label.to_owned()).font(ty::KEY).color(i.muted))
         .a11y_hidden()
 }
 

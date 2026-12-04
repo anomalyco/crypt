@@ -27,6 +27,52 @@ impl Key {
         }
     }
 }
+/// A split of the person's own: its name on the tab and the search it saves.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct SavedSplit {
+    pub id: String,
+    pub name: String,
+    pub query: String,
+}
+
+/// Inspect an inbox without navigating or resetting the open desktop's retained freshness.
+#[derive(Debug, Serialize, Deserialize)]
+pub enum SplitRead {
+    Counts,
+    Members(Vec<Key>),
+    Page { split: String, text: String, unread_only: bool, limit: usize, after: Option<String> },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SplitCount {
+    pub id: String,
+    pub name: String,
+    pub total: usize,
+    pub unread: usize,
+    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
+    pub more: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
+    pub unread_more: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SplitMember {
+    pub key: Key,
+    pub split: String,
+    pub saved: Vec<String>,
+}
+
+/// Agent triage for the newest non-draft message, using the reader's automation
+/// classifier and the search engine's is:unanswered predicate.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ConversationTriage {
+    pub key: Key,
+    pub last_sender_is_me: bool,
+    pub awaiting_my_reply: bool,
+    pub is_automated: bool,
+    pub has_unsubscribe: bool,
+}
+
 /// A mailbox's row changes since a revision, net per conversation, oldest first.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ChangeFeed {
@@ -64,6 +110,9 @@ pub struct ViewQuery {
     /// before paging; a row's presentation freshness can differ from its unread state.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unread_only: bool,
+    /// Inspect rows without changing the foreground view's retained freshness.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub passive: bool,
     pub epoch: u64,
     pub after: Option<String>,
     pub limit: usize,
@@ -75,6 +124,7 @@ impl ViewQuery {
             preset,
             route: Route::default(),
             unread_only: false,
+            passive: false,
             epoch: 0,
             after: None,
             limit: 64,
@@ -220,13 +270,16 @@ pub struct SearchHit {
     /// Mac's index; false from SearchMail.
     pub server: bool,
 }
-/// Round 13: SearchServer's answer: conversations the providers' own search found in the IMAP
-/// and Microsoft accounts of the scope (each hit server: true, newest first; messages not
-/// downloaded yet are fetched first, so every row opens), which accounts were searched, and
-/// which weren't with why (a Gmail account: its search isn't asked; "orNotOnServer",
-/// "filterNotOnServer", or the account's fault).
+/// Matches from Gmail's native query or IMAP SEARCH, with successfully searched
+/// accounts, truncated results, and accounts skipped or unavailable.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ServerSearch {
+    #[serde(default)]
+    pub ran: bool,
+    #[serde(default)]
+    pub messages: Vec<Key>,
+    #[serde(default)]
+    pub partial: Vec<String>,
     pub hits: Vec<SearchHit>,
     pub searched: Vec<String>,
     pub not_searched: Vec<(String, String)>,
@@ -385,4 +438,33 @@ pub enum Target {
     Thread(Key),
     #[serde(with = "inbox_domain::statics")]
     Stack(inbox_domain::statics::Text),
+}
+
+/// A search hit is one message, even when several messages share a thread.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MessageHit {
+    pub message_id: String,
+    pub conversation_id: String,
+    pub account: String,
+    pub from: crate::mail::Person,
+    pub to: Vec<crate::mail::Person>,
+    pub cc: Vec<crate::mail::Person>,
+    pub date_ms: i64,
+    pub subject: String,
+    pub snippet: String,
+    pub unread: bool,
+    #[serde(flatten)]
+    pub headers: crate::MessageHeaders,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WatchEvent {
+    pub seq: i64,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub account: String,
+    pub at_ms: i64,
+    pub message_id: Option<String>,
+    pub conversation_id: Option<String>,
+    pub operation: Option<i64>,
+    pub detail: Option<String>,
 }

@@ -674,8 +674,7 @@ pub fn default_sender(dir: &crate::mail::dir::Dir, account: &str) -> Option<Stri
 }
 
 /// Names two or more of the person's addresses share (lowercased): an address with one of
-/// them is shown as the address alone, since the name can't say which (108: six send-as
-/// addresses, all "Ryan Vogel").
+/// them is shown as the address alone, since the name can't say which.
 fn shared_names(dir: &crate::mail::dir::Dir) -> HashSet<String> {
     let mut seen: Vec<(String, String)> = Vec::new();
     for a in &dir.accounts {
@@ -719,7 +718,7 @@ pub fn own_name(dir: &crate::mail::dir::Dir, address: &str, account: &str) -> Op
 }
 
 /// A row of From's list: what tells this address from its account's others first. When the
-/// account's addresses all share the part before the @ (Ryan's six are all jordan@), the domain
+/// account's addresses all share the part before the @, the domain
 /// leads ("postbox.example") with the whole address after it; otherwise the label as it is.
 /// (text, the whole address when it's not the text.)
 pub fn list_label(dir: &crate::mail::dir::Dir, account: &str, address: &str, label: &str) -> (String, Option<String>) {

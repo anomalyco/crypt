@@ -205,6 +205,77 @@ impl Store {
         tx.commit()?;
         Ok(Some(op))
     }
+    /// Commit one group per account and its cross-account undo bundle with the changes.
+    /// A refused conversation rolls back to its savepoint; every success names the same undo.
+    pub fn queue_mail_batch(
+        &mut self,
+        scope: &str,
+        items: &[(String, String, MailAction)],
+        now: i64,
+    ) -> Result<Vec<Result<Option<i64>>>> {
+        let mut meta: std::collections::HashMap<String, (WriteRights, bool)> = std::collections::HashMap::new();
+        for (a, _, _) in items {
+            if !meta.contains_key(a) {
+                let rights = self.write_rights(a)?;
+                let google = self.google_for_queue(a)?;
+                meta.insert(a.clone(), (rights, google));
+            }
+        }
+        let mut tx = self.db.transaction()?;
+        let mut outcomes = Vec::with_capacity(items.len());
+        let mut groups = std::collections::BTreeMap::new();
+        for (a, thread, act) in items {
+            let ids = match Self::scoped_targets_in(&tx, scope, a, thread) {
+                Ok(ids) => ids,
+                Err(e) => {
+                    outcomes.push(Err(e));
+                    continue;
+                }
+            };
+            let (rights, google) = &meta[a];
+            let sp = tx.savepoint()?;
+            let op = match groups.get(a) {
+                Some(&op) => op,
+                None => {
+                    sp.execute("INSERT INTO write_group(a,created) VALUES(?1,?2)", params![a, now])?;
+                    sp.last_insert_rowid()
+                }
+            };
+            match queue_into(&sp, op, a, thread, &ids, act, rights, *google) {
+                Ok(Queued { jobs, .. }) if jobs > 0 => {
+                    dirty(&sp, a, thread)?;
+                    sp.commit()?;
+                    groups.insert(a.clone(), op);
+                    outcomes.push(Ok(Some(op)));
+                }
+                Ok(Queued { refused: Some(why), .. }) => {
+                    drop(sp);
+                    outcomes.push(Err(Error::Invalid(why)));
+                }
+                Ok(Queued { refused: None, .. }) => {
+                    drop(sp);
+                    outcomes.push(Ok(None));
+                }
+                Err(e) => {
+                    drop(sp);
+                    outcomes.push(Err(e));
+                }
+            }
+        }
+        let mut ops = groups.into_values().collect::<Vec<_>>();
+        ops.sort_unstable();
+        if let Some(&lead) = ops.first() {
+            if ops.len() > 1 {
+                Self::bundle_in(&tx, &ops)?;
+            }
+            for op in outcomes.iter_mut().filter_map(|o| o.as_mut().ok()?.as_mut()) {
+                *op = lead;
+            }
+            Self::publish(&tx, true)?;
+        }
+        tx.commit()?;
+        Ok(outcomes)
+    }
     /// One action on many conversations of one account, as one write group (one undo). Members
     /// already as asked are left out; None when nothing changes.
     pub fn queue_mail_many(&mut self, a: &str, targets: &[(String, Vec<String>)], act: &MailAction, now: i64) -> Result<Option<i64>> {
@@ -252,9 +323,15 @@ impl Store {
     }
     /// Groups queued together across accounts: undoing the first undoes them all.
     pub fn bundle(&self, ops: &[i64]) -> Result<()> {
-        self.db.execute_batch("CREATE TABLE IF NOT EXISTS write_bundle(op INTEGER PRIMARY KEY,lead INTEGER NOT NULL)")?;
+        let tx = self.db.unchecked_transaction()?;
+        Self::bundle_in(&tx, ops)?;
+        tx.commit()?;
+        Ok(())
+    }
+    fn bundle_in(db: &rusqlite::Connection, ops: &[i64]) -> Result<()> {
+        db.execute_batch("CREATE TABLE IF NOT EXISTS write_bundle(op INTEGER PRIMARY KEY,lead INTEGER NOT NULL)")?;
         for o in ops {
-            self.db.execute("INSERT OR REPLACE INTO write_bundle VALUES(?1,?2)", params![o, ops[0]])?;
+            db.execute("INSERT OR REPLACE INTO write_bundle VALUES(?1,?2)", params![o, ops[0]])?;
         }
         Ok(())
     }
@@ -806,7 +883,7 @@ pub(crate) const ALREADY_IN_TRASH: &str = "already in trash";
 pub const COPY_UNCONFIRMED: &str = "Copied, but this server couldn't confirm it, so the original was left where it was";
 #[allow(clippy::too_many_arguments, reason = "a write job's columns, in one transaction")]
 fn insert(
-    tx: &Transaction,
+    tx: &rusqlite::Connection,
     op: i64,
     e: &str,
     t: &str,
@@ -834,7 +911,7 @@ struct Queued {
 }
 #[allow(clippy::too_many_arguments)]
 fn queue_into(
-    tx: &Transaction,
+    tx: &rusqlite::Connection,
     op: i64,
     a: &str,
     thread: &str,
@@ -1086,14 +1163,14 @@ fn queue_into(
     }
     Ok(Queued { jobs, refused })
 }
-fn dirty(tx: &Transaction, a: &str, t: &str) -> Result<()> {
+fn dirty(tx: &rusqlite::Connection, a: &str, t: &str) -> Result<()> {
     tx.execute(
         "INSERT OR IGNORE INTO projection_dirty VALUES(?1,?2)",
         [a, t],
     )?;
     Ok(())
 }
-fn value(tx: &Transaction, a: &str, e: &str, f: &str, effective: bool) -> Result<bool> {
+fn value(tx: &rusqlite::Connection, a: &str, e: &str, f: &str, effective: bool) -> Result<bool> {
     // The newest pending change for this message and field, by the entry index (the
     // write_latest view computes every message's: quadratic while thousands are queued).
     if effective

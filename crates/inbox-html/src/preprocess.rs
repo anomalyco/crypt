@@ -30,9 +30,6 @@ pub(crate) struct PreprocessedHtml {
     /// The addresses the message's `<a>` tags name, entities decoded once: what the byline counts
     /// a redirector's service from.
     pub link_hrefs: Vec<String>,
-    /// Visible (non-tracker, non-hidden-parent) pending remote `<img>` placeholders:
-    /// `(decoded_src_url, unsized)`, indexed by `data-inbox-pending-idx`.
-    pub pending_imgs: Vec<(String, bool)>,
 }
 
 /// The `>` that ends the tag starting at `start`, as the HTML tokenizer finds it: a quote opens a
@@ -365,6 +362,10 @@ fn reserved_box(attrs: &[(String, String)], w: u32, h: u32, fixed_css_h: Option<
     let margin = decl("margin")
         .or_else(|| align_center.then(|| "0 auto".to_owned()))
         .unwrap_or_default();
+    let margin_sides: Vec<(&str, String)> = ["margin-top", "margin-right", "margin-bottom", "margin-left"]
+        .into_iter()
+        .filter_map(|prop| decl(prop).map(|v| (prop, v)))
+        .collect();
     let quiet = w >= 32 && h >= 24;
     let line = !alt.is_empty() && h >= 16 && w >= 40;
     let compact = line && !(quiet && h >= 44 && w >= 120);
@@ -383,6 +384,9 @@ fn reserved_box(attrs: &[(String, String)], w: u32, h: u32, fixed_css_h: Option<
     );
     if !margin.is_empty() {
         s.push_str(&format!("margin:{margin};"));
+    }
+    for (prop, val) in margin_sides {
+        s.push_str(&format!("{prop}:{val};"));
     }
     if quiet {
         // Quiet translucent wash over the email's own background: blends into both dark and light
@@ -409,6 +413,149 @@ fn reserved_box(attrs: &[(String, String)], w: u32, h: u32, fixed_css_h: Option<
     }
     s.push_str("</span>");
     s
+}
+
+/// Keep a still-loading remote `<img>` as an actual `<img>` element backed by a tiny local SVG
+/// placeholder with intrinsic dimensions `(pw, ph)`.
+///
+/// Keeping the element as an `<img>` preserves every author CSS rule selecting `img`, exact
+/// inline baseline alignment, margins/padding/borders, `width`/`height` presentational hints,
+/// media queries, and `fit_width` zoom scaling so layout does not shift when the real image
+/// bytes arrive.
+fn pending_img_tag(attrs: &[(String, String)], pw: u32, ph: u32, no_size: bool) -> String {
+    let pw = pw.max(1);
+    let ph = ph.max(1);
+    let mut out = String::from("<img data-inbox-pending-img=\"1\"");
+    if no_size {
+        out.push_str(" data-inbox-pending-unsized=\"1\"");
+    }
+    out.push_str(&format!(
+        " src=\"data:image/svg+xml;charset=utf-8,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20width%3D%27{pw}%27%20height%3D%27{ph}%27%20viewBox%3D%270%200%20{pw}%20{ph}%27%20preserveAspectRatio%3D%27none%27%3E%3Crect%20width%3D%27{pw}%27%20height%3D%27{ph}%27%20fill%3D%27%23808080%27%20fill-opacity%3D%270.07%27%2F%3E%3C%2Fsvg%3E\""
+    ));
+    for (k, v) in attrs {
+        let lower = k.to_ascii_lowercase();
+        if lower.starts_with("on")
+            || matches!(lower.as_str(), "src" | "srcset" | "lowsrc" | "dynsrc" | "data-inbox-pending-img" | "data-inbox-pending-unsized")
+        {
+            continue;
+        }
+        out.push(' ');
+        out.push_str(&lower);
+        out.push_str("=\"");
+        out.push_str(&escape_html_text(&decode_attribute(v)));
+        out.push('"');
+    }
+    out.push('>');
+    out
+}
+
+/// Normalize a protocol-relative URL (`//host/path`) to `https://host/path`.
+pub(crate) fn normalize_remote_url(raw: &str) -> String {
+    let t = raw.trim();
+    if t.starts_with("//") {
+        format!("https:{t}")
+    } else {
+        t.to_owned()
+    }
+}
+
+/// Whether an `<img>` tag's attributes/styles describe a circular avatar (e.g. helpdesk ticket
+/// reply avatars with `border-radius: 50%` or `class="...avatar..."`).
+pub(crate) fn is_round_avatar_attrs(attrs: &[(String, String)], w: Option<u32>, h: Option<u32>) -> bool {
+    let style = attr_val(attrs, "style").unwrap_or("").to_ascii_lowercase();
+    let class = attr_val(attrs, "class").unwrap_or("").to_ascii_lowercase();
+    let has_avatar_class = class
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+        .any(|tok| tok == "avatar" || tok.ends_with("-avatar") || tok.ends_with("_avatar") || tok.starts_with("avatar-"));
+    let radius = style
+        .split(';')
+        .filter_map(|d| d.split_once(':'))
+        .rfind(|(k, _)| k.trim() == "border-radius")
+        .map(|(_, v)| v.trim().trim_end_matches("!important").trim().to_owned());
+    let round_radius = radius.as_deref().is_some_and(|r| {
+        if let Some(pct) = r.strip_suffix('%').and_then(|n| n.trim().parse::<f32>().ok()) {
+            pct >= 45.0
+        } else if let Some(px) = r.strip_suffix("px").and_then(|n| n.trim().parse::<f32>().ok()) {
+            let side = w.or(h).unwrap_or(40) as f32;
+            px >= (side * 0.45).max(12.0)
+        } else {
+            false
+        }
+    });
+    let small_square = match (w, h) {
+        (Some(a), Some(b)) => (20..=96).contains(&a) && (20..=96).contains(&b) && a.max(b) <= a.min(b) * 2,
+        (Some(a), None) | (None, Some(a)) => (20..=96).contains(&a),
+        (None, None) => has_avatar_class,
+    };
+    small_square && (round_radius || has_avatar_class)
+}
+
+/// Extract 1-2 uppercase initials from a person's name (e.g. `"Aster Hollow"` -> `"AH"`),
+/// ignoring generic labels like `"avatar"`, `"user"`, `"profile"`, or image filenames.
+pub(crate) fn initials_from_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 80 {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "avatar" | "user" | "profile" | "photo" | "picture" | "image" | "icon" | "logo" | "default" | "thumbnail" | "unknown" | "none" | "staff" | "admin" | "support" | "user avatar" | "profile picture" | "profile photo"
+    ) || [".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico"].iter().any(|ext| lower.ends_with(ext))
+    {
+        return None;
+    }
+    let words: Vec<&str> = trimmed
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphabetic()))
+        .filter(|w| !w.is_empty() && !w.contains('@') && !w.contains("://") && !w.chars().any(|c| c.is_ascii_digit()))
+        .collect();
+    if words.is_empty() || words.len() > 5 {
+        return None;
+    }
+    let first = words.first()?.chars().next()?.to_uppercase().next()?;
+    if words.len() >= 2 {
+        let last = words.last()?.chars().next()?.to_uppercase().next()?;
+        Some(format!("{first}{last}"))
+    } else {
+        Some(first.to_string())
+    }
+}
+
+/// Render a clean, centered circular initials badge when a helpdesk/profile avatar image fails
+/// to load, replacing an empty grey disc with readable initials.
+pub(crate) fn avatar_initials_style(w: u32, h: u32, block: bool, extra_margins: &str) -> String {
+    let side = w.max(h).clamp(24, 80);
+    let font_px = ((side as f32) * 0.40).round().clamp(11.0, 26.0) as u32;
+    let disp = if block { "flex" } else { "inline-flex" };
+    format!(
+        "display:{disp};align-items:center;justify-content:center;box-sizing:border-box;width:{side}px;height:{side}px;border-radius:50%;background:rgba(127,127,127,0.18);border:1px solid rgba(127,127,127,0.28);color:inherit;font-family:-apple-system,BlinkMacSystemFont,sans-serif;font-size:{font_px}px;font-weight:600;line-height:1;letter-spacing:0.02em;vertical-align:middle;overflow:hidden;user-select:none;{extra_margins}"
+    )
+}
+
+fn broken_avatar_marker_tag(attrs: &[(String, String)], w: Option<u32>, h: Option<u32>) -> String {
+    let mut out = String::from("<img data-inbox-broken-avatar=\"1\"");
+    if let Some(w) = w {
+        out.push_str(&format!(" data-inbox-avatar-w=\"{w}\""));
+    }
+    if let Some(h) = h {
+        out.push_str(&format!(" data-inbox-avatar-h=\"{h}\""));
+    }
+    for (k, v) in attrs {
+        let lower = k.to_ascii_lowercase();
+        if lower.starts_with("on")
+            || matches!(lower.as_str(), "src" | "srcset" | "data-src" | "lowsrc" | "dynsrc" | "data-inbox-broken-avatar")
+        {
+            continue;
+        }
+        out.push(' ');
+        out.push_str(&lower);
+        out.push_str("=\"");
+        out.push_str(&escape_html_text(&decode_attribute(v)));
+        out.push('"');
+    }
+    out.push('>');
+    out
 }
 
 /// Degrade a broken/unavailable image (when images are shown, or a broken inline part) to its
@@ -782,14 +929,8 @@ pub(crate) fn ink_only(html: &str) -> bool {
 /// and in style blocks; `color`, `text`, `link`, `face`, `size` attributes), so the base style
 /// applies, with `ink` and `link` set by a sheet.
 pub(crate) fn with_theme_ink(html: &str, ink: [u8; 4], link: [u8; 4]) -> String {
-    let css = |c: [u8; 4]| {
-        if c[3] == 255 {
-            format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2])
-        } else {
-            format!("rgba({},{},{},{:.3})", c[0], c[1], c[2], f32::from(c[3]) / 255.0)
-        }
-    };
-    let sheet = format!("<style>html{{color:{}}}a{{color:{}}}</style>\n", css(ink), css(link));
+    let hex = |c: [u8; 4]| format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]);
+    let sheet = format!("<style>html{{color:{}}}a{{color:{}}}</style>\n", hex(ink), hex(link));
     let stripped = strip_ink(html);
     let split = stripped.find('\n').map_or(0, |n| n + 1);
     let mut out = String::with_capacity(stripped.len() + sheet.len());
@@ -1311,19 +1452,14 @@ fn own_markers_renamed(raw: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
-fn tag_pending(html: String, idx: Option<usize>) -> String {
-    let Some(idx) = idx else { return html };
-    let Some(rest) = html.strip_prefix("<span") else { return html };
-    format!("<span data-inbox-pending-idx=\"{idx}\"{rest}")
-}
-
 pub(crate) fn preprocess_for_blitz(
     raw: &str,
     block_remote: &dyn Fn(&str) -> bool,
     images_allowed: bool,
+    images_pending: bool,
+    known_dims: Option<&std::collections::HashMap<String, (u32, u32)>>,
     verdict: Option<&crate::PictureVerdict>,
     dark_chip: bool,
-    known_size: &dyn Fn(&str) -> Option<(u32, u32)>,
 ) -> PreprocessedHtml {
     // The reader's own markers (`data-inbox-…`: a blocked picture's stand-in, a rule) are only
     // ever the reader's: a sender's are renamed before any are added, so none can pass for one
@@ -1336,7 +1472,6 @@ pub(crate) fn preprocess_for_blitz(
     out.push_str("<!DOCTYPE html>\n");
 
     let mut blocked_img_urls = Vec::new();
-    let mut pending_imgs: Vec<(String, bool)> = Vec::new();
     let mut tracker_urls: Vec<String> = Vec::new();
     let mut tracker_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut tracker_services: Vec<String> = Vec::new();
@@ -1511,9 +1646,23 @@ pub(crate) fn preprocess_for_blitz(
         if !is_close && tag_name == "img" {
             let attrs = parse_attrs(attr_str);
             // The address as a browser reads it and as the list would request it: its entities
-            // decoded once, trimmed once. The string judged below is the string requested.
-            let src = decode_attribute(attr_val(&attrs, "src").unwrap_or("")).trim().to_string();
-            let src = src.as_str();
+            // decoded once, trimmed once. Also fall back to `data-src` when `src` is empty or a
+            // 1x1 blank GIF spacer, and normalize protocol-relative `//host/path` to `https://`.
+            let raw_src = decode_attribute(attr_val(&attrs, "src").unwrap_or("")).trim().to_string();
+            let data_src = attr_val(&attrs, "data-src")
+                .map(|v| decode_attribute(v).trim().to_string())
+                .filter(|v| !v.is_empty());
+            let (chosen_src, src_rewritten) = if (raw_src.is_empty()
+                || raw_src.starts_with("data:image/gif;base64,R0lGODlhAQAB"))
+                && let Some(ds) = data_src
+            {
+                (normalize_remote_url(&ds), true)
+            } else if raw_src.starts_with("//") {
+                (normalize_remote_url(&raw_src), true)
+            } else {
+                (raw_src, false)
+            };
+            let src = chosen_src.as_str();
             let alt_raw = attr_val(&attrs, "alt").unwrap_or("");
             let mut alt_clean = decode_basic_entities(alt_raw).trim().to_string();
             // A template's unfilled description says nothing.
@@ -1533,27 +1682,24 @@ pub(crate) fn preprocess_for_blitz(
                 let css_w = parse_css_px_decl(&style_lower, "width");
                 let css_h = parse_css_px_decl(&style_lower, "height");
                 let css_max_w = parse_css_px_decl(&style_lower, "max-width");
-                let mut w = css_w.or(attr_w).or(css_max_w);
-                let mut h = css_h.or(attr_h);
-                let cached_dims = known_size(src).filter(|&(nw, nh)| nw > 0 && nh > 0);
+                let cached_dims = known_dims.and_then(|m| m.get(&crate::parsed(src)).copied());
+                let w = css_w.or(attr_w).or(css_max_w);
+                let h = css_h.or(attr_h);
                 // A picture 100 px or more long and at most 2 thin is a rule (a divider's line), not
                 // a pixel: it holds its place and Show brings it.
                 let attr_tracker = attr_w.is_some_and(|v| v <= 2) && attr_h.is_some_and(|v| v <= 2);
                 let attr_rule = matches!((attr_w, attr_h), (Some(a), Some(b)) if a.max(b) >= 100 && a.min(b) <= 2);
                 let css_rule = matches!((css_w, css_h), (Some(a), Some(b)) if a.max(b) >= 100 && a.min(b) <= 2);
-                let cached_rule = cached_dims.is_some_and(|(a, b)| a.max(b) >= 100 && a.min(b) <= 2);
-                let rule = !attr_tracker && (attr_rule || css_rule || (w.is_none() && h.is_none() && cached_rule));
+                let rule = !attr_tracker && (attr_rule || css_rule);
                 // A tracking pixel declared 2 px or less in HTML attributes OR CSS stays a tracker
                 // even if styled to stretch over the message (hostile h15-pictures.html).
                 let style_compact = style_lower.replace(' ', "");
                 let css_px = |name: &str| style_compact.split(';').find_map(|d| d.strip_prefix(name)).and_then(|v| v.trim_end_matches("!important").trim_end_matches("px").parse::<f32>().ok());
-                let cached_tracker = cached_dims.is_some_and(|(nw, nh)| nw <= 2 && nh <= 2);
                 let is_tiny_tracker = !rule
                     && (attr_w.is_some_and(|v| v <= 2)
                         || attr_h.is_some_and(|v| v <= 2)
                         || css_px("width:").is_some_and(|v| v <= 2.0)
-                        || css_px("height:").is_some_and(|v| v <= 2.0)
-                        || cached_tracker);
+                        || css_px("height:").is_some_and(|v| v <= 2.0));
                 // The mark is the pass's own rule as it always was, or the app's verdict. A
                 // marked picture is not put in the list at all, whatever key its address makes;
                 // one with no key is still marked, just not counted (it has no service).
@@ -1562,27 +1708,6 @@ pub(crate) fn preprocess_for_blitz(
                 let style_attr = decode_attribute(attr_val(&attrs, "style").unwrap_or(""));
                 let app = verdict.map(|verdict| verdict(src, &width, &height, &style_attr));
                 let marked = is_tiny_tracker || style_compact.contains("display:none") || app.as_ref().is_some_and(|v| v.tracker);
-                // Fill missing width or height from cached intrinsic dimensions so the reserved box
-                // holds the exact aspect ratio on first layout (zero shift when bytes land).
-                if !marked
-                    && !rule
-                    && let Some((nw, nh)) = cached_dims
-                {
-                    match (w, h) {
-                        (Some(dw), None) => {
-                            h = Some(((f64::from(dw) * f64::from(nh)) / f64::from(nw)).round().max(1.0) as u32);
-                        }
-                        (None, Some(dh)) => {
-                            w = Some(((f64::from(dh) * f64::from(nw)) / f64::from(nh)).round().max(1.0) as u32);
-                        }
-                        (None, None) => {
-                            w = Some(nw);
-                            h = Some(nh);
-                        }
-                        (Some(_), Some(_)) => {}
-                    }
-                }
-                let mut pending_idx = None;
                 if marked {
                     if let Some(key) = inbox_domain::url_key(src)
                         && tracker_keys.insert(key.clone())
@@ -1598,24 +1723,59 @@ pub(crate) fn preprocess_for_blitz(
                     blocked_img_urls.push(src.to_owned());
                     if hidden_stack.is_empty() && !rule && !style_compact.contains("visibility:hidden") {
                         missing_visible_picture = true;
-                        if !images_allowed {
-                            let no_size = w.is_none() || h.is_none();
-                            pending_idx = Some(pending_imgs.len());
-                            pending_imgs.push((src.to_owned(), no_size));
-                        }
                     }
                 }
                 // When images are allowed (Show was pressed) and this image still could not be
-                // fetched (404, broken URL, offline, refused), degrade cleanly to its alt text.
+                // fetched (404, broken URL, offline, refused), degrade cleanly: circular avatars
+                // get centered initials (from alt/title or adjacent sender name in the DOM), other
+                // images fall back to their alt text.
                 if images_allowed {
                     if marked || rule {
                         out.push_str(HIDDEN_PICTURE);
+                    } else if is_round_avatar_attrs(&attrs, w, h) {
+                        let title_clean = attr_val(&attrs, "title")
+                            .map(|t| decode_basic_entities(t).trim().to_string())
+                            .unwrap_or_default();
+                        if let Some(initials) = initials_from_name(&alt_clean).or_else(|| initials_from_name(&title_clean)) {
+                            let block = style_compact.contains("display:block");
+                            let style_out = avatar_initials_style(w.unwrap_or(40), h.unwrap_or(40), block, "");
+                            out.push_str(&with_sender_hooks(
+                                &attrs,
+                                format!("<span data-inbox-broken-img=\"1\" style=\"{style_out}\">{}</span>", escape_html_text(&initials)),
+                            ));
+                        } else {
+                            // Leave a marked broken-avatar <img> so `degrade_broken_images` can
+                            // inspect the adjacent name cell/container in the parsed DOM.
+                            out.push_str(&broken_avatar_marker_tag(&attrs, w, h));
+                        }
                     } else {
                         out.push_str(&with_sender_hooks(&attrs, broken_alt_box(&attrs, &alt_clean)));
                     }
                     i = tag_end + 1;
                     continue;
                 }
+                // While remote images are actively loading, keep non-tracker `<img>` elements as
+                // real `<img>` tags with a local SVG placeholder carrying their cached intrinsic
+                // or declared dimensions so author CSS, fit-to-column scaling, and baselines match
+                // the loaded image with zero layout shift.
+                if images_pending {
+                    if marked {
+                        out.push_str(HIDDEN_PICTURE);
+                    } else {
+                        let (pw, ph, no_size) = match (cached_dims, w, h) {
+                            (Some((cw, ch)), _, _) => (cw, ch, false),
+                            (None, Some(dw), Some(dh)) => (dw, dh, false),
+                            (None, Some(dw), None) => (dw, (dw / 2).clamp(64, 300), false),
+                            (None, None, Some(dh)) => (dh, dh, false),
+                            (None, None, None) => (1, 1, true),
+                        };
+                        out.push_str(&pending_img_tag(&attrs, pw, ph, no_size));
+                    }
+                    i = tag_end + 1;
+                    continue;
+                }
+                let w = w.or(cached_dims.map(|(cw, _)| cw));
+                let h = h.or(cached_dims.map(|(_, ch)| ch));
                 let is_small_icon = w.is_some_and(|v| v <= 36) || h.is_some_and(|v| v <= 36);
                 // A rule holds its line's height, as wide as it may be up to its own width, and
                 // paints nothing: as a sized box it imposed its width (Gmail's 600 x 1 "fix"
@@ -1626,10 +1786,15 @@ pub(crate) fn preprocess_for_blitz(
                     i = tag_end + 1;
                     continue;
                 }
-                // The sender (or our intrinsic-size cache) gave the picture's size: hold that exact
-                // aspect-ratio space so showing the images later moves nothing.
+                if marked {
+                    out.push_str(HIDDEN_PICTURE);
+                    i = tag_end + 1;
+                    continue;
+                }
+                // The sender gave the picture's size (via HTML attributes or CSS): hold that exact
+                // space so showing the images later moves nothing.
                 if let (Some(w), Some(h), false) = (w, h, is_tiny_tracker) {
-                    out.push_str(&tag_pending(with_sender_hooks(&attrs, reserved_box(&attrs, w, h, css_h, &alt_clean)), pending_idx));
+                    out.push_str(&with_sender_hooks(&attrs, reserved_box(&attrs, w, h, css_h, &alt_clean)));
                     i = tag_end + 1;
                     continue;
                 }
@@ -1638,16 +1803,36 @@ pub(crate) fn preprocess_for_blitz(
                 if let (Some(w), None, false) = (w, h, is_tiny_tracker)
                     && w >= WIDE_PICTURE
                 {
-                    out.push_str(&tag_pending(with_sender_hooks(&attrs, reserved_box(&attrs, w, UNSPEC_HEIGHT, None, &alt_clean)), pending_idx));
+                    out.push_str(&with_sender_hooks(&attrs, reserved_box(&attrs, w, UNSPEC_HEIGHT, None, &alt_clean)));
                     i = tag_end + 1;
                     continue;
                 }
                 if is_tiny_tracker || alt_clean.is_empty() || is_small_icon {
-                    out.push_str(&tag_pending(HIDDEN_PICTURE.to_owned(), pending_idx));
+                    out.push_str(HIDDEN_PICTURE);
                 } else {
                     let chip = format!("<span data-inbox-blocked-img=\"1\" style=\"{chip_style}\">{}</span>", escape_html_text(&alt_clean));
-                    out.push_str(&tag_pending(with_sender_hooks(&attrs, chip), pending_idx));
+                    out.push_str(&with_sender_hooks(&attrs, chip));
                 }
+                i = tag_end + 1;
+                continue;
+            }
+            if src_rewritten && !src.is_empty() {
+                // Emit normalized https:// src (from //host or data-src) so Blitz loads it.
+                out.push_str("<img src=\"");
+                out.push_str(&escape_html_text(src));
+                out.push('"');
+                for (k, v) in &attrs {
+                    let lower = k.to_ascii_lowercase();
+                    if lower == "src" || lower.starts_with("on") {
+                        continue;
+                    }
+                    out.push(' ');
+                    out.push_str(&lower);
+                    out.push_str("=\"");
+                    out.push_str(&escape_html_text(&decode_attribute(v)));
+                    out.push('"');
+                }
+                out.push('>');
                 i = tag_end + 1;
                 continue;
             }
@@ -1717,7 +1902,6 @@ pub(crate) fn preprocess_for_blitz(
         missing_picture_only: missing_visible_picture && expected_text_chars == 0 && expected_alt_count == 0,
         tracker_services,
         link_hrefs,
-        pending_imgs,
     }
 }
 

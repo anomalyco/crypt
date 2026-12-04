@@ -6,6 +6,21 @@ use std::{
     sync::{Arc, RwLock, mpsc},
 };
 type Result<T> = std::result::Result<T, Fault>;
+/// Lock-free flags shared with `Engine` so read-only commands bypass the writer thread whenever
+/// no writer-side settlement or arrival gate is active.
+pub(super) struct ReadFlags {
+    pub has_followups: std::sync::atomic::AtomicBool,
+    pub has_arrival_gates: std::sync::atomic::AtomicBool,
+}
+impl Default for ReadFlags {
+    fn default() -> Self {
+        Self {
+            // Conservative until startup inspects the followups table.
+            has_followups: std::sync::atomic::AtomicBool::new(true),
+            has_arrival_gates: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
 #[derive(Default)]
 pub(super) struct Meta {
     pub states: RwLock<BTreeMap<String, SyncState>>,
@@ -26,9 +41,14 @@ pub(super) struct Meta {
     pub path: std::sync::atomic::AtomicU8,
     /// Download anyway is on (this session).
     pub anyway: std::sync::atomic::AtomicBool,
-    /// The queries thread's own read-only store: taken away while the worker repairs the file
-    /// (damage met in this session), then given back.
+    /// The background/MCP queries thread's own read-only store: taken away while the worker
+    /// repairs the file (damage met in this session), then given back.
     pub store: std::sync::Mutex<Option<Store>>,
+    /// The interactive UI queries thread's dedicated WAL read-only store, isolated from MCP
+    /// InboxSplits, Search, Directory, passive views, and people-index rebuilds.
+    pub store_ui: std::sync::Mutex<Option<Store>>,
+    /// Bumped whenever the interactive lane resets retained freshness; hashed into InboxSplits cursors.
+    pub fresh_epoch: std::sync::atomic::AtomicU64,
     /// A repair is running: the directory answers the last good page marked repairing.
     pub store_repairing: std::sync::atomic::AtomicBool,
     pub last_directory: std::sync::Mutex<Option<DirectoryPage>>,
@@ -36,6 +56,15 @@ pub(super) struct Meta {
     pub failed_sign_in: std::sync::Mutex<Option<FailedSignIn>>,
     /// Accounts whose backfill stopped for a metered or low-data path.
     pub paused: RwLock<std::collections::BTreeSet<String>>,
+    /// Lock-free freshness reset handoff: the WAL reader increments `fresh_requested`, updates
+    /// `fresh_target`, and notifies the writer without blocking; reads treat `fresh_old` as empty
+    /// while `fresh_applied < fresh_requested`.
+    pub fresh_requested: std::sync::atomic::AtomicU64,
+    pub fresh_applied: std::sync::atomic::AtomicU64,
+    pub fresh_target: std::sync::Mutex<Option<String>>,
+    pub fresh_notify: tokio::sync::Notify,
+    /// Shared with Engine to route FollowUps and NewMail directly to the WAL reader when safe.
+    pub read_flags: Arc<ReadFlags>,
 }
 fn path_from(code: u8) -> NetworkPath {
     match code {
@@ -138,6 +167,7 @@ pub(super) fn run(
     meta: Arc<Meta>,
     // Each list asks for "now" afresh (`LocalClock::now`), so headings follow midnight.
     _clock: LocalClock,
+    ui_lane: bool,
 ) {
     let mut context = None;
     let mut snaps = list::Snapshots::default();
@@ -145,42 +175,64 @@ pub(super) fn run(
     // up before each, and built or rebuilt whole when the reader has had nothing to do for a
     // moment, so the first search after a launch doesn't wait for it.
     let mut people = inbox_store::intent::Cache::default();
-    loop {
-        let (id, c) = match rx.recv_timeout(std::time::Duration::from_secs(2)) {
-            Ok(Some(request)) => request,
-            Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                let guard = meta.store.lock().unwrap_or_else(|p| p.into_inner());
-                if let Some(st) = guard.as_ref().filter(|_| !meta.store_repairing.load(std::sync::atomic::Ordering::Relaxed)) {
-                    crate::log::ok_or_note("search people index failed", st.snapshot(|st, _| people.rebuild_if_old(st, LocalClock::now().now_ms)));
+    let mut urgent: std::collections::VecDeque<(u64, Command)> = std::collections::VecDeque::new();
+    let mut normal: std::collections::VecDeque<(u64, Command)> = std::collections::VecDeque::new();
+    let mut stopping = false;
+    let enqueue = |req: Request,
+                   urgent: &mut std::collections::VecDeque<(u64, Command)>,
+                   normal: &mut std::collections::VecDeque<(u64, Command)>,
+                   stopping: &mut bool| {
+        match req {
+            Some((id, c)) => {
+                let is_urgent = c.is_ui_read();
+                if is_urgent {
+                    urgent.push_back((id, c));
+                } else {
+                    normal.push_back((id, c));
                 }
-                continue;
             }
+            None => *stopping = true,
+        }
+    };
+    loop {
+        while let Ok(req) = rx.try_recv() {
+            enqueue(req, &mut urgent, &mut normal, &mut stopping);
+        }
+        let next = urgent.pop_front().or_else(|| normal.pop_front());
+        let (id, c) = match next {
+            Some(pair) => pair,
+            None if stopping => break,
+            None if ui_lane => match rx.recv() {
+                Ok(req) => {
+                    enqueue(req, &mut urgent, &mut normal, &mut stopping);
+                    continue;
+                }
+                Err(_) => break,
+            },
+            None => match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+                Ok(req) => {
+                    enqueue(req, &mut urgent, &mut normal, &mut stopping);
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let guard = meta.store.lock().unwrap_or_else(|p| p.into_inner());
+                    if let Some(st) = guard.as_ref().filter(|_| !meta.store_repairing.load(std::sync::atomic::Ordering::Relaxed)) {
+                        crate::log::ok_or_note("search people index failed", st.snapshot(|st, _| people.rebuild_if_old(st, LocalClock::now().now_ms)));
+                    }
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            },
         };
         let is_directory = matches!(c, Command::Directory);
         let mut result = (|| {
-            if let Command::View(q) | Command::StackPreview { view: q, .. } = &c {
-                let next = (q.epoch, q.preset, q.route.scope.clone(), q.route.tab);
-                if context.as_ref() != Some(&next) {
-                    // What was unread as the list was first read stays with its section while the
-                    // person is on it: Editorial's new mail, and the inbox's Feed (a split, so the
-                    // tab counts too: an issue read is in Other the next time the Feed is opened).
-                    if matches!(q.preset, PresetId::Editorial | PresetId::Splits) {
-                        let (tx, ack) = tokio::sync::oneshot::channel();
-                        internal
-                            .blocking_send(worker::Push::Fresh {
-                                scope: list::scope(q).into(),
-                                ack: tx,
-                            })
-                            .map_err(|_| Fault::Closed)?;
-                        ack.blocking_recv().map_err(|_| Fault::Closed)??;
-                    }
-                    context = Some(next);
-                }
-            }
             // While the worker repairs the file there is no store to read: the directory says
             // so (the last good page, marked repairing; never an empty set), the rest waits.
-            let guard = meta.store.lock().unwrap_or_else(|p| p.into_inner());
+            let guard = if ui_lane {
+                meta.store_ui.lock().unwrap_or_else(|p| p.into_inner())
+            } else {
+                meta.store.lock().unwrap_or_else(|p| p.into_inner())
+            };
             let st = match guard.as_ref() {
                 Some(st) if !meta.store_repairing.load(std::sync::atomic::Ordering::Relaxed) => st,
                 _ => {
@@ -190,6 +242,30 @@ pub(super) fn run(
                     };
                 }
             };
+            if let Command::View(q) | Command::StackPreview { view: q, .. } = &c && !q.passive {
+                let next = (q.epoch, q.preset, q.route.scope.clone(), q.route.tab);
+                if context.as_ref() != Some(&next) {
+                    // What was unread as the list was first read stays with its section while the
+                    // person is on it: Editorial's new mail, and the inbox's Feed.
+                    // Never block the WAL reader on the writer worker: skip when fresh_old is
+                    // already empty and current_scope already matches; otherwise request an async
+                    // reset on the writer and serve reads with ignore_fresh=true until applied.
+                    if matches!(q.preset, PresetId::Editorial | PresetId::Splits) {
+                        let target = list::scope(q);
+                        let pending = meta.fresh_applied.load(std::sync::atomic::Ordering::Acquire)
+                            < meta.fresh_requested.load(std::sync::atomic::Ordering::Acquire);
+                        if pending || st.fresh_needs_reset(target)? {
+                            *meta.fresh_target.lock().unwrap_or_else(|p| p.into_inner()) = Some(target.to_owned());
+                            meta.fresh_requested.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                            meta.fresh_notify.notify_one();
+                            meta.fresh_epoch.fetch_add(1, std::sync::atomic::Ordering::Release);
+                        }
+                    }
+                    context = Some(next);
+                }
+            }
+            let ignore_fresh = meta.fresh_applied.load(std::sync::atomic::Ordering::Acquire)
+                < meta.fresh_requested.load(std::sync::atomic::Ordering::Acquire);
             st.snapshot(|st, rev| {
                 Ok(match c {
                     Command::People {
@@ -203,11 +279,16 @@ pub(super) fn run(
                         Answer::Directory(page)
                     }
                     Command::StackPreview { view, stack, limit } => {
-                        list::preview(st, &view, &stack, limit, rev)?
+                        list::preview(st, &view, &stack, limit, rev, ignore_fresh)?
                     }
-                    Command::View(q) => Answer::View(list::view(st, &q, LocalClock::now(), rev)?),
+                    Command::InboxSplits { mailbox, saved, read } => list::splits::inspect(st, &mailbox, &saved, read, LocalClock::now(), rev, meta.fresh_epoch.load(std::sync::atomic::Ordering::Acquire), ignore_fresh)?,
+                    Command::View(q) => Answer::View(list::view(st, &q, LocalClock::now(), rev, ignore_fresh)?),
                     Command::Reader { key, after } => {
                         Answer::Reader(reader(st, rev, &meta, key, after.as_deref())?)
+                    }
+                    Command::ConversationTriage { keys } => {
+                        if keys.len() > 200 { return Err(Fault::Invalid); }
+                        Answer::ConversationTriage(st.conversation_triage(&keys, LocalClock::now().now_ms)?)
                     }
                     Command::Summaries { scope, keys } => Answer::Summaries(list::summaries(st, &scope, &keys)?),
                     Command::MonthCounts { scope } => {
@@ -253,13 +334,31 @@ pub(super) fn run(
                     }
                     Command::ReaderTail { key } => Answer::Reader(reader_tail(st, rev, &meta, key, None, TAIL)?),
                     Command::ReaderEarlier { key, before } => Answer::Reader(reader_tail(st, rev, &meta, key, Some(&before), 200)?),
-                    Command::ReaderWithBodies { key, after, bodies } => {
-                        let page = reader(st, rev, &meta, key.clone(), after.as_deref())?;
+                    Command::ReaderWithBodies { key, after, bodies, .. } => {
+                        let focus = if after.is_none() && st.is_google(&key.account).unwrap_or(false) {
+                            st.google_focus(&key.account, &key.id)?
+                        } else {
+                            None
+                        };
+                        let cursor = after.as_deref().or_else(|| focus.as_ref().and_then(|v| v.1.as_deref()));
+                        let mut page = reader(st, rev, &meta, key.clone(), cursor)?;
+                        if let Some((focus_id, _)) = focus {
+                            page.focus = Some(focus_id);
+                        }
                         let want: Vec<String> = match bodies {
                             Some(v) => v.into_iter().filter(|m| page.messages.iter().any(|x| &x.header.id == m)).collect(),
                             None => {
                                 let newest = page.messages.last().map(|m| m.header.id.clone());
-                                page.messages.iter().filter(|m| m.header.unread || Some(&m.header.id) == newest.as_ref()).map(|m| m.header.id.clone()).collect()
+                                let focused = page.focus.as_deref();
+                                page.messages
+                                    .iter()
+                                    .filter(|m| {
+                                        m.header.unread
+                                            || Some(&m.header.id) == newest.as_ref()
+                                            || focused == Some(m.header.id.as_str())
+                                    })
+                                    .map(|m| m.header.id.clone())
+                                    .collect()
                             }
                         };
                         let mut out = vec![];
@@ -270,7 +369,7 @@ pub(super) fn run(
                         }
                         Answer::ReaderWithBodies { page, bodies: out }
                     }
-                    Command::RichBody { key, message } => {
+                    Command::RichBody { key, message, .. } => {
                         Answer::RichBody(st.html_bundle(&key.account, &key.id, &message, true)?)
                     }
                     Command::Body { key, message } => {
@@ -279,6 +378,26 @@ pub(super) fn run(
                     Command::Locate(id) => Answer::Located(Key::new(st.thread_owner(&id)?, id)),
                     Command::DraftRows { account, limit } => {
                         Answer::DraftRows(st.draft_rows(account.as_deref(), limit.clamp(1, 500))?)
+                    }
+                    Command::WatchEvents { after, limit, account, types } => {
+                        let (events, cursor, has_more) = st.watch_events(after, limit.clamp(1, 100), account.as_deref(), &types)?;
+                        Answer::WatchEvents { events, cursor, has_more }
+                    }
+                    Command::SearchMessages { text, scope, remote_hits, after, limit, conversations, split, saved } => {
+                        let clock = LocalClock::now();
+                        let parsed = inbox_store::search::parse(&text, clock.now_ms, i64::from(clock.offset_s) * 1000);
+                        let within = split.as_deref()
+                            .map(|id| list::splits::message_scope(st, &scope, id, &saved, clock, ignore_fresh))
+                            .transpose()?;
+                        let (messages, total) = st.message_hits(&parsed, &scope, clock.now_ms, &remote_hits, within.as_deref(),
+                            after, limit.clamp(1, 201), conversations)?;
+                        let rows = if conversations {
+                            let keys = messages.iter().map(|m| inbox_store::search::Hit {
+                                account: m.account.clone(), conversation: m.conversation_id.clone(),
+                            }).collect::<Vec<_>>();
+                            list::hit_rows(st, &keys)?
+                        } else { vec![] };
+                        Answer::MessageHits { messages, total, rows, indexing: st.search_backlog()? }
                     }
                     Command::Search(q) => Answer::Search(list::search(st, &mut people, &q, LocalClock::now())?),
                     Command::SearchMail { text, scope, limit, after } => {
@@ -296,6 +415,10 @@ pub(super) fn run(
                     }
                     // Cleanup's groups (inbox_store::senders).
                     Command::SenderGroups => Answer::SenderGroups(st.sender_groups(SENDER_GROUPS)?),
+                    Command::Quiet => Answer::Quiet(st.quiet()?),
+                    Command::Snoozes(account) => Answer::Snoozes(st.snoozes(account.as_deref())?),
+                    Command::FollowUps(account) => Answer::FollowUps(st.followups(account.as_deref())?),
+                    Command::NewMail { after, limit, .. } => Answer::Arrivals(new_mail(st, after, limit)?),
                     _ => return Err(Fault::Invalid),
                 })
             })
@@ -752,7 +875,9 @@ fn reader_page(
                 domain: f.domain,
             }).collect();
             let (header, from_raw, impostor) = guarded(store, &key.account, header, &owners);
-            ReaderMessage {
+            let headers = store.message_headers(&key.account, &header.id)?;
+            Ok(ReaderMessage {
+                headers,
                 text,
                 from_me: !inbox_store::text::relayed(&from_raw)
                     && header
@@ -767,9 +892,9 @@ fn reader_page(
                 markup,
                 authenticated_domain,
                 impostor,
-            }
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>>>()?;
     let states = meta.body.read().unwrap_or_else(|e| e.into_inner());
     let mut failures = states.iter().filter_map(|((k, _), s)| match s {
         ContentState::Failed(f) if k == &key => Some(*f),
@@ -799,7 +924,7 @@ const SENDER_GROUPS: usize = 200;
 /// What's new in the arrivals feed after `after`. The worker answers it, not this pool: between
 /// new mail's storing and the rules' and the screener's look at it nothing else is answered there,
 /// so no notification, hook or count ever has mail they take out of the inbox.
-pub(super) fn new_mail(st: &Store, after: i64, limit: usize) -> Result<Answer> {
+pub(super) fn new_mail(st: &Store, after: i64, limit: usize) -> Result<ArrivalPage> {
     let limit = limit.clamp(1, 500);
     let mut cursor = after;
     let mut own: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -835,5 +960,5 @@ pub(super) fn new_mail(st: &Store, after: i64, limit: usize) -> Result<Answer> {
             break newest;
         }
     };
-    Ok(Answer::Arrivals(ArrivalPage { items, last }))
+    Ok(ArrivalPage { items, last })
 }

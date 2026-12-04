@@ -1,7 +1,7 @@
 //! The window: the frame (zen), with the overlays (switcher, command menu, settings) and the
 //! notice over it.
 
-pub mod aside;
+pub mod dock;
 pub mod places;
 pub mod splits;
 pub mod turn;
@@ -36,12 +36,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     // Drops land on the drawer only where this frame's layout shows it.
     crate::parts::sidebar::begin_frame();
     let settings = mail.settings();
-    let system_dark = cx.system_dark();
-    #[cfg(windows)]
-    let system_dark = s.native.system_dark.unwrap_or(system_dark);
-    let dark = settings.appearance.dark(system_dark);
-    #[cfg(target_os = "linux")]
-    sctk_adwaita::set_dark(dark);
+    let dark = settings.appearance.dark(cx.system_dark());
     let look = theme::begin(cx, dark, &settings.theme, settings.accent, mail.clock());
     let k = theme::kit(look);
     cx.caption_color(k.c.text_base);
@@ -50,10 +45,8 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let zoom = settings.text_size.scale();
     cx.zoom(zoom);
     inbox_html_rune::set_touch(cx.touch_controls());
-    // Sender HTML and pre-elided list rows measure at the pixels the frame will show them at.
-    let scale = cx.env().scale * zoom;
-    s.html.set_scale(scale);
-    theme::frame::set_scale(scale);
+    // Sender HTML is painted at the pixels the frame will show it at.
+    s.html.set_scale(cx.env().scale * zoom);
     let (width, height) = cx.layout_with(ROOT, |r| (r[2].round(), r[3].round())).unwrap_or((1280.0, 820.0));
     let safe = cx.safe_area().map(|n| n / zoom);
     // With the keyboard up there's no home indicator under the page.
@@ -64,7 +57,6 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     theme::frame::set_caret(if cx.touch_controls() { cx.caret(crate::parts::compose::AREA_KEY).map(|r| r.map(|n| n / zoom)) } else { None });
     let width = width - safe[1] - safe[3];
     theme::frame::set_touch(cx.hover_none());
-    theme::frame::set_window(width);
     theme::frame::set_width(zen::arrange(s, width).main);
     // Full screen leaves no traffic lights over the content (Rune's inset is 0 then); a debug
     // build can draw it headless (INBOX_TEST_FULL_SCREEN).
@@ -84,28 +76,36 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     s.window_width.set(width);
     // The reader's height, for the opened message's first tiles (App::sync_html).
     s.window_height.set((height - head).max(1.0));
+    // How a conversation opens and closes this frame: the person's choice, a cut under Reduce
+    // Motion (turn.rs).
+    turn::begin(cx, settings.open_motion);
     let body = zen::view(s, &k, chrome);
     let mut layer = Vec::new();
     let update = crate::native::update_state(s) == crate::native::Update::Ready;
     crate::parts::sidebar::mount::<App>(&k, mail, &s.accounts, zen::drawer_band(&k, mail, chrome), update, &mut layer);
-    // With no account the add steps are the page itself (places::welcome), not a sheet over it.
+    // With no account the add steps are the first run's page itself (onboard/), not a sheet over it.
     if !(matches!(mail.overlay(), crate::mail::Overlay::AddAccount { .. }) && mail.directory().none()) {
-        // Settings' list is the right pane's (aside::body); without one, its own pane.
-        let side = zen::arrange(s, chrome.width).side;
-        settings::settings_dialog::<App>(&k, mail, &s.accounts, &crate::host::Host::mac(s), &s.composer, &s.remote, &s.servers, chrome.width, chrome.height, side, &mut layer, &s.agents);
+        settings::settings_dialog::<App>(&k, mail, &s.accounts, &crate::host::Host::mac(s), &s.composer, &s.remote, &s.servers, chrome.width, chrome.height, &mut layer, &s.agents);
     }
     settings::delete_label_dialog::<App>(&k, mail, chrome.height, &mut layer);
     // Quick Look where the system has no panel (preview.rs).
     layer.extend(crate::parts::preview::layer(s, &k));
-    crate::parts::shortcuts::sheet::<App>(&k, mail, &s.query, &mut layer);
+    crate::parts::shortcuts::sheet::<App>(&k, mail, chrome.height, &mut layer);
     // A notice centres in the pane it's about, not across the rule between them (appearance
     // 62): a draft's or a sent message's over the conversation, the rest over the list.
+    // The floating bar at the list's foot (⌘K rises out of it), under the notice.
+    layer.extend(dock::layer(s, notice_region(s, chrome.width)));
     // Rows being dragged: their badge follows the pointer, over everything.
     layer.extend(crate::parts::list::drag_badge(&k, mail));
     layer.extend(notice::notice::<App>(&k, mail, s.notice_timer.as_ref().map(|(_, t)| t), notice_region(s, chrome.width), s.notice_entering()));
-    // The first minutes' coach, over the list as the notice is, and above it while one is up.
-    let lift = if matches!(mail.notice(), crate::mail::Notice::Shown { .. }) && !mail.notice_covered() && !s.notice_entering() { notice::HEIGHT + 8.0 } else { 0.0 };
-    layer.extend(crate::parts::coach::bar(&k, s.coach.as_ref().filter(|_| *mail.overlay() == crate::mail::Overlay::None), notice_region(s, chrome.width), lift));
+    // The first minutes' coach, over the list as the notice is: above the floating bar, and above
+    // a notice while one is up, so the foot is one stack and nothing covers the bar (the
+    // fresh-install recording had the tip over "Search or run a command"). Only where its
+    // lesson means something, and never while writing (coach::Coach::shows_at).
+    let notice_room = if matches!(mail.notice(), crate::mail::Notice::Shown { .. }) && !mail.notice_covered() && !s.notice_entering() { notice::HEIGHT + 8.0 } else { 0.0 };
+    let lift = notice_room + dock::reach(mail);
+    let coach = s.coach.as_ref().filter(|c| *mail.overlay() == crate::mail::Overlay::None && c.shows_at(s.coach_place()));
+    layer.extend(crate::parts::coach::bar(&k, coach, notice_region(s, chrome.width), lift));
     // The command menu over the notice: one up as it opens goes under it, not across its rows.
     commands::command_menu::<App>(&k, mail, &s.query, &mut layer);
     // The mail couldn't be opened at all: say why where the list would be.
@@ -140,6 +140,18 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         })
         .on_drop_files(crate::app::dropped_files)
         .on_key_up(crate::app::on_key_up)
+        .children(s.warming_gpu().then(|| {
+            rune::el()
+                .key("gpu-layer-warm")
+                .absolute(0.0, 0.0)
+                .w(2.0)
+                .h(2.0)
+                .layer_opacity(0.01)
+                .child(rune::el().absolute(0.0, 0.0).w(2.0).h(2.0).fill(rune::Color::BLACK.alpha(0.01)))
+                .child(rune::el().absolute(0.0, 0.0).w(1.0).h(1.0).fill(rune::Color::WHITE.alpha(0.01)))
+                .child(rune::text("\u{034F}\u{2500}\u{2728}\u{1F384}\u{FE0F}🎉∑中あ한Аب").font(crate::parts::rows::column::ROW_TEXT).color(rune::Color::TRANSPARENT))
+                .a11y_hidden()
+        }))
         .child(body);
     rune_kit::root(root, layer)
 }

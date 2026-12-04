@@ -66,11 +66,11 @@ impl Mail {
         out
     }
 
-    /// The split the band marks: the one asked for while its list is on its way, so the marker
-    /// moves on the press and Tab held down steps on from it; otherwise the one on screen.
+    /// The split the band marks: always matches the split whose rows are on screen so a new
+    /// pill never sits over the old split's rows. Warm splits swap synchronously on Frame 0;
+    /// a cold split holds the pill until its first page lands.
     fn marked_tab(&self) -> Option<&'static str> {
-        let waiting = self.tab_due || matches!(self.load, Some(Load { kind: LoadKind::Replace, .. }));
-        if waiting && self.route.tab.is_some() && self.splits_here() { self.route.tab } else { self.list.active_tab }
+        self.list.active_tab
     }
 
     /// What the list on screen is, as a tab's key where it's one ("split-feed", "own-…",
@@ -136,11 +136,18 @@ impl Mail {
         if tabs.len() < 2 {
             return;
         }
-        let at = tabs.iter().position(|t| t.active).unwrap_or(0) as i32;
-        // Round the end: the marker jumps rather than sliding back across the tabs (O6).
-        if !(0..tabs.len() as i32).contains(&(at + delta)) {
-            self.tab_wraps += 1;
-        }
+        // If a cold split load is still in flight, advance from the requested tab so rapid Tab
+        // presses still step cleanly without letting the visible pill detach from the rows.
+        let pending_key = (self.tab_due || matches!(self.load, Some(Load { kind: LoadKind::Replace, .. })))
+            .then(|| self.splits_here().then_some(self.route.tab).flatten())
+            .flatten()
+            .map(|id| format!("split-{id}"));
+        let at = pending_key
+            .as_deref()
+            .and_then(|k| tabs.iter().position(|t| t.key == k))
+            .or_else(|| tabs.iter().position(|t| t.active))
+            .unwrap_or(0) as i32;
+        // Round the end it goes on to the first (or last) tab; the pill slides there as to any.
         let next = &tabs[(at + delta).rem_euclid(tabs.len() as i32) as usize];
         let event = next.event.clone();
         // A pinned label's tab has no event of its own to show it: the row scrolls to it here

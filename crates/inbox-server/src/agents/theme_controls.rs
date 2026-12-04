@@ -60,13 +60,9 @@ pub(super) fn list(folder: &Path, selected: Value) -> Value {
         let id = file.trim_end_matches(".json");
         let read = if themes::valid_id(id) { read_file(&folder.join(&file)) } else { Err(BAD_NAME.to_owned()) };
         match read {
-            Ok(theme) => {
-                let mut item = json!({"id": id, "name": theme.name, "built_in": false, "extends": theme.extends.id(), "accent": theme.accent, "file": file});
-                if let Some(note) = theme.note {
-                    item["warning"] = json!(note);
-                }
-                own.push(item);
-            }
+            Ok(theme) => own.push(json!({
+                "id": id, "name": theme.name, "built_in": false, "extends": theme.extends.id(), "accent": theme.accent, "file": file
+            })),
             Err(why) => problems.push(json!({"file": file, "why": why})),
         }
     }

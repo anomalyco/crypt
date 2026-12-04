@@ -143,7 +143,7 @@ fn morning(st: &Store, since_ms: i64) -> Result<Morning, Fault> {
 
 /// Whether the impostor guard flags message `entry` of account `a`, read as the reader reads it
 /// (read.rs): its sender's name cleaned, its List-Unsubscribe, its preview for its words.
-fn doubted(st: &Store, owners: &mut std::collections::HashMap<String, Vec<String>>, a: &str, entry: &str, author: &str, address: Option<&str>, preview: &str) -> bool {
+pub(crate) fn doubted(st: &Store, owners: &mut std::collections::HashMap<String, Vec<String>>, a: &str, entry: &str, author: &str, address: Option<&str>, preview: &str) -> bool {
     let owners = owners.entry(a.to_owned()).or_insert_with(|| {
         let mut own: Vec<String> = st.identities(a).unwrap_or_default().into_iter().map(|i| i.address).collect();
         own.extend(st.own_address(a).ok().flatten());

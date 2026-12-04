@@ -71,6 +71,14 @@ impl Preferences {
         self.state.lock().await.as_ref().map(Snapshot::wire).map_err(|e| *e)
     }
 
+    pub(crate) async fn splits(&self) -> Result<Vec<inbox_api::SavedSplit>, &'static str> {
+        let state = self.state.lock().await;
+        match state.as_ref().map_err(|e| *e)?.values.get("splits") {
+            Some(value) => serde_json::from_value(value.clone()).map_err(|_| UNREADABLE),
+            None => Ok(vec![]),
+        }
+    }
+
     pub(super) async fn update(&self, patch: &Value, only_unset: bool) -> Result<Value, &'static str> {
         let fields = patch.as_object().ok_or("Expected an object of desktop preferences.")?;
         let mut locked = self.state.lock().await;

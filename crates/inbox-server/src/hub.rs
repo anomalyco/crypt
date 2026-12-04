@@ -639,9 +639,64 @@ fn run(engine: Engine, controls: mpsc::Receiver<Control>, files: Arc<Files>, acc
 impl HubThread {
     /// Takes everything the engine has, then fills the slots replies have freed.
     fn drain(&mut self) {
+        let mut pending_changed: Option<inbox_api::Notice> = None;
         while let Some(event) = self.engine.try_event() {
             match event {
                 Event::Reply { id, result } => self.reply(id, result),
+                Event::Notice(inbox_api::Notice::Changed {
+                    revision,
+                    accounts,
+                    threads,
+                    directory,
+                    list,
+                    reader,
+                    whole_account,
+                }) => match &mut pending_changed {
+                    Some(inbox_api::Notice::Changed {
+                        revision: rev,
+                        accounts: accs,
+                        threads: keys,
+                        directory: dir,
+                        list: lst,
+                        reader: rdr,
+                        whole_account: whole,
+                    }) => {
+                        *rev = (*rev).max(revision);
+                        for a in accounts {
+                            if !accs.contains(&a) {
+                                accs.push(a);
+                            }
+                        }
+                        *dir |= directory;
+                        *lst |= list;
+                        *rdr |= reader;
+                        *whole |= whole_account;
+                        if *whole {
+                            keys.clear();
+                        } else {
+                            for k in threads {
+                                if !keys.contains(&k) {
+                                    keys.push(k);
+                                }
+                            }
+                            if keys.len() > 512 {
+                                keys.clear();
+                                *whole = true;
+                            }
+                        }
+                    }
+                    _ => {
+                        pending_changed = Some(inbox_api::Notice::Changed {
+                            revision,
+                            accounts,
+                            threads,
+                            directory,
+                            list,
+                            reader,
+                            whole_account,
+                        });
+                    }
+                },
                 Event::Notice(notice) => self.broadcast(ServerMessage::Notice { notice }),
                 Event::RefreshRequired { missed } => self.broadcast(ServerMessage::RefreshRequired { missed }),
                 Event::Authorization(mut authorization) => {
@@ -666,6 +721,9 @@ impl HubThread {
                 // A client's own event.
                 Event::Moved { .. } => {}
             }
+        }
+        if let Some(notice) = pending_changed {
+            self.broadcast(ServerMessage::Notice { notice });
         }
         self.pump();
     }
@@ -975,7 +1033,12 @@ impl HubThread {
         match source {
             Source::Conn(id) => {
                 let state = self.clients.get_mut(&id)?;
-                let at = state.waiting.iter().position(|waiting| waiting.command.is_read()).unwrap_or(0);
+                let at = state
+                    .waiting
+                    .iter()
+                    .position(|waiting| waiting.command.is_ui_read())
+                    .or_else(|| state.waiting.iter().position(|waiting| waiting.command.is_read()))
+                    .unwrap_or(0);
                 state.waiting.remove(at)
             }
             Source::Direct => self.direct.pop_front(),

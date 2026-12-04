@@ -7,6 +7,32 @@ pub use inbox_api::mail::{AccountInfo, BoxBackfill, BoxInfo, Card, Count, FileIn
 pub(crate) fn draft(e: &str) -> String {
     format!("EXISTS(SELECT 1 FROM memberships dm CROSS JOIN collections db ON (db.a,db.id)=(dm.a,dm.box) WHERE (dm.a,dm.entry)=({e}.a,{e}.id) AND db.role='drafts')")
 }
+/// SQL: latest pending write_patch.desired for one `(a, entry, field)`, looked up via the
+/// `write_job_entry(entry, j)` index instead of scanning the `write_latest` window-function view.
+pub(crate) fn write_latest_expr(a: &str, entry: &str, field: &str) -> String {
+    format!(
+        "(SELECT p.desired FROM write_job j JOIN write_group g ON g.id=j.op JOIN write_patch p ON p.j=j.j WHERE j.entry={entry} AND g.a={a} AND p.field={field} AND j.state IN ('queued','handed','sending','uncertain','waiting','accepted') ORDER BY j.j DESC LIMIT 1)"
+    )
+}
+/// SQL CTE fragments defining `edge(a, entry, box)` for a bounded materialized CTE `d(a, id, ...)`,
+/// avoiding full-table materialization of the `effective` and `write_memberships` window views.
+fn scoped_edges_cte(writes: bool, queued: bool) -> &'static str {
+    match (writes, queued) {
+        (false, false) => "edge AS MATERIALIZED(SELECT m.a,m.entry,m.box FROM d CROSS JOIN memberships m ON (m.a,m.entry)=(d.a,d.id))",
+        (false, true) => "pend AS MATERIALIZED(SELECT p.a,p.entry,p.box,p.desired,row_number() OVER(PARTITION BY p.a,p.entry,p.box ORDER BY p.op DESC) n FROM patches p JOIN ops o ON o.a=p.a AND o.id=p.op WHERE o.state='queued'),
+      edge AS MATERIALIZED(SELECT m.a,m.entry,m.box FROM d CROSS JOIN memberships m ON (m.a,m.entry)=(d.a,d.id) WHERE NOT EXISTS(SELECT 1 FROM pend p WHERE (p.a,p.entry,p.box)=(m.a,m.entry,m.box))
+        UNION ALL SELECT p.a,p.entry,p.box FROM pend p WHERE p.n=1 AND p.desired=1 AND (p.a,p.entry) IN (SELECT a,id FROM d))",
+        (true, false) => "wl AS MATERIALIZED(SELECT a,entry,field,desired FROM (SELECT g.a,j.entry,p.field,p.desired,row_number() OVER(PARTITION BY g.a,j.entry,p.field ORDER BY j.j DESC) n FROM d CROSS JOIN write_job j ON j.entry=d.id JOIN write_group g ON g.id=j.op AND g.a=d.a JOIN write_patch p ON p.j=j.j WHERE j.state IN ('queued','handed','sending','uncertain','waiting','accepted') AND p.field LIKE 'box:%') WHERE n=1),
+      edge AS MATERIALIZED(SELECT m.a,m.entry,m.box FROM d CROSS JOIN memberships m ON (m.a,m.entry)=(d.a,d.id) WHERE NOT EXISTS(SELECT 1 FROM wl l WHERE (l.a,l.entry,l.field)=(m.a,m.entry,'box:'||m.box))
+        UNION ALL SELECT a,entry,substr(field,5) FROM wl WHERE desired)",
+        (true, true) => "pend AS MATERIALIZED(SELECT p.a,p.entry,p.box,p.desired,row_number() OVER(PARTITION BY p.a,p.entry,p.box ORDER BY p.op DESC) n FROM patches p JOIN ops o ON o.a=p.a AND o.id=p.op WHERE o.state='queued'),
+      eff AS MATERIALIZED(SELECT m.a,m.entry,m.box FROM d CROSS JOIN memberships m ON (m.a,m.entry)=(d.a,d.id) WHERE NOT EXISTS(SELECT 1 FROM pend p WHERE (p.a,p.entry,p.box)=(m.a,m.entry,m.box))
+        UNION ALL SELECT p.a,p.entry,p.box FROM pend p WHERE p.n=1 AND p.desired=1 AND (p.a,p.entry) IN (SELECT a,id FROM d)),
+      wl AS MATERIALIZED(SELECT a,entry,field,desired FROM (SELECT g.a,j.entry,p.field,p.desired,row_number() OVER(PARTITION BY g.a,j.entry,p.field ORDER BY j.j DESC) n FROM d CROSS JOIN write_job j ON j.entry=d.id JOIN write_group g ON g.id=j.op AND g.a=d.a JOIN write_patch p ON p.j=j.j WHERE j.state IN ('queued','handed','sending','uncertain','waiting','accepted') AND p.field LIKE 'box:%') WHERE n=1),
+      edge AS MATERIALIZED(SELECT e.a,e.entry,e.box FROM eff e WHERE NOT EXISTS(SELECT 1 FROM wl l WHERE (l.a,l.entry,l.field)=(e.a,e.entry,'box:'||e.box))
+        UNION ALL SELECT a,entry,substr(field,5) FROM wl WHERE desired)",
+    }
+}
 /// SQL: the message `e` is one of its conversation's messages: not a draft, unless drafts are all
 /// it has. A saved draft (a reply being written) says nothing of who a conversation is from, what
 /// it says or when it last moved.
@@ -28,9 +54,13 @@ pub(crate) fn inbox_cutoff(now_ms: i64) -> i64 {
 pub struct ListScope<'a> {
     pub id: &'a str,
     pub(crate) since: i64,
+    /// Treat `fresh_old` as empty while a background `reset_fresh` is pending on the writer.
+    pub ignore_fresh: bool,
 }
 
 impl ListScope<'_> {
+    pub fn is_inbox(self) -> bool { self.since != i64::MIN }
+
     // slot_date can skip the archive; a returned reminder may sort above its actual last message.
     fn slots(self, parameter: &str, index: &str) -> String {
         let last = if self.since == i64::MIN { String::new() } else {
@@ -233,6 +263,28 @@ pub(crate) fn automated(db: &rusqlite::Connection, a: &str, entry: &str, from: &
     Ok(cat.then_some("category"))
 }
 impl Store {
+    pub fn conversation_triage(&self, keys: &[inbox_api::Key], now_ms: i64) -> Result<Vec<inbox_api::ConversationTriage>> {
+        let own = self.every_own_address()?;
+        let waiting = self.waiting(crate::know::Waiting::OnYou, now_ms)?.into_iter()
+            .map(|(a, c, _)| (a, c)).collect::<std::collections::HashSet<_>>();
+        let mut row = self.db.prepare_cached(&format!(
+            "SELECT e.id,e.author,e.endpoint,coalesce(trim(h.unsub),'')!=''
+             FROM entries e LEFT JOIN compose_headers h ON (h.a,h.entry)=(e.a,e.id)
+             WHERE e.row_id={}", newest("?1,?2", "e.row_id")))?;
+        let mut triage = Vec::with_capacity(keys.len());
+        for key in keys {
+            let (entry, author, address, has_unsubscribe): (String, String, Option<String>, bool) =
+                row.query_row([&key.account, &key.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            let last_sender_is_me = !crate::text::relayed(&author) && address.as_deref().is_some_and(|a| own.contains(&a.trim().to_lowercase()));
+            let is_automated = has_unsubscribe || automated(&self.db, &key.account, &entry, &address)?.is_some();
+            triage.push(inbox_api::ConversationTriage {
+                key: key.clone(), last_sender_is_me, is_automated, has_unsubscribe,
+                awaiting_my_reply: !is_automated && !last_sender_is_me && waiting.contains(&(key.account.clone(), key.id.clone())),
+            });
+        }
+        Ok(triage)
+    }
+
     pub fn demo_complete(&self) -> Result<bool> {
         Ok(self.db.prepare_cached("SELECT (SELECT count(*) FROM checkpoints c JOIN accounts a ON a.id=c.a WHERE a.kind='synthetic' AND c.stream='seed/v1' AND c.checkpoint='seed/v1' AND c.continuation IS NULL)=5 AND NOT EXISTS(SELECT 1 FROM ops WHERE state='queued')")?.query_row([],|r|r.get(0))?)
     }
@@ -247,10 +299,75 @@ impl Store {
         let inbox = id == INBOXES || self.db.prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM collections WHERE id=?1 AND role='inbox')"
         )?.query_row([id], |r| r.get::<_, bool>(0))?;
-        Ok(ListScope { id, since: if inbox { inbox_cutoff(now_ms) } else { i64::MIN } })
+        Ok(ListScope { id, since: if inbox { inbox_cutoff(now_ms) } else { i64::MIN }, ignore_fresh: false })
     }
     /// The accounts shown, as the catalog lists them, without its counts (a row needs only whose
     /// addresses are the person's: the whole catalog takes 20 ms on a large profile).
+    fn has_active_writes(&self) -> Result<bool> {
+        Ok(self.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM write_job WHERE state IN ('queued','handed','sending','waiting','accepted','uncertain'))")?.query_row([], |r| r.get(0))?)
+    }
+    fn has_queued_ops(&self, account: Option<&str>) -> Result<bool> {
+        match account {
+            Some(a) => Ok(self.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM ops WHERE a=?1 AND state='queued')")?.query_row([a], |r| r.get(0))?),
+            None => Ok(self.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM ops WHERE state='queued')")?.query_row([], |r| r.get(0))?),
+        }
+    }
+    /// Lightweight single-mailbox metadata for `list::view_page`, avoiding a full `catalog()`
+    /// tally aggregation on every list page and tab switch. Returns `(account, display_name, role)`.
+    /// The account's inbox collection ID, if it has one (for batched moves back to inbox).
+    pub fn account_inbox(&self, a: &str) -> Result<Option<String>> {
+        Ok(self
+            .db
+            .prepare_cached("SELECT id FROM collections WHERE a=?1 AND role='inbox' LIMIT 1")?
+            .query_row([a], |r| r.get(0))
+            .optional()?)
+    }
+    pub fn scope_box(&self, id: &str) -> Result<Option<(String, String, String)>> {
+        let row: Option<(String, String, String, String)> = self
+            .db
+            .prepare_cached("SELECT b.a,b.name,b.role,a.kind FROM collections b JOIN accounts a ON a.id=b.a WHERE b.id=?1 AND (a.kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic'))")?
+            .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .optional()?;
+        Ok(row.and_then(|(a, name, role, kind)| {
+            if kind == "google"
+                && self
+                    .db
+                    .prepare_cached("SELECT EXISTS(SELECT 1 FROM retired_google_label WHERE a=?1 AND id=?2)")
+                    .and_then(|mut s| s.query_row([a.as_str(), id], |r| r.get::<_, bool>(0)))
+                    .unwrap_or(false)
+            {
+                return None;
+            }
+            let shown = display_name(&kind, id, &name, &role);
+            Some((a, shown, role))
+        }))
+    }
+    /// Fast 30-day inbox count for one scope using `scope_tally` for full days strictly after
+    /// `cutoff_day`, scanning `scope_slot` only for the partial boundary day, and excluding
+    /// returned snoozes whose underlying conversation is older than `since`.
+    fn inbox_count_since(&self, scope: &str, since: i64, offset_ms: i64, has_snoozes: bool) -> Result<Count> {
+        let cutoff_day = since - (since + offset_ms).rem_euclid(86_400_000);
+        let next_day = cutoff_day + 86_400_000;
+        let (mut total, mut unread): (usize, usize) = self
+            .db
+            .prepare_cached("SELECT coalesce(sum(n),0),coalesce(sum(n*u),0) FROM scope_tally WHERE scope=?1 AND day>=?2 AND a IN(SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic'))")?
+            .query_row(params![scope, next_day], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let (bt, bu): (usize, usize) = self
+            .db
+            .prepare_cached("SELECT count(*),coalesce(sum(s.u),0) FROM scope_slot s INDEXED BY slot_date WHERE s.scope=?1 AND s.date>=?2 AND s.date<?3 AND EXISTS(SELECT 1 FROM conversations c WHERE (c.a,c.id)=(s.a,s.id) AND c.last_ms>=?2) AND s.a IN(SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic'))")?
+            .query_row(params![scope, since, next_day], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        total += bt;
+        unread += bu;
+        if has_snoozes {
+            let (st, su): (usize, usize) = self
+                .db
+                .prepare_cached("SELECT count(*),coalesce(sum(x.u),0) FROM snoozes z CROSS JOIN scope_slot x ON (x.scope,x.a,x.id)=(?1,z.a,z.conversation) CROSS JOIN conversations c ON (c.a,c.id)=(z.a,z.conversation) WHERE z.state='returned' AND x.date>=?2 AND c.last_ms<?3 AND x.a IN(SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic'))")?
+                .query_row(params![scope, next_day, since], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            total = total.saturating_sub(st);
+            unread = unread.saturating_sub(su);
+        }
+        Ok(Count { total, unread })
+    }
     pub fn shown_accounts(&self) -> Result<Vec<AccountInfo>> {
         Ok(self.db.prepare_cached("SELECT id,name,kind,identity_name,endpoint,hue,filing FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic') ORDER BY rowid")?
         .query_map([],|r|Ok(AccountInfo{id:r.get(0)?,name:r.get(1)?,kind:r.get(2)?,owner:r.get(3)?,address:r.get(4)?,hue:r.get(5)?,filing:r.get(6)?}))?.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -260,13 +377,12 @@ impl Store {
         let mut counts=self.db.prepare_cached("SELECT scope,sum(n),sum(n*u) FROM scope_tally WHERE a IN(SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic')) GROUP BY scope")?
         .query_map([],|r|Ok((r.get::<_,String>(0)?,Count{total:r.get(1)?,unread:r.get(2)?})))?.collect::<rusqlite::Result<std::collections::HashMap<_,_>>>()?;
         let since = inbox_cutoff(inbox_api::LocalClock::now().now_ms);
-        let scope = ListScope { id: INBOXES, since };
-        let sql = format!("SELECT count(*),coalesce(sum(u),0) FROM {} WHERE a IN(SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic'))", scope.slots("?2", ""));
-        let mut recent = self.db.prepare_cached(&sql)?;
+        let offset_ms: i64 = self.db.prepare_cached("SELECT offset_ms FROM projection_zone")?.query_row([], |r| r.get(0))?;
+        let has_snoozes: bool = self.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='snoozes')")?.query_row([], |r| r.get(0))?;
         let inboxes = self.db.prepare_cached("SELECT id FROM collections WHERE role='inbox'")?
             .query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
         for scope in inboxes.into_iter().chain(std::iter::once(INBOXES.to_owned())) {
-            counts.insert(scope.clone(), recent.query_row(params![scope, since], |r| Ok(Count { total: r.get(0)?, unread: r.get(1)? }))?);
+            counts.insert(scope.clone(), self.inbox_count_since(&scope, since, offset_ms, has_snoozes)?);
         }
         let mut boxes = Vec::new();
         let mut q=self.db.prepare_cached(if accounts.iter().any(|a|a.kind=="google"){
@@ -413,10 +529,15 @@ impl Store {
         // Keys drive the join, each looked up by the slot's primary key (an IN list over the
         // scope read the whole scope: 140 ms for a page of search results).
         let (keyed, on) = if keys.is_some() { ("(SELECT value->>0 ka,value->>1 kid FROM json_each(?5)) k CROSS JOIN ", " ON (x.a,x.id)=(k.ka,k.kid)") } else { ("", "") };
+        let unread_expr = if self.has_active_writes()? {
+            format!("coalesce({},e.unread)", write_latest_expr("e.a", "e.id", "'unread'"))
+        } else {
+            "e.unread".to_owned()
+        };
         let sql=format!("SELECT x.a,x.id,c.title,x.date,x.kind,x.team,x.u,x.f,
      EXISTS(SELECT 1 FROM entries e CROSS JOIN parts p ON (e.a,e.id)=(p.a,p.entry) AND p.filename IS NOT NULL WHERE (e.a,e.conversation)=(c.a,c.id)) OR EXISTS(SELECT 1 FROM entries e CROSS JOIN mail_signals s ON (s.a,s.entry)=(e.a,e.id) WHERE (e.a,e.conversation)=(c.a,c.id) AND s.bits&128 AND EXISTS(SELECT 1 FROM accounts ac WHERE ac.id=e.a AND ac.kind='google')) OR EXISTS(SELECT 1 FROM entries e CROSS JOIN server_attachment g ON (g.a,g.entry)=(e.a,e.id) WHERE (e.a,e.conversation)=(c.a,c.id)),x.invite,
      (SELECT count(*) FROM entries e WHERE (e.a,e.conversation)=(c.a,c.id) AND {real}),last.author,substr(coalesce(nullif(last.preview,''),(SELECT text FROM imap_snippet WHERE (a,entry)=(last.a,last.id)),''),1,2048),last.endpoint,
-       (SELECT count(*) FROM entries e WHERE (e.a,e.conversation)=(c.a,c.id) AND coalesce((SELECT desired FROM write_latest l WHERE (l.a,l.entry,l.field)=(e.a,e.id,'unread')),e.unread) AND NOT {draft}),
+       CASE WHEN x.u=0 THEN 0 ELSE (SELECT count(*) FROM entries e WHERE (e.a,e.conversation)=(c.a,c.id) AND {unread_expr} AND NOT {draft}) END,
        EXISTS(SELECT 1 FROM entries e CROSS JOIN memberships m ON (m.a,m.entry)=(e.a,e.id) CROSS JOIN collections b ON (b.a,b.id)=(m.a,m.box) WHERE (e.a,e.conversation)=(c.a,c.id) AND b.role='drafts')
         OR EXISTS(SELECT 1 FROM compose_draft d WHERE d.a=c.a AND json_extract(d.data,'$.thread')=c.id),
        coalesce((SELECT basis FROM filing f WHERE (f.a,f.id)=(c.a,c.id)),''),last.id
@@ -461,7 +582,7 @@ impl Store {
         let sql = format!("SELECT id FROM {} WHERE a=?2 ORDER BY date DESC,id", sc.slots("?3", ""));
         let convs: Vec<String> = self.db.prepare_cached(&sql)?.query_map(params![scope, a, sc.since], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         // One statement for every conversation (was built and prepared per conversation).
-        let sql = self.targets_sql(a)?;
+        let sql = Self::targets_sql_for(&self.db, a)?;
         let mut q = self.db.prepare_cached(&sql)?;
         let mut out = vec![];
         for c in convs {
@@ -477,30 +598,45 @@ impl Store {
         Ok(self.db.prepare_cached("SELECT DISTINCT x.a FROM scope_slot x JOIN accounts ac ON ac.id=x.a WHERE x.scope=?1 AND ac.kind IN ('google','imap') ORDER BY x.a")?.query_map([scope], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
     }
     pub fn scoped_targets(&self, scope: &str, a: &str, c: &str) -> Result<Vec<String>> {
-        let sql = self.targets_sql(a)?;
+        let sql = Self::targets_sql_for(&self.db, a)?;
         Ok(self
             .db
             .prepare_cached(&sql)?
             .query_map([scope, a, c], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?)
     }
+    pub(crate) fn scoped_targets_in(db: &rusqlite::Connection, scope: &str, a: &str, c: &str) -> Result<Vec<String>> {
+        let sql = Self::targets_sql_for(db, a)?;
+        Ok(db
+            .prepare_cached(&sql)?
+            .query_map([scope, a, c], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
     /// The query for a conversation's messages an action on a scope takes: ?1 scope, ?2
-    /// account, ?3 conversation.
-    fn targets_sql(&self, a: &str) -> Result<String> {
-        let writes:bool=self.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM write_job WHERE state IN ('queued','handed','sending','waiting','accepted','uncertain'))")?.query_row([],|r|r.get(0))?;
-        let m = if writes {
-            "write_memberships"
-        } else if self.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM ops WHERE a=?1 AND state='queued')")?
-            .query_row([a], |r| r.get::<_, bool>(0))? {
-            "effective"
+    /// account, ?3 conversation. Scopes pending membership overlays strictly to this
+    /// conversation's entries so bulk writes never scan all memberships.
+    fn targets_sql_for(db: &rusqlite::Connection, a: &str) -> Result<String> {
+        let writes: bool = db
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM write_job WHERE state IN ('queued','handed','sending','waiting','accepted','uncertain'))")?
+            .query_row([], |r| r.get(0))?;
+        let queued: bool = db
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM ops WHERE a=?1 AND state='queued')")?
+            .query_row([a], |r| r.get(0))?;
+        let edges = scoped_edges_cte(writes, queued);
+        let starred = if writes {
+            format!("coalesce({},e.starred)", write_latest_expr("e.a", "e.id", "'starred'"))
         } else {
-            "memberships"
+            "e.starred".to_owned()
         };
-        let sql=format!("SELECT e.id FROM entries e WHERE e.a=?2 AND e.conversation=?3 AND EXISTS(
+        let sql = format!(
+            "WITH d AS MATERIALIZED(SELECT e.a,e.id,e.conversation,e.starred FROM entries e WHERE e.a=?2 AND e.conversation=?3),
+      {edges}
+      SELECT e.id FROM d e WHERE EXISTS(
        SELECT 1 FROM scope_slot x WHERE(x.scope,x.a,x.id)=(?1,e.a,e.conversation)) AND (
-       EXISTS(SELECT 1 FROM {m} m JOIN collections b ON (b.a,b.id)=(m.a,m.box) WHERE (m.a,m.entry)=(e.a,e.id) AND (m.box=?1 OR (?1='@inboxes' AND b.role='inbox') OR (?1 IN ('@sent','@drafts','@junk','@trash') AND b.role=substr(?1,2))))
-       OR ((?1='@live' OR ?1='@starred' AND coalesce((SELECT desired FROM write_latest l WHERE (l.a,l.entry,l.field)=(e.a,e.id,'starred')),e.starred) OR EXISTS(SELECT 1 FROM collections b JOIN accounts a ON a.id=b.a WHERE b.a=?2 AND b.id=?1 AND b.role='all' AND a.filing='labels'))
-       AND NOT EXISTS(SELECT 1 FROM {m} m JOIN collections b ON(b.a,b.id)=(m.a,m.box) WHERE(m.a,m.entry)=(e.a,e.id) AND (b.role IN ('junk','trash') OR b.id=(SELECT trash FROM write_policy p WHERE p.a=b.a))))) ORDER BY e.id");
+       EXISTS(SELECT 1 FROM edge m JOIN collections b ON (b.a,b.id)=(m.a,m.box) WHERE (m.a,m.entry)=(e.a,e.id) AND (m.box=?1 OR (?1='@inboxes' AND b.role='inbox') OR (?1 IN ('@sent','@drafts','@junk','@trash') AND b.role=substr(?1,2))))
+       OR ((?1='@live' OR ?1='@starred' AND {starred} OR EXISTS(SELECT 1 FROM collections b JOIN accounts a ON a.id=b.a WHERE b.a=?2 AND b.id=?1 AND b.role='all' AND a.filing='labels'))
+       AND NOT EXISTS(SELECT 1 FROM edge m JOIN collections b ON(b.a,b.id)=(m.a,m.box) WHERE(m.a,m.entry)=(e.a,e.id) AND (b.role IN ('junk','trash') OR b.id=(SELECT trash FROM write_policy p WHERE p.a=b.a))))) ORDER BY e.id"
+        );
         Ok(sql)
     }
     /// The newest `limit` messages before `before` (or the conversation's end), as message_page
@@ -550,11 +686,31 @@ impl Store {
         let title=self.db.prepare_cached("SELECT title FROM conversations JOIN accounts ON accounts.id=conversations.a WHERE a=?1 AND conversations.id=?2 AND (kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic'))")?.query_row([a,c],|r|r.get(0)).optional()?.ok_or(Error::Invalid("unknown conversation"))?;
         let n = self.db.prepare_cached("SELECT count(*) FROM entries WHERE a=?1 AND conversation=?2")?
             .query_row([a, c], |r| r.get(0))?;
-        let mut rows=self.db.prepare_cached("SELECT id,date_ms,author,endpoint,coalesce(nullif(preview,''),(SELECT text FROM imap_snippet WHERE (a,entry)=(entries.a,entries.id)),''),quote_by,substr(quote_text,1,65536),size_estimate,coalesce((SELECT desired FROM write_latest WHERE a=entries.a AND entry=entries.id AND field='unread'),unread),coalesce((SELECT desired FROM write_latest WHERE a=entries.a AND entry=entries.id AND field='starred'),starred) FROM entries WHERE a=?1 AND conversation=?2 AND
-        (?3 IS NULL OR (date_ms,id)>(SELECT date_ms,id FROM entries WHERE a=?1 AND id=?3 AND conversation=?2)) ORDER BY date_ms,id LIMIT ?4")?
+        let writes = self.has_active_writes()?;
+        let queued = self.has_queued_ops(Some(a))?;
+        let (unread_col, starred_col) = if writes {
+            (
+                format!("coalesce({},unread)", write_latest_expr("entries.a", "entries.id", "'unread'")),
+                format!("coalesce({},starred)", write_latest_expr("entries.a", "entries.id", "'starred'")),
+            )
+        } else {
+            ("unread".to_owned(), "starred".to_owned())
+        };
+        let rows_sql = format!(
+            "SELECT id,date_ms,author,endpoint,coalesce(nullif(preview,''),(SELECT text FROM imap_snippet WHERE (a,entry)=(entries.a,entries.id)),''),quote_by,substr(quote_text,1,65536),size_estimate,{unread_col},{starred_col} FROM entries WHERE a=?1 AND conversation=?2 AND (?3 IS NULL OR (date_ms,id)>(SELECT date_ms,id FROM entries WHERE a=?1 AND id=?3 AND conversation=?2)) ORDER BY date_ms,id LIMIT ?4"
+        );
+        let mut rows=self.db.prepare_cached(&rows_sql)?
        .query_map(params![a,c,after,limit.clamp(1,200)],|r|Ok(Header{automated:None,images_allowed:false,unsubscribe:None,problem:None,arrived_at:None,starred:r.get(9)?,size_estimate:r.get(7)?,unread:r.get(8)?,parts:vec![],mailboxes:vec![],id:r.get(0)?,date:r.get(1)?,from:Person{name:r.get(2)?,address:r.get(3)?},preview:r.get(4)?,
         quoted:r.get::<_,Option<String>>(5)?.zip(r.get(6)?),to:vec![],cc:vec![],attachments:vec![],invite:None,mime:None,fetchable:false,text:None,clipped:false}))?.collect::<rusqlite::Result<Vec<_>>>()?;
         let problems = self.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='entry_problem')")?.query_row([], |r| r.get::<_, bool>(0))?;
+        let boxes_sql = if !writes && !queued {
+            "SELECT box FROM memberships WHERE a=?1 AND entry=?2 ORDER BY box".to_owned()
+        } else {
+            format!(
+                "WITH d(a,id) AS MATERIALIZED(VALUES(?1,?2)), {} SELECT box FROM edge ORDER BY box",
+                scoped_edges_cte(writes, queued)
+            )
+        };
         for m in &mut rows {
             if problems {
                 m.problem = self.db.prepare_cached("SELECT reason FROM entry_problem WHERE a=?1 AND entry=?2")?.query_row([a, &m.id], |r| r.get(0)).optional()?;
@@ -566,7 +722,7 @@ impl Store {
             m.parts = self.part_metadata(a, &m.id)?;
             m.mailboxes = self
                 .db
-                .prepare_cached("SELECT box FROM write_memberships WHERE a=?1 AND entry=?2 ORDER BY box")?
+                .prepare_cached(&boxes_sql)?
                 .query_map([a, &m.id], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?;
             for x in self.db.prepare_cached("SELECT name,endpoint,role FROM recipients WHERE a=?1 AND entry=?2 ORDER BY role,ordinal LIMIT 512")?.query_map([a,&m.id],|r|Ok((person(r)?,r.get::<_,String>(2)?)))?{let(p,role)=x?;if role=="to"{m.to.push(p)}else{m.cc.push(p)}}
@@ -726,17 +882,13 @@ impl Store {
             |r| r.get(0),
         )?;
         let writes:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM write_job WHERE state IN ('queued','handed','sending','waiting','accepted','uncertain'))",[],|r|r.get(0))?;
-        let membership = if writes {
-            "write_memberships"
-        } else if queued {
-            "effective"
-        } else {
-            "memberships"
-        };
         let (unread, starred) = if writes {
-            ("coalesce((SELECT desired FROM write_latest l WHERE (l.a,l.entry,l.field)=(e.a,e.id,'unread')),e.unread)", "coalesce((SELECT desired FROM write_latest l WHERE (l.a,l.entry,l.field)=(e.a,e.id,'starred')),e.starred)")
+            (
+                format!("coalesce({},e.unread)", write_latest_expr("e.a", "e.id", "'unread'")),
+                format!("coalesce({},e.starred)", write_latest_expr("e.a", "e.id", "'starred'")),
+            )
         } else {
-            ("e.unread", "e.starred")
+            ("e.unread".to_owned(), "e.starred".to_owned())
         };
         let flags = format!("CASE WHEN {} THEN 0 ELSE {unread} END unread,{starred} starred", draft("e"));
         // The rows as they were, for the change feed.
@@ -752,22 +904,7 @@ impl Store {
         // Membership of the dirty messages only. The effective / write_memberships views use window
         // functions, so SQLite cannot narrow them to these messages and read every membership
         // (220 ms an archive at 200,000 messages); the same rules, applied to these messages.
-        let edges = match membership {
-            "memberships" => "edge AS MATERIALIZED(SELECT m.a,m.entry,m.box FROM d CROSS JOIN memberships m ON(m.a,m.entry)=(d.a,d.id))".to_string(),
-            _ => format!(
-                "pend AS MATERIALIZED(SELECT p.a,p.entry,p.box,p.desired,row_number() OVER(PARTITION BY p.a,p.entry,p.box ORDER BY p.op DESC) n FROM patches p JOIN ops o ON o.a=p.a AND o.id=p.op WHERE o.state='queued'),
-      eff AS MATERIALIZED(SELECT m.a,m.entry,m.box FROM d CROSS JOIN memberships m ON(m.a,m.entry)=(d.a,d.id) WHERE NOT EXISTS(SELECT 1 FROM pend p WHERE (p.a,p.entry,p.box)=(m.a,m.entry,m.box))
-        UNION ALL SELECT p.a,p.entry,p.box FROM pend p WHERE p.n=1 AND p.desired=1 AND (p.a,p.entry) IN (SELECT a,id FROM d)),
-      {}",
-                if membership == "write_memberships" {
-                    "wl AS MATERIALIZED(SELECT a,entry,field,desired FROM (SELECT g.a,j.entry,p.field,p.desired,row_number() OVER(PARTITION BY g.a,j.entry,p.field ORDER BY j.j DESC) n FROM d CROSS JOIN write_job j ON j.entry=d.id JOIN write_group g ON g.id=j.op AND g.a=d.a JOIN write_patch p ON p.j=j.j WHERE j.state IN ('queued','handed','sending','uncertain','waiting','accepted')) WHERE n=1),
-      edge AS MATERIALIZED(SELECT e.a,e.entry,e.box FROM eff e WHERE NOT EXISTS(SELECT 1 FROM wl l WHERE (l.a,l.entry,l.field)=(e.a,e.entry,'box:'||e.box))
-        UNION ALL SELECT a,entry,substr(field,5) FROM wl WHERE field LIKE 'box:%' AND desired AND (a,entry) IN (SELECT a,id FROM d))"
-                } else {
-                    "edge AS MATERIALIZED(SELECT * FROM eff)"
-                }
-            ),
-        };
+        let edges = scoped_edges_cte(writes, queued);
         // A draft is never unread and never moves its conversation; its own place in Drafts is its
         // date. What is in Trash or Spam is nowhere else (Gmail's are labels over every other): an
         // Inbox label left on it lists it in no inbox, nor any other label it keeps in that label.
@@ -909,6 +1046,16 @@ impl Store {
         tx.commit().map_err(Error::from)?;
         Ok(answer)
     }
+    /// Read-only check: whether `reset_fresh(Some(scope))` would actually mutate `fresh_old` or
+    /// `current_scope`. Lets the WAL reader skip unnecessary writer wakeups when `fresh_old` is
+    /// already empty and `current_scope` already holds `scope`.
+    pub fn fresh_needs_reset(&self, scope: &str) -> Result<bool> {
+        let dirty: bool = self
+            .db
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM fresh_old) OR (SELECT count(*) FROM current_scope)!=1 OR NOT EXISTS(SELECT 1 FROM current_scope WHERE scope=?1)")?
+            .query_row([scope], |r| r.get(0))?;
+        Ok(dirty)
+    }
     pub fn reset_fresh(&self, scope: Option<&str>) -> Result<()> {
         let tx = self.db.unchecked_transaction()?;
         tx.execute("DELETE FROM fresh_old", [])?;
@@ -919,70 +1066,121 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
+    /// The inbox's actual section facets for these rows, including freshness held by the
+    /// open view. The projection enforces the same date window and tie order as segment().
+    pub fn inbox_facets(&self, scope: ListScope<'_>, keys: &[(String, String)]) -> Result<Vec<(inbox_api::Key, Facet, bool)>> {
+        let keys = serde_json::to_string(keys).map_err(|_| Error::Invalid("conversation keys"))?;
+        let (fresh_col, fresh_join) = if scope.ignore_fresh {
+            ("x.u", "")
+        } else {
+            ("coalesce(o.u,x.u)", "LEFT JOIN fresh_old o ON (o.a,o.id)=(x.a,x.id)")
+        };
+        let sql = format!("SELECT x.a,x.id,x.kind,x.team,x.invite,{fresh_col},x.u
+            FROM json_each(?3) k CROSS JOIN {} x ON (x.a,x.id)=(k.value->>0,k.value->>1)
+            {fresh_join}
+            WHERE x.a IN(SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic'))
+            ORDER BY x.date DESC,x.a,x.id", scope.slots("?2", ""));
+        Ok(self.db.prepare_cached(&sql)?.query_map(params![scope.id, scope.since, keys], |r| {
+            Ok((inbox_api::Key::new(r.get::<_,String>(0)?,r.get::<_,String>(1)?),
+                Facet {kind:r.get(2)?,team:r.get(3)?,invite:r.get(4)?,fresh:r.get(5)?}, r.get(6)?))
+        })?.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn bins(&self, scope: ListScope<'_>) -> Result<Vec<Bin>> {
-        if scope.since != i64::MIN {
-            let sql = format!("SELECT x.kind,x.team,x.invite,coalesce(o.u,x.u) fresh,
-                x.date-(((x.date+z.offset_ms)%86400000+86400000)%86400000) day,count(*),sum(x.u)
-                FROM {} x CROSS JOIN projection_zone z LEFT JOIN fresh_old o ON (o.a,o.id)=(x.a,x.id)
-                WHERE x.a IN(SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic'))
-                GROUP BY x.kind,x.team,x.invite,fresh,day", scope.slots("?2", "INDEXED BY slot_date"));
-            return Ok(self.db.prepare_cached(&sql)?.query_map(params![scope.id, scope.since], |r| Ok(Bin {
-                facet: Facet { kind: r.get(0)?, team: r.get(1)?, invite: r.get(2)?, fresh: r.get(3)? },
-                day: r.get(4)?, count: Count { total: r.get(5)?, unread: r.get(6)? },
-            }))?.collect::<rusqlite::Result<_>>()?);
-        }
-        let scope = scope.id;
         let mut out = std::collections::BTreeMap::<(Facet, i64), Count>::new();
-        let mut q=self.db.prepare_cached("SELECT kind,team,invite,u,day,sum(n) FROM scope_tally WHERE scope=?1 AND a IN(SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic')) GROUP BY kind,team,invite,u,day")?;
-        for item in q.query_map([scope], |r| {
-            let u = r.get(3)?;
-            let n = r.get(5)?;
-            Ok((
-                (
+        if scope.since != i64::MIN {
+            // Fast 30-day window bins via scope_tally:
+            //   1) Full days strictly after cutoff_day from scope_tally (all rows have date >= next_day > since).
+            //   2) Partial boundary day (date in [since, next_day)) from scope_slot with conversations.last_ms >= since.
+            //   3) Subtract returned snoozes whose slot.date >= next_day but conversations.last_ms < since.
+            let offset_ms: i64 = self.db.prepare_cached("SELECT offset_ms FROM projection_zone")?.query_row([], |r| r.get(0))?;
+            let cutoff_day = scope.since - (scope.since + offset_ms).rem_euclid(86_400_000);
+            let next_day = cutoff_day + 86_400_000;
+            let mut q = self.db.prepare_cached("SELECT kind,team,invite,u,day,sum(n) FROM scope_tally WHERE scope=?1 AND day>=?2 AND a IN(SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic')) GROUP BY kind,team,invite,u,day")?;
+            for item in q.query_map(params![scope.id, next_day], |r| {
+                let u = r.get(3)?;
+                let n = r.get(5)?;
+                Ok(((Facet { kind: r.get(0)?, team: r.get(1)?, invite: r.get(2)?, fresh: u }, r.get(4)?), Count { total: n, unread: if u { n } else { 0 } }))
+            })? {
+                let (k, c) = item?;
+                out.insert(k, c);
+            }
+            let mut q = self.db.prepare_cached("SELECT s.kind,s.team,s.invite,s.u,count(*) FROM scope_slot s INDEXED BY slot_date WHERE s.scope=?1 AND s.date>=?2 AND s.date<?3 AND EXISTS(SELECT 1 FROM conversations c WHERE (c.a,c.id)=(s.a,s.id) AND c.last_ms>=?2) AND s.a IN(SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic')) GROUP BY s.kind,s.team,s.invite,s.u")?;
+            for item in q.query_map(params![scope.id, scope.since, next_day], |r| {
+                let u = r.get(3)?;
+                let n = r.get(4)?;
+                Ok((Facet { kind: r.get(0)?, team: r.get(1)?, invite: r.get(2)?, fresh: u }, Count { total: n, unread: if u { n } else { 0 } }))
+            })? {
+                let (facet, c) = item?;
+                let slot = out.entry((facet, cutoff_day)).or_default();
+                slot.total += c.total;
+                slot.unread += c.unread;
+            }
+            let has_snoozes: bool = self.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='snoozes')")?.query_row([], |r| r.get(0))?;
+            if has_snoozes {
+                let mut q = self.db.prepare_cached("SELECT x.kind,x.team,x.invite,x.u,x.date-(((x.date+?3)%86400000+86400000)%86400000) day,count(*) FROM snoozes z CROSS JOIN scope_slot x ON (x.scope,x.a,x.id)=(?1,z.a,z.conversation) CROSS JOIN conversations c ON (c.a,c.id)=(z.a,z.conversation) WHERE z.state='returned' AND x.date>=?2 AND c.last_ms<?4 AND x.a IN(SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic')) GROUP BY x.kind,x.team,x.invite,x.u,day")?;
+                for item in q.query_map(params![scope.id, next_day, offset_ms, scope.since], |r| {
+                    let u = r.get(3)?;
+                    let n: usize = r.get(5)?;
+                    Ok(((Facet { kind: r.get(0)?, team: r.get(1)?, invite: r.get(2)?, fresh: u }, r.get(4)?), n, u))
+                })? {
+                    let (k, n, u) = item?;
+                    if let Some(slot) = out.get_mut(&k) {
+                        slot.total = slot.total.saturating_sub(n);
+                        if u {
+                            slot.unread = slot.unread.saturating_sub(n);
+                        }
+                    }
+                }
+            }
+        } else {
+            let mut q = self.db.prepare_cached("SELECT kind,team,invite,u,day,sum(n) FROM scope_tally WHERE scope=?1 AND a IN(SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic')) GROUP BY kind,team,invite,u,day")?;
+            for item in q.query_map([scope.id], |r| {
+                let u = r.get(3)?;
+                let n = r.get(5)?;
+                Ok(((Facet { kind: r.get(0)?, team: r.get(1)?, invite: r.get(2)?, fresh: u }, r.get(4)?), Count { total: n, unread: if u { n } else { 0 } }))
+            })? {
+                let (k, c) = item?;
+                out.insert(k, c);
+            }
+        }
+        if !scope.ignore_fresh {
+            let fresh_sql = if scope.since != i64::MIN {
+                "SELECT x.kind,x.team,x.invite,x.u,o.u,x.date-(((x.date+(SELECT offset_ms FROM projection_zone))%86400000+86400000)%86400000) day,count(*)
+       FROM fresh_old o CROSS JOIN scope_slot x ON (x.scope,x.a,x.id)=(?1,o.a,o.id) WHERE o.u!=x.u
+       AND x.date>=?2 AND EXISTS(SELECT 1 FROM conversations c WHERE (c.a,c.id)=(x.a,x.id) AND c.last_ms>=?2)
+       AND x.a IN(SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic')) GROUP BY x.kind,x.team,x.invite,x.u,o.u,day"
+            } else {
+                "SELECT x.kind,x.team,x.invite,x.u,o.u,x.date-(((x.date+(SELECT offset_ms FROM projection_zone))%86400000+86400000)%86400000) day,count(*)
+       FROM fresh_old o CROSS JOIN scope_slot x ON (x.scope,x.a,x.id)=(?1,o.a,o.id) WHERE o.u!=x.u AND ?2=?2
+       AND x.a IN(SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic')) GROUP BY x.kind,x.team,x.invite,x.u,o.u,day"
+            };
+            let mut q = self.db.prepare_cached(fresh_sql)?;
+            for r in q.query_map(params![scope.id, scope.since], |r| {
+                Ok((
                     Facet {
                         kind: r.get(0)?,
                         team: r.get(1)?,
                         invite: r.get(2)?,
-                        fresh: u,
+                        fresh: r.get(3)?,
                     },
-                    r.get(4)?,
-                ),
-                Count {
-                    total: n,
-                    unread: if u { n } else { 0 },
-                },
-            ))
-        })? {
-            let (k, c) = item?;
-            out.insert(k, c);
-        }
-        let mut q=self.db.prepare_cached("SELECT x.kind,x.team,x.invite,x.u,o.u,x.date-(((x.date+(SELECT offset_ms FROM projection_zone))%86400000+86400000)%86400000) day,count(*)
-       FROM fresh_old o CROSS JOIN scope_slot x ON (x.scope,x.a,x.id)=(?1,o.a,o.id) WHERE o.u!=x.u
-       AND x.a IN(SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic')) GROUP BY x.kind,x.team,x.invite,x.u,o.u,day")?;
-        for r in q.query_map([scope], |r| {
-            Ok((
-                Facet {
-                    kind: r.get(0)?,
-                    team: r.get(1)?,
-                    invite: r.get(2)?,
-                    fresh: r.get(3)?,
-                },
-                r.get::<_, bool>(4)?,
-                r.get::<_, i64>(5)?,
-                r.get::<_, usize>(6)?,
-            ))
-        })? {
-            let (mut facet, was, day, n) = r?;
-            let u = if facet.fresh { n } else { 0 };
-            let old = out
-                .get_mut(&(facet.clone(), day))
-                .ok_or(Error::Invalid("inconsistent freshness counts"))?;
-            old.total -= n;
-            old.unread -= u;
-            facet.fresh = was;
-            let slot = out.entry((facet, day)).or_default();
-            slot.total += n;
-            slot.unread += u;
+                    r.get::<_, bool>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, usize>(6)?,
+                ))
+            })? {
+                let (mut facet, was, day, n) = r?;
+                let u = if facet.fresh { n } else { 0 };
+                let old = out
+                    .get_mut(&(facet.clone(), day))
+                    .ok_or(Error::Invalid("inconsistent freshness counts"))?;
+                old.total -= n;
+                old.unread -= u;
+                facet.fresh = was;
+                let slot = out.entry((facet, day)).or_default();
+                slot.total += n;
+                slot.unread += u;
+            }
         }
         Ok(out
             .into_iter()
@@ -1007,6 +1205,11 @@ impl Store {
             args.push(lo.into());
             args.push(hi.into());
         }
+        let (fresh_col, fresh_join) = if scope.ignore_fresh {
+            ("x.u", "")
+        } else {
+            ("coalesce(o.u,x.u)", "LEFT JOIN fresh_old o ON(o.a,o.id)=(x.a,x.id)")
+        };
         if let Some(facets) = facets {
             if facets.is_empty() {
                 return Ok(0);
@@ -1016,14 +1219,14 @@ impl Store {
                 if i > 0 {
                     conditions.push_str(" OR ");
                 }
-                conditions.push_str("(x.kind=? AND x.team=? AND x.invite=? AND coalesce(o.u,x.u)=?)");
+                conditions.push_str(&format!("(x.kind=? AND x.team=? AND x.invite=? AND {fresh_col}=?)"));
                 args.extend([f.kind.clone().into(), (f.team as i64).into(), (f.invite as i64).into(), (f.fresh as i64).into()]);
             }
             conditions.push(')');
         }
         let mut bind = 3;
         let conditions = conditions.chars().map(|c| if c == '?' { bind += 1; format!("?{bind}") } else { c.to_string() }).collect::<String>();
-        let sql = format!("SELECT count(*) FROM {} x LEFT JOIN fresh_old o ON(o.a,o.id)=(x.a,x.id) WHERE x.scope=?1 AND x.date>=?2 AND x.a IN(SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic')){conditions}", scope.slots("?3", ""));
+        let sql = format!("SELECT count(*) FROM {} x {fresh_join} WHERE x.scope=?1 AND x.date>=?2 AND x.a IN(SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic')){conditions}", scope.slots("?3", ""));
         Ok(self.db.prepare_cached(&sql)?.query_row(rusqlite::params_from_iter(args), |r| r.get::<_, i64>(0))? as usize)
     }
     /// Conversations per local month in a scope, newest first: (year, month 1-12, count), for a
@@ -1061,6 +1264,11 @@ impl Store {
             args.push(lo.into());
             args.push(hi.into());
         }
+        let (fresh_col, fresh_join) = if scope.ignore_fresh {
+            ("x.u", "")
+        } else {
+            ("coalesce(o.u,x.u)", "LEFT JOIN fresh_old o ON(o.a,o.id)=(x.a,x.id)")
+        };
         if let Some(facets) = facets {
             if facets.is_empty() {
                 return Ok(vec![]);
@@ -1071,7 +1279,7 @@ impl Store {
                     conditions.push_str(" OR ");
                 }
                 conditions
-                    .push_str("(x.kind=? AND x.team=? AND x.invite=? AND coalesce(o.u,x.u)=?)");
+                    .push_str(&format!("(x.kind=? AND x.team=? AND x.invite=? AND {fresh_col}=?)"));
                 args.extend([
                     f.kind.clone().into(),
                     (f.team as i64).into(),
@@ -1098,18 +1306,28 @@ impl Store {
         } else {
             "INDEXED BY slot_date"
         };
-        let sql=format!("WITH batch AS MATERIALIZED(SELECT x.*,coalesce(o.u,x.u) fresh FROM {slots} x
-      LEFT JOIN fresh_old o ON(o.a,o.id)=(x.a,x.id) WHERE x.scope=?1 AND x.a IN(SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic'))
-      {conditions} ORDER BY x.date DESC,x.a,x.id LIMIT ?3 OFFSET ?2)
+        let unread_expr = if self.has_active_writes()? {
+            format!("coalesce({},e.unread)", write_latest_expr("e.a", "e.id", "'unread'"))
+        } else {
+            "e.unread".to_owned()
+        };
+        let last_cond = if scope.since == i64::MIN {
+            ""
+        } else {
+            " AND EXISTS(SELECT 1 FROM conversations c WHERE (c.a,c.id)=(x.a,x.id) AND c.last_ms>=?4)"
+        };
+        let sql=format!("WITH batch AS MATERIALIZED(SELECT x.*,{fresh_col} fresh FROM scope_slot x {index}
+      {fresh_join} WHERE x.scope=?1 AND x.date>=?4 AND x.a IN(SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic'))
+      {conditions}{last_cond} ORDER BY x.date DESC,x.a,x.id LIMIT ?3 OFFSET ?2)
       SELECT x.a,x.id,c.title,x.date,x.kind,x.team,x.u,x.f,
        EXISTS(SELECT 1 FROM entries e CROSS JOIN parts p ON(e.a,e.id)=(p.a,p.entry) AND p.filename IS NOT NULL WHERE (e.a,e.conversation)=(c.a,c.id)) OR EXISTS(SELECT 1 FROM entries e CROSS JOIN mail_signals s ON (s.a,s.entry)=(e.a,e.id) WHERE (e.a,e.conversation)=(c.a,c.id) AND s.bits&128 AND EXISTS(SELECT 1 FROM accounts ac WHERE ac.id=e.a AND ac.kind='google')) OR EXISTS(SELECT 1 FROM entries e CROSS JOIN server_attachment g ON (g.a,g.entry)=(e.a,e.id) WHERE (e.a,e.conversation)=(c.a,c.id)),x.invite,
        (SELECT count(*) FROM entries e WHERE(e.a,e.conversation)=(c.a,c.id) AND {real}),last.author,substr(coalesce(nullif(last.preview,''),(SELECT text FROM imap_snippet WHERE (a,entry)=(last.a,last.id)),''),1,2048),x.fresh,last.endpoint,
-       (SELECT count(*) FROM entries e WHERE (e.a,e.conversation)=(c.a,c.id) AND coalesce((SELECT desired FROM write_latest l WHERE (l.a,l.entry,l.field)=(e.a,e.id,'unread')),e.unread) AND NOT {draft}),
+       CASE WHEN x.u=0 THEN 0 ELSE (SELECT count(*) FROM entries e WHERE (e.a,e.conversation)=(c.a,c.id) AND {unread_expr} AND NOT {draft}) END,
        EXISTS(SELECT 1 FROM entries e CROSS JOIN memberships m ON (m.a,m.entry)=(e.a,e.id) CROSS JOIN collections b ON (b.a,b.id)=(m.a,m.box) WHERE (e.a,e.conversation)=(c.a,c.id) AND b.role='drafts')
         OR EXISTS(SELECT 1 FROM compose_draft d WHERE d.a=c.a AND json_extract(d.data,'$.thread')=c.id),
        coalesce((SELECT basis FROM filing f WHERE (f.a,f.id)=(c.a,c.id)),''),last.id
        FROM batch x JOIN conversations c ON(c.a,c.id)=(x.a,x.id) JOIN entries last ON last.row_id={last}
-       ORDER BY x.date DESC,x.a,x.id", slots = scope.slots("?4", index), real = real("e"), draft = draft("e"), last = newest("x.a,x.id", "e.row_id"));
+       ORDER BY x.date DESC,x.a,x.id", real = real("e"), draft = draft("e"), last = newest("x.a,x.id", "e.row_id"));
         self
             .db
             .prepare_cached(&sql)?
@@ -1145,19 +1363,83 @@ impl Store {
                 self.card_arrivals(cards).map(|c| c.into_iter().zip(fresh).collect())
             })
     }
-    /// Round 12: each card's arrived_at from the newest message's ID the query put there (the
-    /// account's own addresses read once per account, not per row).
+    /// Round 12: each card's arrived_at from the newest message's ID the query put there,
+    /// batched across the whole page (2 SQL queries instead of 3 per card).
     fn card_arrivals(&self, mut cards: Vec<Card>) -> Result<Vec<Card>> {
         let mut own: std::collections::HashMap<String, (Vec<String>, Option<String>)> = Default::default();
-        for c in &mut cards {
+        let mut targets: Vec<(usize, String, String)> = Vec::with_capacity(cards.len());
+        for (i, c) in cards.iter_mut().enumerate() {
             let Some(entry) = c.arrived_at.take() else { continue };
             if !own.contains_key(&c.account) {
                 let addrs = self.own_addresses(&c.account).unwrap_or_default();
                 let primary = self.identity(&c.account).ok().map(|v| v.1);
                 own.insert(c.account.clone(), (addrs, primary));
             }
-            let (addrs, primary) = &own[&c.account];
-            c.arrived_at = self.arrived_at_with(&c.account, &entry, addrs, primary.as_deref()).ok().flatten();
+            if !own[&c.account].0.is_empty() {
+                targets.push((i, c.account.clone(), entry));
+            }
+        }
+        if targets.is_empty() {
+            return Ok(cards);
+        }
+        for chunk in targets.chunks(200) {
+            let mut parts = Vec::with_capacity(chunk.len());
+            let mut args: Vec<&str> = Vec::with_capacity(chunk.len() * 2);
+            for (_, a, e) in chunk {
+                parts.push("(?,?)");
+                args.push(a.as_str());
+                args.push(e.as_str());
+            }
+            let with = format!("WITH keys(a,e) AS (VALUES {}) ", parts.join(","));
+            let q1 = with.clone() + "SELECT k.a,k.e,e.endpoint,h.delivery_addresses FROM keys k JOIN entries e ON (e.a,e.id)=(k.a,k.e) LEFT JOIN compose_headers h ON (h.a,h.entry)=(k.a,k.e)";
+            let mut heads: std::collections::HashMap<(String, String), (Option<String>, Vec<String>)> = Default::default();
+            if let Ok(mut stmt) = self.db.prepare_cached(&q1)
+                && let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(args.iter()), |r| {
+                    Ok((
+                        (r.get::<_, String>(0)?, r.get::<_, String>(1)?),
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                    ))
+                })
+            {
+                for row in rows.flatten() {
+                    let (k, from, delivery) = row;
+                    let delivery: Vec<String> = delivery.and_then(|d| serde_json::from_str(&d).ok()).unwrap_or_default();
+                    heads.insert(k, (from, delivery));
+                }
+            }
+            let q2 = with + "SELECT k.a,k.e,r.role,r.endpoint FROM keys k JOIN recipients r ON (r.a,r.entry)=(k.a,k.e) WHERE r.role IN ('to','cc') AND r.endpoint IS NOT NULL ORDER BY k.a,k.e,r.role,r.ordinal";
+            let mut recips: std::collections::HashMap<(String, String), (Vec<String>, Vec<String>)> = Default::default();
+            if let Ok(mut stmt) = self.db.prepare_cached(&q2)
+                && let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(args.iter()), |r| {
+                    Ok((
+                        (r.get::<_, String>(0)?, r.get::<_, String>(1)?),
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })
+            {
+                for row in rows.flatten() {
+                    let (k, role, ep) = row;
+                    let entry = recips.entry(k).or_default();
+                    if role == "to" {
+                        entry.0.push(ep);
+                    } else {
+                        entry.1.push(ep);
+                    }
+                }
+            }
+            for (idx, a, e) in chunk {
+                let (addrs, primary) = &own[a];
+                let k = (a.clone(), e.clone());
+                let Some((from, delivery)) = heads.get(&k) else { continue };
+                if from.as_deref().is_some_and(|f| addrs.iter().any(|x| x.eq_ignore_ascii_case(f))) {
+                    continue;
+                }
+                let empty = (Vec::new(), Vec::new());
+                let (to, cc) = recips.get(&k).unwrap_or(&empty);
+                cards[*idx].arrived_at = inbox_mail::arrived_at(addrs, primary.as_deref(), delivery, to, cc);
+            }
         }
         Ok(cards)
     }
@@ -1186,15 +1468,8 @@ impl Store {
             );
         }
         let with = format!("WITH keys(a,c) AS (VALUES {}) ", parts.join(","));
-        let writes:bool=self.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM write_job WHERE state IN ('queued','handed','sending','waiting','accepted','uncertain'))")?.query_row([],|r|r.get(0))?;
-        let mem = if writes {
-            "write_memberships"
-        } else if self.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM ops WHERE state='queued')")?
-            .query_row([], |r| r.get::<_, bool>(0))? {
-            "effective"
-        } else {
-            "memberships"
-        };
+        let writes = self.has_active_writes()?;
+        let queued = self.has_queued_ops(None)?;
         let q = with.clone()
             + &format!("SELECT e.a,e.conversation,e.author,e.endpoint FROM keys k CROSS JOIN entries e ON(e.a,e.conversation)=(k.a,k.c) WHERE {} GROUP BY e.a,e.conversation,coalesce(e.endpoint,e.author) ORDER BY min(e.date_ms),min(e.id)", real("e"));
         for r in self
@@ -1269,10 +1544,15 @@ impl Store {
                 x.sent_to.push(p);
             }
         }
-        let q = with
-            + &format!(
-                "SELECT DISTINCT k.a,k.c,m.box FROM keys k CROSS JOIN entries e ON(e.a,e.conversation)=(k.a,k.c) CROSS JOIN {mem} m ON(m.a,m.entry)=(e.a,e.id) ORDER BY m.box"
-            );
+        let q = if !writes && !queued {
+            with + "SELECT DISTINCT k.a,k.c,m.box FROM keys k CROSS JOIN entries e ON(e.a,e.conversation)=(k.a,k.c) CROSS JOIN memberships m ON(m.a,m.entry)=(e.a,e.id) ORDER BY m.box"
+        } else {
+            format!(
+                "WITH keys(a,c) AS (VALUES {}), d AS MATERIALIZED(SELECT k.a,k.c,e.id FROM keys k CROSS JOIN entries e ON(e.a,e.conversation)=(k.a,k.c)), {} SELECT DISTINCT d.a,d.c,m.box FROM d CROSS JOIN edge m ON(m.a,m.entry)=(d.a,d.id) ORDER BY m.box",
+                parts.join(","),
+                scoped_edges_cte(writes, queued)
+            )
+        };
         for r in self
             .db
             .prepare_cached(&q)?

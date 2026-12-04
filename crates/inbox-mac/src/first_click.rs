@@ -1,6 +1,7 @@
 //! The first click into a window that isn't the key window (Crypt in the background, another of
 //! its windows key) only brings it forward, as a Mac's document windows do: it doesn't reach the
-//! content. In the band at the top a press-and-drag still moves the window on that
+//! content (Ryan, 2026-12-03: "When you click to focus the window, it should just focus it, not
+//! click on an email"). In the band at the top a press-and-drag still moves the window on that
 //! first click; the traffic lights are AppKit's own buttons and never pass through here.
 //!
 //! Rune's pinned winit view answers `acceptsFirstMouse:` with its `accepts_first_mouse`

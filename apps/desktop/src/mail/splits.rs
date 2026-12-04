@@ -10,13 +10,7 @@ use inbox_core::Group;
 use super::strip::Tabbed;
 use super::*;
 
-/// A split of the person's own: its name on the tab and the search it saves.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-pub struct Saved {
-    pub id: String,
-    pub name: String,
-    pub query: String,
-}
+pub use inbox_api::SavedSplit as Saved;
 
 /// What the person does with their splits.
 #[derive(Clone, Debug, PartialEq)]
@@ -39,8 +33,6 @@ pub const RENAME_VERB: &str = "Rename this split ";
 const NAME_MAX: usize = 24;
 /// The least time between two counts of one split.
 const COUNT_GAP: f64 = 1.0;
-/// What the engine reads a search's words up to, past which it refuses them.
-const SEARCH_MAX: usize = 1024;
 
 /// The splits' counts and what Undo can put back. Not kept between runs.
 #[derive(Debug, Default)]
@@ -83,19 +75,7 @@ const SENDING: &[&str] = &["mail", "email", "e", "em", "news", "newsletter", "in
 /// Whether the engine can read a split's search: it refuses one with no words ("from:" as it's
 /// typed) and one over 1,024 bytes. A split it can't read holds nothing.
 pub fn readable(query: &str) -> bool {
-    let text = find::engine_text(query);
-    !text.is_empty() && text.len() <= SEARCH_MAX
-}
-
-/// Whether a split's search asks for read mail: the engine keeps one `is:read`/`is:unread`
-/// field and the last of the two wins, so a count asked with `is:unread` first would come back
-/// as read mail's.
-fn read_only(query: &str) -> bool {
-    find::tokens(query)
-        .into_iter()
-        .rev()
-        .find(|t| t.op.as_deref() == Some("is") && (t.value.eq_ignore_ascii_case("read") || t.value.eq_ignore_ascii_case("unread")))
-        .is_some_and(|t| t.value.eq_ignore_ascii_case("read"))
+    inbox_core::search_text::readable(&find::engine_text(query))
 }
 
 /// A split's name from its words. One from: or to: of a domain or an address is the domain's
@@ -416,9 +396,7 @@ impl Mail {
         for s in &self.labels.splits {
             // A search the engine can't read has no unread of its own: no count of the whole
             // inbox's. A split that asks for read mail has no unread that match it either.
-            if !readable(&s.query) || read_only(&s.query) {
-                continue;
-            }
+            let Some(text) = inbox_core::search_text::unread_split_text(&s.query, &find::engine_text(&s.query)) else { continue };
             let t = self.own.counts.entry((s.id.clone(), scope.clone())).or_default();
             if t.asking.is_some() || t.answered == Some(round) || now - t.asked_at < COUNT_GAP {
                 continue;
@@ -426,7 +404,7 @@ impl Mail {
             t.asking = Some(round);
             t.asked_at = now;
             // The filter first: the last word is matched as the list's is (a word's start).
-            out.push(Req::SplitCount { id: s.id.clone(), scope: scope.clone(), text: format!("is:unread {}", find::engine_text(&s.query)) });
+            out.push(Req::SplitCount { id: s.id.clone(), scope: scope.clone(), text });
         }
         out
     }

@@ -1,5 +1,5 @@
 //! Message-scoped reads and exports. IDs are passed to the engine verbatim. Exports
-//! go to a fresh private directory; neither caller nor sender chooses a host path.
+//! use a private directory by default; sender-supplied names never select a host path.
 use std::path::PathBuf;
 
 use inbox_api::{Answer, Command, Key, ReaderMessage, TextState};
@@ -29,6 +29,7 @@ pub(super) fn commands() -> Vec<Spec> {
     read["include_html"] = json!({"type":"boolean","default":false});
     read["max_chars"] = json!({"type":"integer","minimum":1,"maximum":100000,"default":50000});
     let mut files = keys();
+    files["directory"] = json!({"type":"string","minLength":1,"description":"An absolute local directory. Created if missing; existing files are never overwritten."});
     files["part"] = id();
     files["include_inline"] = json!({"type":"boolean","default":true});
     let spec = |name, description, tier, schema, tool| Spec {
@@ -43,7 +44,7 @@ pub(super) fn commands() -> Vec<Spec> {
     vec![
         spec(
             "read_message",
-            "Read one message without marking it read. Use the account and conversation from search and message id from read_conversation. Returns plain text, recipients, file part IDs (including inline files), and optionally HTML.",
+            "Read one message without marking it read. Use account, conversation_id and message_id from search_messages, or a message id from read_conversation. Returns plain text, recipients, stored Message-ID, Reply-To, List-Unsubscribe and Delivered-To, file part IDs (including inline files), and optionally HTML.",
             Tier::Read,
             object(read, &required),
             MailTool::Read,
@@ -57,7 +58,7 @@ pub(super) fn commands() -> Vec<Spec> {
         ),
         spec(
             "save_attachments",
-            "Save a message’s files into a new private temporary folder on this computer. Returns absolute paths and individual failures. Pass part to save just one. Inline files are included unless include_inline is false.",
+            "Save a message’s files into directory, or a new private temporary folder on this computer. Returns absolute paths and individual failures. Pass part to save just one. Inline files are included unless include_inline is false.",
             Tier::Manage,
             object(files, &required),
             MailTool::Attachments,
@@ -158,7 +159,7 @@ fn export_dir() -> Result<PathBuf, Value> {
 }
 
 impl MailTool {
-    pub(super) async fn run(self, served: &Served, args: &Value) -> Result<Value, Value> {
+    pub(super) async fn run(self, served: &Served, profile: &std::path::Path, args: &Value) -> Result<Value, Value> {
         let text = |field: &str| args[field].as_str().unwrap_or_default().to_owned();
         if matches!(self, Self::Identities) {
             let Answer::Directory(page) = request(served, Command::Directory).await? else {
@@ -228,13 +229,13 @@ impl MailTool {
                 let (links, cut) = inbox_api::links::destinations(body.as_deref(), item.header.text.as_deref().unwrap_or_default());
                 Ok(ok(json!({"message":id,"links":links,"truncated":cut || incomplete})))
             }
-            Self::Attachments => save_files(served, key, item, args).await,
+            Self::Attachments => save_files(served, profile, key, item, args).await,
             _ => unreachable!(),
         }
     }
 }
 
-async fn save_files(served: &Served, key: Key, item: ReaderMessage, args: &Value) -> Result<Value, Value> {
+async fn save_files(served: &Served, profile: &std::path::Path, key: Key, item: ReaderMessage, args: &Value) -> Result<Value, Value> {
     let part = args["part"].as_str();
     let files: Vec<_> = item
         .header
@@ -251,7 +252,11 @@ async fn save_files(served: &Served, key: Key, item: ReaderMessage, args: &Value
     let mut saved = Vec::new();
     let mut failed = Vec::new();
     if !files.is_empty() {
-        let dir = export_dir()?;
+        let choice = args["directory"].as_str();
+        let dir = match choice {
+            Some(path) => super::compose::local_path(path,profile,true)?,
+            None => export_dir()?,
+        };
         for (n, file) in files.into_iter().enumerate() {
             // The engine's safe name, and a numeric prefix so repeated names cannot collide.
             let name = std::path::Path::new(&file.name).file_name().and_then(|s| s.to_str()).unwrap_or("attachment");
@@ -269,7 +274,7 @@ async fn save_files(served: &Served, key: Key, item: ReaderMessage, args: &Value
                 _ => failed.push(json!({"part":file.id,"error":"No saved file reported."})),
             }
         }
-        if saved.is_empty() {
+        if choice.is_none() && saved.is_empty() {
             let _empty = std::fs::remove_dir(dir);
         }
     }

@@ -38,7 +38,7 @@ fn back() -> String {
 /// the Inbox not yet confirmed, else what the provider says. Looked up for the one message: the
 /// write_memberships view reads every membership there is for it.
 pub(crate) const IN_INBOX: &str = "EXISTS(SELECT 1 FROM collections b WHERE b.a=e.a AND b.role='inbox' AND coalesce(
-         (SELECT l.desired FROM write_latest l WHERE (l.a,l.entry,l.field)=(e.a,e.id,'box:'||b.id)),EXISTS(SELECT 1 FROM memberships m WHERE (m.a,m.entry,m.box)=(e.a,e.id,b.id))))";
+         (SELECT p.desired FROM write_job j JOIN write_group g ON g.id=j.op JOIN write_patch p ON p.j=j.j WHERE j.entry=e.id AND g.a=e.a AND p.field='box:'||b.id AND j.state IN ('queued','handed','sending','uncertain','waiting','accepted') ORDER BY j.j DESC LIMIT 1),EXISTS(SELECT 1 FROM memberships m WHERE (m.a,m.entry,m.box)=(e.a,e.id,b.id))))";
 
 /// Whether screened row `s` is still the screener's: its sender's mail is out of the inbox, its
 /// conversation in no Trash or Spam, and nothing of the person's own took it since (a block, a

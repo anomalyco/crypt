@@ -12,7 +12,7 @@ const { createMemoryDriver } = await import(join(root, "src/drivers/memory/index
 const driver = createMemoryDriver();
 const random = () => randomBytes(32).toString("base64url");
 // Client IDs shaped as Google's (NUMBER-KEY.apps.googleusercontent.com): each can also be added
-// as a person's own client (crypt google-client add NAME --id ID --secret-stdin).
+// as a person's own client (inboxctl google-client add NAME --id ID --secret-stdin).
 const googleId = () => String(100000000000 + Math.floor(Math.random() * 899999999999)) + "-" + [...randomBytes(16)].map(b => "abcdefghijklmnopqrstuvwxyz0123456789"[b % 36]).join("") + ".apps.googleusercontent.com";
 const ro = "https://www.googleapis.com/auth/gmail.readonly", rw = "https://www.googleapis.com/auth/gmail.modify";
 // The scope parameter is a space-separated list (RFC 6749 §3.3). The app asks gmail.modify alone
@@ -61,7 +61,7 @@ driver.transport.send = async ({ raw, to, messageId }: { raw: Uint8Array; to: st
 // Round 12: Gmail's answers are sparse: a list with nothing in it (labelIds, messages,
 // headers, parts), a false flag (isPrimary, isDefault) and an empty text are left out, not
 // written empty. The look-alike answers the same way, so every harness reads the real shapes
-// (the engine's parsers read every shape with each field absent: crypt parse-check).
+// (the engine's parsers read every shape with each field absent: inboxctl parse-check).
 // A partial response with nothing in it has an empty body.
 // GMAIL_FIXTURE_FULL=1 answers with everything written, as before.
 const thin = (v: any): any => Array.isArray(v) ? v.map(thin) : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, thin(x)]).filter(([, x]) => !(x === "" || x === false || (Array.isArray(x) && x.length === 0)))) : v;

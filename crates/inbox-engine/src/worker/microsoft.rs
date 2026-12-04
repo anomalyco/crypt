@@ -12,7 +12,7 @@ static ACCESS: std::sync::Mutex<BTreeMap<String, (zeroize::Zeroizing<String>, In
 
 /// The access token for an OAuth (Microsoft) IMAP account: cached, else bought with the refresh
 /// token from the keychain; the rotated refresh token is written back when this process may write
-/// the credential store (a crypt reading command can't: Microsoft keeps the old one valid).
+/// the credential store (an inboxctl reading command can't: Microsoft keeps the old one valid).
 pub(super) async fn ms_access(c: &ImapAccount, dir: &Path, fixture: bool) -> Result<zeroize::Zeroizing<String>> {
     if let Some((t, until)) = ACCESS.lock().unwrap_or_else(|p| p.into_inner()).get(&c.name)
         && Instant::now() < *until
@@ -200,7 +200,7 @@ impl Worker {
             };
             // The refresh token is the account's item, reserved before it is written.
             self.store.reserve_credential(&c)?;
-            let vault = secrets::open_account(&self.dir, &c.credential, &c.host, self.fixture, c.file, &address).map_err(secrets::account_fault)?;
+            let vault = secrets::open(&self.dir, &c.credential, &c.host, self.fixture, c.file).map_err(secrets::account_fault)?;
             if vault.put(&refresh).is_err() {
                 let _gone = vault.remove();
                 self.store.forget_reservation(&c.credential)?;

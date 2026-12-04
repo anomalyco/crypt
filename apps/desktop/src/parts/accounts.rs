@@ -8,27 +8,43 @@
 //! the rest. Each step has one sentence at most, and what went wrong is one sentence.
 
 use inbox_api::{Account, BackfillState, Fault, SyncState};
-use rune::{El, TextEdit, TextStyle, Tx, col, el, row, text};
+use rune::{Color, El, TextEdit, Tx, col, el, row, text};
 use rune_kit::{Kit, TextInput};
 
 use crate::accounts::{Accounts, Action, Field, Form, Kind, NO_GOOGLE, Security, Status};
 use crate::host::Host;
 use crate::mail::dir::{Rights, sentence, sync_sentence};
 use crate::mail::Mail;
-use crate::parts::mark::{Provider, provider_mark};
+use crate::parts::mark::{Provider, on_first_line, provider_mark};
 use crate::theme::{self, ty, weight};
 
 /// Every form control is this wide, as Settings' are.
 /// The form's labels: the longest of them ("Email address") and a little.
 const LABEL_W: f32 = 100.0;
-/// A dialog button's height (`settings::dialog_button`'s).
-const BUTTON_H: f32 = 28.0;
 
-/// A word link on the form (Other ways to connect, Server settings, Use an app password…): its
-/// words 12/20 in the link colour, no box or fill (Superhuman's dialog links); the keys' sign is a
-/// ring in `bar`. `strong` and `danger` are no longer drawn (every caller passes false).
-fn button<S: Host>(k: &Kit, key: &str, label: &str, _strong: bool, _danger: bool, enabled: bool, action: Action) -> El {
-    let b = word_link(k, key, "button", label);
+/// A quiet text button; `strong` fills it, `danger` makes it the one red thing.
+fn button<S: Host>(k: &Kit, key: &str, label: &str, strong: bool, danger: bool, enabled: bool, action: Action) -> El {
+    let i = theme::ink(k.dark);
+    let (fill, ink) = match (strong, danger) {
+        (_, true) => (Some(k.c.danger.icon), Color::WHITE),
+        (true, false) => (Some(i.chip), i.text),
+        (false, false) => (None, i.muted),
+    };
+    let mut b = row()
+        .key(key.to_owned())
+        .role("button")
+        .label(label.to_owned())
+        .h(30.0)
+        .px(12.0)
+        .center()
+        .radius(8.0)
+        .focusable(enabled)
+        .focus_ring(2.0, 1.0, i.accent)
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
+        .child(text(label.to_owned()).font(if strong || danger { ty::UI_MEDIUM } else { ty::UI }).color(ink).a11y_hidden());
+    if let Some(f) = fill {
+        b = b.fill(f);
+    }
     if !enabled {
         return b.disabled(true).layer_opacity(0.5);
     }
@@ -62,121 +78,23 @@ fn button<S: Host>(k: &Kit, key: &str, label: &str, _strong: bool, _danger: bool
         })
 }
 
-/// A Settings word button (Superhuman's `.Dialog-action`, `settings::dialog_button`) that runs one
-/// of the accounts' actions, as `button` does for the form: Return presses it as Space does, and
-/// Remove hands the keys to Cancel as it grows into its confirm.
-fn act<S: Host>(k: &Kit, key: &str, label: &str, primary: bool, enabled: bool, action: Action) -> El {
-    let focus = matches!(&action, Action::AskRemove(_)).then_some("cancel-remove");
-    let on_return = action.clone();
-    let b = super::settings::dialog_button::<S>(k, key, label, primary, enabled, move |s: &mut S, tx: &mut Tx| {
-        s.account(action.clone(), tx);
-        if let Some(key) = focus {
-            tx.focus_when_shown(key, true);
-        }
-    });
-    if !enabled {
-        return b;
-    }
-    b.on_key(move |s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| {
-        let plain = !(ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.shift);
-        if plain && ev.key == rune::Key::Enter && !tx.key_repeat() {
-            if burst::<S>(false)(s, ev, tx) {
-                return true;
-            }
-            s.account(on_return.clone(), tx);
-            if let Some(key) = focus {
-                tx.focus_when_shown(key, true);
-            }
-            return true;
-        }
-        false
-    })
-}
-
-thread_local! {
-    /// The dialog's fill while the form is drawn on a provider's tint (None: the plain fill, or
-    /// the first run's page).
-    static GROUND: std::cell::Cell<Option<rune::Color>> = const { std::cell::Cell::new(None) };
-}
-
-/// The colours the form draws in: the look's, and on a provider's tint each text tone deepened
-/// (lighter on a dark dialog; its hue kept) as far as it needs to read at 4.5:1 there, glyphs at
-/// 3:1. A tenth of the brand moves the dialog's fill a step from the one its tones were tuned for
-/// (a navy or black brand darkens a light dialog, a bright one lifts a dark one).
-fn form_ink(k: &Kit) -> theme::Ink {
-    let mut i = theme::ink(k.dark);
-    if let Some(g) = GROUND.get() {
-        for c in [&mut i.text, &mut i.strong, &mut i.muted, &mut i.faint, &mut i.link, &mut i.danger] {
-            *c = legible(*c, g, 4.5);
-        }
-        i.glyph = legible(i.glyph, g, 3.0);
-    }
-    i
-}
-
-/// `c` as drawn on `ground` (composited in sRGB, as the window blends), deepened (lighter on a
-/// dark ground) in OKLab lightness until it holds `min`:1 there; as it was where it already does.
-fn legible(c: rune::Color, ground: rune::Color, min: f32) -> rune::Color {
-    let ratio = |x: rune::Color| {
-        let (a, b) = (x.luminance(), ground.luminance());
-        (a.max(b) + 0.05) / (a.min(b) + 0.05)
-    };
-    let (top, under) = (c.premul_srgb(1.0), ground.premul_srgb(1.0));
-    let ch = |n: usize| rune::color::srgb_decode((top[n] + under[n] * (1.0 - top[3])).clamp(0.0, 1.0));
-    let mut x = rune::Color { r: ch(0), g: ch(1), b: ch(2), a: 1.0 };
-    if ratio(x) >= min {
-        return c;
-    }
-    let step = if ground.luminance() > 0.18 { -0.01 } else { 0.01 };
-    let [mut l, a, b, _] = x.to_oklab();
-    for _ in 0..80 {
-        l = (l + step).clamp(0.0, 1.0);
-        x = rune::Color::from_oklab([l, a, b, 1.0]);
-        if ratio(x) >= min {
-            break;
-        }
-    }
-    x
-}
-
-/// A field in a Settings dialog (Superhuman's `.Dialog-input`): no box, a 1 pt underline in
-/// `underline`, `bar` while the keys are in it.
-fn underlined(k: &Kit, input: El, focused: bool) -> El {
-    let i = form_ink(k);
-    input.border_sides([0.0, 0.0, 1.0, 0.0], if focused { i.bar } else { i.underline })
-}
-
-/// The form's fields as Superhuman's `.Dialog-input`: the kit's field without its box or fill,
-/// 36 tall (8 over and under its 20 pt line), on a 1 pt underline in `underline`, `bar` while
-/// the keys are in it, `danger` on an error (its words red too). The words at `font` (600), the
-/// placeholder at 400: a field has one font, so it's 400 while there's nothing typed. The kit's
-/// field keeps 8 before its words, taken back so they start where the underline does. `key`: the
-/// field's own (the keys are put there by it). Belongs with `settings`' shared dialog pieces.
-fn dialog_field(k: &Kit, input: TextInput, edit: &TextEdit, font: TextStyle, invalid: bool, key: &str) -> El {
-    let i = form_ink(k);
-    let font = if edit.text.is_empty() { weight(font, 400.0) } else { font };
-    let line = if invalid { i.danger } else if edit.focused { i.bar } else { i.underline };
-    let field = input.plain().width(None).height(36.0).text_style(font).invalid(invalid).build(k).key(key.to_owned()).grow(1.0).min_w(0.0).ml(-8.0);
-    row().center_y().border_sides([0.0, 0.0, 1.0, 0.0], line).child(field)
-}
-
-/// A word link in a dialog: 12/20 in the link colour, 24 tall, no box or fill; a ring in `bar`
-/// for the keys. Belongs with `settings`' shared dialog pieces.
-fn word_link(k: &Kit, key: &str, role: &'static str, label: &str) -> El {
-    let i = form_ink(k);
-    k.interactive(
-        row()
-            .key(key.to_owned())
-            .role(role)
-            .label(label.to_owned())
-            .h(24.0)
-            .center_y()
-            .radius(theme::radius::ROW)
-            .focusable(true)
-            .focus_ring(2.0, 2.0, i.bar)
-            .cursor(rune::Cursor::Pointer)
-            .child(text(label.to_owned()).font(ty::DIALOG_ROW).color(i.link).a11y_hidden()),
-    )
+/// A quiet text button that isn't one of the form's actions.
+fn quiet<S: Host>(k: &Kit, key: &str, label: &str, press: impl Fn(&mut S, &mut Tx) + 'static) -> El {
+    let i = theme::ink(k.dark);
+    let b = row()
+        .key(key.to_owned())
+        .role("button")
+        .label(label.to_owned())
+        .h(30.0)
+        .px(12.0)
+        .center()
+        .radius(8.0)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, i.accent)
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+        .cursor(rune::Cursor::Pointer)
+        .child(text(label.to_owned()).font(ty::UI).color(i.muted).a11y_hidden());
+    k.interactive(b).on_press_tx(move |s: &mut S, tx: &mut Tx| press(s, tx))
 }
 
 /// Where an account's mail stands, in a few words, and whether that's a problem: with the Mac it
@@ -313,12 +231,12 @@ impl AccountIssue {
     fn button<S: Host>(&self, k: &Kit, key: &str, a: &Account, accounts: &Accounts) -> El {
         let id = &a.info.id;
         match self {
-            Self::SignIn(_) => act::<S>(k, key, "Sign in again", false, !accounts.form.busy(), Action::SignInAgain(a.info.name.clone())),
+            Self::SignIn(_) => button::<S>(k, key, "Sign in again", true, false, !accounts.form.busy(), Action::SignInAgain(a.info.name.clone())),
             Self::Sync(_) => {
                 let busy = accounts.busy.contains(id);
-                act::<S>(k, key, if busy { "Trying…" } else { "Try again" }, false, !busy, Action::Sync(id.clone()))
+                button::<S>(k, key, if busy { "Trying…" } else { "Try again" }, false, false, !busy, Action::Sync(id.clone()))
             }
-            Self::ReadOnly => act::<S>(k, key, crate::words::ALLOW_CHANGES, false, !accounts.form.busy(), Action::AllowNow(id.clone())),
+            Self::ReadOnly => button::<S>(k, key, crate::words::ALLOW_CHANGES, false, false, !accounts.form.busy(), Action::AllowNow(id.clone())),
         }
     }
 }
@@ -358,19 +276,16 @@ fn account_issues(mail: &Mail, a: &Account, accounts: &Accounts) -> Vec<AccountI
     issues
 }
 
-/// One account in Settings' list (Superhuman's Accounts dialog): a row 32 tall at a 44 pt pitch,
-/// its provider's 24 pt mark 10 before the two lines it centres on (the address at 600 in
-/// `strong`, how it stands at 400 in `muted`, red where the person must act), with the one
-/// action a problem needs as a word button at its end. The row's fill bleeds 13 past the words'
-/// start, as Superhuman's does. The row opens the account's own page (everything else that is the
-/// account's: its name, folders, addresses, Check for new mail and Remove).
+/// One account in Settings' list: its provider's mark, its address and one line of how it stands,
+/// with the one action a problem needs. The row opens the account's own page (everything else that
+/// is the account's: its name, folders, addresses, Check for new mail and Remove).
 fn account_row<S: Host>(k: &Kit, mail: &Mail, a: &Account, accounts: &Accounts) -> El {
-    let i = form_ink(k);
+    let i = theme::ink(k.dark);
     let id = a.info.id.clone();
     let title = shown_as(a);
     let key = format!("account-fix-{id}");
     let (line, problem, action) = if accounts.held_remove.as_ref().is_some_and(|(x, _)| *x == id) {
-        ("Removing in a moment".to_owned(), false, Some(act::<S>(k, &key, "Undo", false, true, Action::UndoRemove)))
+        ("Removing in a moment".to_owned(), false, Some(button::<S>(k, &key, "Undo", true, false, true, Action::UndoRemove)))
     } else if let Some(issue) = account_issues(mail, a, accounts).first() {
         let action = Some(issue.button::<S>(k, &key, a, accounts));
         (issue.words(), !matches!(issue, AccountIssue::ReadOnly), action)
@@ -379,13 +294,13 @@ fn account_row<S: Host>(k: &Kit, mail: &Mail, a: &Account, accounts: &Accounts) 
         (words, problem, None)
     };
     let provider = Provider::of(a, is_microsoft(a, accounts));
-    // Two lines of 12/16 make the row's 32.
     let words = col()
         .key("words")
         .grow(1.0)
         .min_w(0.0)
-        .child(text(title.clone()).key("address").font(ty::UI_MEDIUM).color(i.strong).truncate().a11y_hidden())
-        .child(text(line.clone()).key("state").font(ty::UI).color(if problem { k.c.danger.fg } else { i.muted }).wrap().a11y_hidden());
+        .gap(2.0)
+        .child(text(title.clone()).key("address").font(weight(ty::CONTROL, 520.0)).color(i.text).truncate().a11y_hidden())
+        .child(text(line.clone()).key("state").font(ty::META).color(if problem { k.c.danger.fg } else { i.muted }).wrap().a11y_hidden());
     let (open_a, open_b) = (id.clone(), id.clone());
     let open = row()
         .key(format!("account-row-{id}"))
@@ -393,21 +308,18 @@ fn account_row<S: Host>(k: &Kit, mail: &Mail, a: &Account, accounts: &Accounts) 
         .label(format!("{title}, {}, {line}", provider.name()))
         .grow(1.0)
         .min_w(0.0)
-        .min_h(32.0)
-        .pl(13.0)
-        .pr(8.0)
-        .gap(10.0)
+        .min_h(52.0)
+        .px(12.0)
+        .py(8.0)
+        .gap(12.0)
         .center_y()
-        .radius(theme::radius::ROW)
+        .radius(10.0)
         .focusable(true)
-        // Focus is a fill step, never a ring or a bar.
-        .focus_fill(i.selected)
-        .no_focus_ring()
-        .hover_motion(theme::motion::FADE, theme::motion::FADE)
+        .focus_ring(2.0, 1.0, i.accent)
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
         .cursor(rune::Cursor::Pointer)
         .child({
-            // Centred on the address and the line under it (the row centres its children).
-            let m = provider_mark(k, provider, 24.0).a11y_hidden();
+            let m = on_first_line(provider_mark(k, provider, 28.0), 28.0, ty::CONTROL.line_height).a11y_hidden();
             // Just added from the add sheet over Settings: its logo lands here (reveal.rs).
             match accounts.arrived.as_ref().filter(|x| x.account == a.info.id) {
                 Some(x) => m.matched(crate::parts::mark::look_flight(x.look.as_ref())).motion(crate::parts::reveal::FLIGHT),
@@ -424,14 +336,13 @@ fn account_row<S: Host>(k: &Kit, mail: &Mail, a: &Account, accounts: &Accounts) 
         })
         .on_press_tx(move |s: &mut S, tx: &mut Tx| s.account(Action::OpenDetail(open_b.clone()), tx));
     let more = id.clone();
-    // The chevron's glyph ends where the dialog's words do (32 from its edge).
     let chevron = row()
         .w(24.0)
         .h(32.0)
         .center()
         .cursor(rune::Cursor::Pointer)
         .a11y_hidden()
-        .child(rune::icon(&crate::icons::CHEVRON_RIGHT, 12.0).color(i.glyph))
+        .child(rune::icon(&crate::icons::CHEVRON_RIGHT, 12.0).color(i.faint))
         .on_press_tx(move |s: &mut S, tx: &mut Tx| s.account(Action::OpenDetail(more.clone()), tx));
     row()
         .key(format!("account-{id}"))
@@ -445,48 +356,43 @@ fn account_row<S: Host>(k: &Kit, mail: &Mail, a: &Account, accounts: &Accounts) 
         .child(chevron)
 }
 
-/// Settings' Accounts part: the accounts, each opening its own page, then Add account, the
-/// dialog's primary button at its right end.
+/// Settings' Accounts part: the accounts, each opening its own page, then Add account.
 pub fn section<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts) -> El {
-    let i = form_ink(k);
+    let i = theme::ink(k.dark);
     let dir = mail.directory();
-    // Its words end where the dialog's do (a last button's optical alignment).
-    let add = act::<S>(k, "add-account", "Add account", true, true, Action::Open).mr(-12.0);
+    let add = button::<S>(k, "add-account", "Add account", true, false, true, Action::Open);
     let mut body = col().key("accounts-section").w_full().on_key(burst::<S>(false));
     if dir.demo() {
         body = body.child(
             row()
                 .key("demo-line")
                 .w_full()
-                .min_h(44.0)
+                .h(48.0)
                 .px(24.0)
                 .gap(16.0)
                 .center_y()
                 .justify_between()
-                .child(text("The mail here is a demo.").font(ty::DIALOG_ROW).color(i.muted).truncate().shrink().min_w(0.0))
+                .child(text("The mail here is a demo.").font(ty::CONTROL).color(i.muted).truncate().shrink())
                 .child(add),
         );
         return body;
     }
     // The disk is full: one quiet line over the accounts, nothing modal.
     if dir.disk_full {
-        body = body.child(row().key("disk-full").w_full().px(24.0).pb(12.0).child(text(crate::parts::sidebar::DISK_FULL).font(ty::DIALOG_ROW).color(i.muted).wrap().w_full()).role("status"));
+        body = body.child(row().key("disk-full").w_full().px(24.0).pt(10.0).pb(4.0).child(text(crate::parts::sidebar::DISK_FULL).font(ty::UI).color(i.muted).wrap().w_full()).role("status"));
     }
-    // Rows at Superhuman's 44 pt pitch (32 tall, 12 apart); the row's fill starts 13 before the
-    // words (24 - 13 = 11) and the chevron's glyph ends at the words' right edge.
-    let mut list = col().key("account-list").w_full().pl(11.0).pr(18.0).gap(12.0);
+    let mut list = col().key("account-list").w_full().px(12.0).pr(8.0).gap(2.0);
     for a in &dir.accounts {
         list = list.child(account_row::<S>(k, mail, a, accounts));
     }
-    body.child(list).child(row().key("accounts-foot").w_full().pt(32.0).px(24.0).center_y().justify_end().child(add))
+    body.child(list).child(row().key("accounts-foot").w_full().h(48.0).px(24.0).center_y().justify_end().child(add))
 }
 
-/// An account's own page in Settings: its mark and how it stands, its name (pressed, renamed in
-/// place in an underline field), what it signs in with, its folders, the addresses it sends from,
-/// then Check for new mail and Remove (which grows into its confirm in place), as Superhuman's
-/// dialog actions. None once the account has gone.
+/// An account's own page in Settings: its mark, name (pressed, renamed in place) and address, how
+/// it stands, what it signs in with, its folders, the addresses it sends from, then Check for new
+/// mail and Remove (which grows into its confirm in place). None once the account has gone.
 pub fn detail<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, composer: &crate::compose::Composer, id: &str) -> Option<El> {
-    let i = form_ink(k);
+    let i = theme::ink(k.dark);
     let a = mail.directory().account(id)?;
     let id = a.info.id.clone();
     let confirming = accounts.confirm.as_deref() == Some(id.as_str());
@@ -494,35 +400,30 @@ pub fn detail<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, composer: &cra
     let removing = accounts.removing.contains(&id);
     let microsoft = is_microsoft(a, accounts);
     let provider = Provider::of(a, microsoft);
-    // A value at 400 a tone back; the field it becomes, 12/20 at 600 on an underline.
-    let name_font = ty::DIALOG_ROW;
+    let name_font = ty::UI;
     let name_w = rune::text::measure(&a.info.name, &[], name_font, None).0;
     // Its name, pressed to rename it in place: Enter keeps the new name, Escape the old one.
     let name: El = match &accounts.renaming {
-        Some((who, edit)) if *who == id => underlined(
-            k,
-            rune::text_input(edit, weight(name_font, 600.0))
-                .key("rename-field")
-                .single_line()
-                .py(4.0)
-                .w(name_w.clamp(200.0, 320.0))
-                .color(i.strong)
-                .caret(i.strong, k.selection())
-                .label(format!("Name for {}", a.info.name))
-                .on_edit(|s: &mut S| s.rename_edit())
-                .on_input_key(|s: &mut S, key: &rune::KeyEvent, tx: &mut Tx| match key.key {
-                    rune::Key::Enter => {
-                        s.account(Action::Rename, tx);
-                        true
-                    }
-                    rune::Key::Escape => {
-                        s.account(Action::CancelRename, tx);
-                        true
-                    }
-                    _ => false,
-                }),
-            edit.focused,
-        ),
+        Some((who, edit)) if *who == id => rune::text_input(edit, name_font)
+            .key("rename-field")
+            .single_line()
+            .py(((28.0 - name_font.line_height) / 2.0).max(0.0).floor())
+            .w(name_w.clamp(200.0, 320.0))
+            .color(i.text)
+            .caret(i.text, k.selection())
+            .label(format!("Name for {}", a.info.name))
+            .on_edit(|s: &mut S| s.rename_edit())
+            .on_input_key(|s: &mut S, key: &rune::KeyEvent, tx: &mut Tx| match key.key {
+                rune::Key::Enter => {
+                    s.account(Action::Rename, tx);
+                    true
+                }
+                rune::Key::Escape => {
+                    s.account(Action::CancelRename, tx);
+                    true
+                }
+                _ => false,
+            }),
         _ => {
             let (a1, a2) = (id.clone(), id.clone());
             k.interactive(
@@ -533,16 +434,15 @@ pub fn detail<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, composer: &cra
                     // technology reads after it: "Work, button, Rename", the verb said once.
                     .label(a.info.name.clone())
                     .help("Rename".to_owned())
-                    .radius(theme::radius::ROW)
+                    .radius(6.0)
                     .h(28.0)
                     .px(6.0)
                     .mr(-6.0)
                     .center_y()
-                    .focus_fill(i.selected)
-                    .no_focus_ring()
-                    .hover_motion(theme::motion::FADE, theme::motion::FADE)
+                    .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
                     .cursor(rune::Cursor::Pointer)
                     .focusable(true)
+                    .focus_ring(2.0, 1.0, i.accent)
                     .shrink()
                     .min_w(0.0)
                     .child(text(a.info.name.clone()).font(name_font).color(i.muted).truncate().shrink().a11y_hidden())
@@ -558,16 +458,14 @@ pub fn detail<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, composer: &cra
         }
     };
     let issues = account_issues(mail, a, accounts);
-    // How it stands: one line each, a problem's action at the line's right end (its words end
-    // where the dialog's do).
-    let mut status = col().key("account-status").grow(1.0).min_w(0.0);
+    let mut status = col().key("account-status").grow(1.0).min_w(0.0).gap(4.0);
     if held {
-        status = status.child(row().w_full().min_h(32.0).gap(16.0).center_y().justify_between()
-            .child(text("Removing in a moment").font(ty::DIALOG_ROW).color(i.muted).wrap().shrink().min_w(0.0))
-            .child(act::<S>(k, "account-fix", "Undo", false, true, Action::UndoRemove).mr(-12.0)));
+        status = status.child(row().gap(8.0).center_y()
+            .child(text("Removing in a moment").font(ty::UI).color(i.muted))
+            .child(button::<S>(k, "account-fix", "Undo", true, false, true, Action::UndoRemove)));
     } else if issues.is_empty() {
         let (words, problem) = state_words(mail, a, accounts);
-        status = status.child(text(words).key("state").role("status").font(ty::DIALOG_ROW).color(if problem { k.c.danger.fg } else { i.muted }).wrap());
+        status = status.child(text(words).key("state").role("status").font(ty::UI).color(if problem { k.c.danger.fg } else { i.muted }).wrap());
     }
     for issue in &issues {
         let (key, ink) = match issue {
@@ -575,53 +473,45 @@ pub fn detail<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, composer: &cra
             AccountIssue::Sync(_) => ("retry-sync", k.c.danger.fg),
             AccountIssue::ReadOnly => ("allow-changes", i.muted),
         };
-        status = status.child(row().key(format!("{key}-line")).w_full().min_h(32.0).gap(16.0).center_y().justify_between()
-            .child(text(issue.words()).role("status").font(ty::DIALOG_ROW).color(ink).wrap().shrink().min_w(0.0))
-            .child(issue.button::<S>(k, key, a, accounts).mr(-12.0)));
+        status = status.child(row().key(format!("{key}-line")).w_full().gap(8.0).center_y().flex_wrap()
+            .child(text(issue.words()).role("status").font(ty::UI).color(ink).wrap().shrink())
+            .child(issue.button::<S>(k, key, a, accounts)));
     }
-    let head = row().key("account-head").w_full().px(24.0).pb(8.0).gap(10.0).center_y()
-        .child(provider_mark(k, provider, 24.0)).child(status);
-    let mut body = col().key("account-page").w_full().on_key(burst::<S>(false)).child(head);
+    let head = row().key("account-head").w_full().px(24.0).pt(14.0).pb(8.0).gap(12.0).center_y()
+        .child(provider_mark(k, provider, 28.0)).child(status);
+    let mut body = col().key("account-page").w_full().pb(8.0).on_key(burst::<S>(false)).child(head);
     body = body.child(super::settings::setting(k, "account-name-row", "Name", name));
     let mut notes = col().key("account-notes").w_full().px(24.0).gap(4.0);
     let mut any = false;
     if let Some(mac) = accounts.sign_in_too.get(&id) {
         any = true;
         let (x, y) = (id.clone(), id.clone());
-        notes = notes.child(row().key("sign-in-too").w_full().gap(8.0).center_y().flex_wrap()
-            .child(text(crate::words::fill(crate::words::SIGN_IN_TOO, &[("mac", mac)])).font(ty::DIALOG_ROW).color(i.muted).wrap().w_full())
-            .child(super::settings::dialog_button::<S>(k, "sign-in-here", crate::words::SIGN_IN, false, true, move |s: &mut S, tx: &mut Tx| s.servers_act(crate::servers::Act::SignIn(x.clone()), tx)).ml(-12.0))
-            .child(super::settings::dialog_button::<S>(k, "sign-in-not-now", crate::words::NOT_NOW, false, true, move |s: &mut S, tx: &mut Tx| s.servers_act(crate::servers::Act::NotNow(y.clone()), tx))));
+        notes = notes.child(row().key("sign-in-too").w_full().gap(2.0).center_y().flex_wrap().child(text(crate::words::fill(crate::words::SIGN_IN_TOO, &[("mac", mac)])).font(ty::UI).color(i.muted).wrap().w_full()).child(quiet::<S>(k, "sign-in-here", crate::words::SIGN_IN, move |s, tx| s.servers_act(crate::servers::Act::SignIn(x.clone()), tx)).ml(-12.0)).child(quiet::<S>(k, "sign-in-not-now", crate::words::NOT_NOW, move |s, tx| s.servers_act(crate::servers::Act::NotNow(y.clone()), tx))));
     }
     // Its configuration-file client couldn't be taken over without macOS asking: Try again asks.
     if a.client_adoption.as_ref().is_some_and(|c| !c.trying && c.reason.as_deref() == Some("keychainWouldAsk")) {
         any = true;
         let waiting = accounts.adopting.contains(&id);
         let words = if accounts.adopt_failed.as_deref() == Some(id.as_str()) { crate::words::ADOPT_STILL } else { crate::words::ADOPT_WOULD_ASK };
-        notes = notes.child(row().key("adopt-line").w_full().min_h(32.0).gap(16.0).center_y().justify_between()
-            .child(text(words).font(ty::DIALOG_ROW).color(i.muted).wrap().shrink().min_w(0.0).role("status"))
-            .child(act::<S>(k, "adopt-now", if waiting { "Trying…" } else { "Try again" }, false, !waiting, Action::AdoptNow(id.clone())).mr(-12.0)));
+        notes = notes.child(row().key("adopt-line").w_full().gap(8.0).center_y().flex_wrap().child(text(words).font(ty::UI).color(i.muted).wrap().shrink().role("status")).child(button::<S>(k, "adopt-now", if waiting { "Trying…" } else { "Try again" }, false, false, !waiting, Action::AdoptNow(id.clone())).ml(-12.0)));
     }
     if any {
-        body = body.child(notes.pb(8.0));
+        body = body.child(notes.pb(6.0));
     }
     // What it signs in with: Google's client, Microsoft's registration.
     let with = if a.info.kind == "google" { accounts.clients.client_of(a).map(|c| c.name.clone()).or_else(|| a.google_client.clone()).or_else(|| a.google_built_in.then(|| "Crypt".to_owned())) } else { a.microsoft_registration.clone() };
     if let Some(with) = with {
-        body = body.child(super::settings::setting(k, "signs-in-with", "Signs in with", text(with).font(ty::DIALOG_ROW).color(i.muted).truncate()));
+        body = body.child(super::settings::setting(k, "signs-in-with", "Signs in with", text(with).font(ty::UI).color(i.muted).truncate()));
     }
     if choose_client(a, accounts) {
-        // A tertiary action at the row's start: its words start where the names do.
-        body = body.child(row().w_full().px(24.0).child(act::<S>(k, "choose-client", "Choose another client", false, !accounts.form.busy(), Action::ChooseClientFor(a.info.name.clone())).ml(-12.0)));
+        body = body.child(button::<S>(k, "choose-client", "Choose another client", false, false, !accounts.form.busy(), Action::ChooseClientFor(a.info.name.clone())));
     }
     // Its folders, where the server leaves them to be named.
     if let Some(rows) = folder_rows::<S>(k, mail, &id) {
         body = body.child(super::settings::heading(k, "folders-heading", "Folders")).child(rows);
     }
     body = body.children(super::settings::signatures::<S>(k, mail, composer, Some(&id)));
-    // Check for new mail and Remove, as the dialog's actions (32 above them, Superhuman's tight
-    // spacing): Check for new mail at the start, Remove at the end; Remove grows into what it
-    // removes, then Cancel and Remove (the primary, the keys on Cancel).
+    // Check for new mail and Remove; Remove grows into what it removes, Cancel and Remove.
     let actions = if held {
         None
     } else if confirming {
@@ -629,12 +519,18 @@ pub fn detail<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, composer: &cra
             col()
                 .key("confirm")
                 .w_full()
-                .px(24.0)
-                .pt(24.0)
-                .child(text(if accounts.confirm_writing { "Removes its mail, drafts, the message you're writing and sign-in from this Crypt service. Mail at your provider stays there." } else { "Removes its mail, drafts and sign-in from this Crypt service. Mail at your provider stays there." }).font(ty::DIALOG_ROW).color(i.strong).wrap().w_full())
-                .child(row().pt(12.0).gap(8.0).center_y().justify_end().w_full()
-                    .child(act::<S>(k, "cancel-remove", "Cancel", false, true, Action::CancelRemove))
-                    .child(act::<S>(k, "confirm-remove", "Remove", true, true, Action::Remove(id.clone())).label(format!("Remove {}", a.info.name)).mr(-12.0))),
+                .px(12.0)
+                .child(
+                    col()
+                        .w_full()
+                        .px(12.0)
+                        .py(10.0)
+                        .gap(8.0)
+                        .radius(10.0)
+                        .fill(k.alpha(k.c.danger.icon, if k.dark { 0.14 } else { 0.08 }))
+                        .child(text(if accounts.confirm_writing { "Removes its mail, drafts, the message you're writing and sign-in from this Crypt service. Mail at your provider stays there." } else { "Removes its mail, drafts and sign-in from this Crypt service. Mail at your provider stays there." }).font(ty::UI).color(i.text).wrap().w_full())
+                        .child(row().gap(6.0).center_y().justify_end().w_full().child(button::<S>(k, "cancel-remove", "Cancel", false, false, true, Action::CancelRemove)).child(button::<S>(k, "confirm-remove", "Remove", false, true, true, Action::Remove(id.clone())).label(format!("Remove {}", a.info.name)))),
+                ),
         )
     } else {
         let checking = accounts.busy.contains(&id);
@@ -644,23 +540,19 @@ pub fn detail<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, composer: &cra
                 .key("account-actions")
                 .w_full()
                 .px(24.0)
-                .pt(32.0)
                 .gap(8.0)
                 .center_y()
-                .justify_between()
-                .child(act::<S>(k, "sync-now", if checking { "Checking…" } else { "Check for new mail" }, false, !syncing && a.info.kind != "synthetic", Action::Sync(id.clone())).ml(-12.0))
-                .child(act::<S>(k, "remove", "Remove", false, !removing, Action::AskRemove(id.clone())).label(format!("Remove {}", a.info.name)).mr(-12.0)),
+                .child(button::<S>(k, "sync-now", if checking { "Checking…" } else { "Check for new mail" }, true, false, !syncing && a.info.kind != "synthetic", Action::Sync(id.clone())).ml(-12.0))
+                .child(button::<S>(k, "remove", "Remove", false, false, !removing, Action::AskRemove(id.clone())).label(format!("Remove {}", a.info.name))),
         )
     };
-    Some(body.children(actions))
+    Some(body.child(el().h(12.0).a11y_hidden()).children(actions))
 }
 
-/// The Google clients (Settings › Advanced) that an account here signs in with: each by name and
-/// the accounts that use it; Copy ID, Rename and Remove behind More. One no account uses isn't
-/// shown (Google sign-in is hidden for new accounts, so an unused client is nothing to manage
-/// here; the agents' controls still list and remove them).
+/// The Google clients (Settings › Advanced): each by name, its ID's start and the accounts that
+/// sign in with it; Rename, and Remove (refused while an account uses it, saying which).
 pub fn clients_block<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, words_w: f32) -> Option<El> {
-    let i = form_ink(k);
+    let i = theme::ink(k.dark);
     let c = &accounts.clients;
     // Microsoft accounts still here, by their registration (one row per registration).
     let mut ms: Vec<(String, Vec<String>)> = Vec::new();
@@ -672,100 +564,86 @@ pub fn clients_block<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, words_w
             None => ms.push((app.clone(), vec![name])),
         }
     }
-    // Only those an account signs in with (the one this build carries included).
-    let google: Vec<&crate::clients::GoogleClient> = c.list.iter().filter(|x| !x.accounts.is_empty()).collect();
+    // The client this build carries, only once an account signs in with it.
+    let google: Vec<&crate::clients::GoogleClient> = c.list.iter().filter(|x| !x.built_in || !x.accounts.is_empty()).collect();
     if google.is_empty() && ms.is_empty() {
         return None;
     }
     // Accounts by name (as the engine lists them), shown by address.
     let label_of = |name: &str| mail.directory().accounts.iter().find(|a| a.info.name == name).and_then(|a| a.info.address.clone()).unwrap_or_else(|| name.to_owned());
     // One list of the ways the person's accounts sign in: Google clients and Microsoft app
-    // registrations alike (round 17). A dialog's section header (12/16 at 600, quiet, 20 above
-    // and 8 below); rows of a name at 600 and a line at 400 a tone back (12/20), their word
-    // buttons at the row's end.
-    let mut block = col().key("client-rows").w_full().child(
-        row().key("clients-head").w_full().px(24.0).pt(20.0).pb(8.0).child(
-            text(match (google.is_empty(), ms.is_empty()) {
-                (false, true) => crate::words::GOOGLE_SIGN_IN,
-                (true, false) => "Microsoft app registrations",
-                _ => "Google sign-in and Microsoft app registrations",
-            })
-            .font(ty::HEADING)
-            .color(i.faint)
-            .role("heading"),
-        ),
-    );
-    if !google.is_empty() {
-        block = block.child(row().key("clients-note").w_full().px(24.0).pb(8.0).child(text(crate::words::GOOGLE_SIGN_IN_NOTE).font(ty::DIALOG_ROW).color(i.muted).wrap().w_full()));
-    }
-    let client_row = |key: String, words: El| row().key(key).w_full().min_h(44.0).px(24.0).py(2.0).gap(8.0).center_y().child(words);
+    // registrations alike (round 17).
+    let mut block = col().key("client-rows").w_full().px(12.0).pt(8.0).gap(2.0).child(row().key("clients-head").w_full().px(12.0).pb(2.0).child(text(match (google.is_empty(), ms.is_empty()) { (false, true) => "Google clients", (true, false) => "Microsoft app registrations", _ => "Google clients and Microsoft app registrations" }).font(weight(ty::META, 560.0)).color(i.muted).role("heading")));
     for (app, users) in &ms {
         let using: Vec<String> = users.iter().map(|a| label_of(a)).collect();
         let used = crate::words::fill("Used by {accounts}", &[("accounts", &using.join(", "))]);
         let short = format!("{}…", app.chars().take(8).collect::<String>());
         // Inbox's own registration (personal accounts) has no ID of the person's to show.
         let title = if app.is_empty() { "Crypt's Microsoft app registration".to_owned() } else { crate::words::fill("Microsoft app registration {id}", &[("id", &short)]) };
-        let words = col().key("client-words").grow(1.0).min_w(0.0).child(text(title).key("client-name").font(weight(ty::DIALOG_ROW, 600.0)).color(i.strong).truncate()).child(text(used).key("client-facts").font(ty::DIALOG_ROW).color(i.muted).wrap().w_full());
+        let words = col().key("client-words").grow(1.0).min_w(0.0).gap(2.0).child(text(title).key("client-name").font(weight(ty::CONTROL, 520.0)).color(i.text).truncate()).child(text(used).key("client-facts").font(ty::META).color(i.muted).wrap().w_full());
         let copied = accounts.copied.as_deref() == Some(app.as_str());
-        block = block.child(client_row(format!("ms-client-{app}"), words).children((!app.is_empty()).then(|| act::<S>(k, &format!("copy-ms-{app}"), if copied { "Copied" } else { "Copy ID" }, false, true, Action::CopyLink(app.clone())).mr(-12.0))));
+        block = block.child(
+            row()
+                .key(format!("ms-client-{app}"))
+                .w_full()
+                .min_h(52.0)
+                .px(12.0)
+                .py(6.0)
+                .gap(8.0)
+                .center_y()
+                .child(words)
+                .children((!app.is_empty()).then(|| button::<S>(k, &format!("copy-ms-{app}"), if copied { "Copied" } else { "Copy ID" }, false, false, true, Action::CopyLink(app.clone())))),
+        );
     }
     for x in google {
         let using: Vec<String> = x.accounts.iter().map(|a| label_of(a)).collect();
         let used = if using.is_empty() { "Not used".to_owned() } else { crate::words::fill("Used by {accounts}", &[("accounts", &using.join(", "))]) };
-        let name_font = weight(ty::DIALOG_ROW, 600.0);
+        let name_font = weight(ty::CONTROL, 520.0);
         let name: El = match &accounts.client_renaming {
-            Some((who, edit)) if *who == x.id => underlined(
-                k,
-                rune::text_input(edit, name_font)
-                    .key("client-rename-field")
-                    .single_line()
-                    .w(240.0f32.min(words_w))
-                    .color(i.strong)
-                    .caret(i.strong, k.selection())
-                    .label(crate::words::fill("Name for {name}", &[("name", &x.name)]))
-                    .on_edit(|s: &mut S| s.client_rename_edit())
-                    .on_input_key(|s: &mut S, key: &rune::KeyEvent, tx: &mut Tx| match key.key {
-                        rune::Key::Enter => {
-                            s.account(Action::ClientRename, tx);
-                            true
-                        }
-                        rune::Key::Escape => {
-                            s.account(Action::CancelClientRename, tx);
-                            true
-                        }
-                        _ => false,
-                    }),
-                edit.focused,
-            ),
-            _ => text(x.name.clone()).key("client-name").font(name_font).color(i.strong).truncate(),
+            Some((who, edit)) if *who == x.id => rune::text_input(edit, name_font)
+                .key("client-rename-field")
+                .single_line()
+                .w(240.0f32.min(words_w))
+                .color(i.text)
+                .caret(i.text, k.selection())
+                .label(crate::words::fill("Name for {name}", &[("name", &x.name)]))
+                .on_edit(|s: &mut S| s.client_rename_edit())
+                .on_input_key(|s: &mut S, key: &rune::KeyEvent, tx: &mut Tx| match key.key {
+                    rune::Key::Enter => {
+                        s.account(Action::ClientRename, tx);
+                        true
+                    }
+                    rune::Key::Escape => {
+                        s.account(Action::CancelClientRename, tx);
+                        true
+                    }
+                    _ => false,
+                }),
+            _ => text(x.name.clone()).key("client-name").font(name_font).color(i.text).truncate(),
         };
         // Its name and who uses it, whole (114: not an ID fragment cut mid-word).
-        let words = col().key("client-words").grow(1.0).min_w(0.0).child(name).child(text(used).key("client-facts").font(ty::DIALOG_ROW).color(i.muted).wrap().w_full());
-        let mut r = client_row(format!("client-{}", x.id), words);
+        let words = col().key("client-words").grow(1.0).min_w(0.0).gap(2.0).child(name).child(text(used).key("client-facts").font(ty::META).color(i.muted).wrap().w_full());
+        let mut r = row().key(format!("client-{}", x.id)).w_full().min_h(52.0).px(12.0).py(6.0).gap(8.0).center_y().child(words);
         // Copy ID, Rename and Remove behind one More (six buttons in a block for two clients).
         let open = accounts.client_more.as_deref() == Some(x.id.as_str());
         if open {
-            let mut acts: Vec<El> = Vec::new();
+            let mut acts = row().key("client-actions").gap(2.0).center_y();
             if c.whole_id(&x.id).is_some() {
                 let copied = accounts.copied.as_deref() == Some(x.id.as_str());
-                acts.push(act::<S>(k, &format!("copy-client-{}", x.id), if copied { "Copied" } else { "Copy ID" }, false, true, Action::CopyClientId(x.id.clone())));
+                acts = acts.child(button::<S>(k, &format!("copy-client-{}", x.id), if copied { "Copied" } else { "Copy ID" }, false, false, true, Action::CopyClientId(x.id.clone())));
             }
             if !x.legacy && !x.built_in {
-                acts.push(act::<S>(k, &format!("rename-client-{}", x.id), "Rename", false, true, Action::StartClientRename(x.id.clone())));
-                acts.push(act::<S>(k, &format!("remove-client-{}", x.id), "Remove", false, true, Action::RemoveClient(x.id.clone())));
+                acts = acts.child(button::<S>(k, &format!("rename-client-{}", x.id), "Rename", false, false, true, Action::StartClientRename(x.id.clone()))).child(button::<S>(k, &format!("remove-client-{}", x.id), "Remove", false, false, true, Action::RemoveClient(x.id.clone())));
             }
-            // The last one's words end where the dialog's do.
-            let n = acts.len();
-            let acts = acts.into_iter().enumerate().map(|(at, b)| if at + 1 == n { b.mr(-12.0) } else { b });
-            r = r.child(row().key("client-actions").gap(0.0).center_y().children(acts));
+            r = r.child(acts);
         } else if c.whole_id(&x.id).is_some() || !(x.legacy || x.built_in) {
-            r = r.child(act::<S>(k, &format!("more-client-{}", x.id), "More", false, true, Action::ClientMore(x.id.clone())).label(crate::words::fill("More for {name}", &[("name", &x.name)])).mr(-12.0));
+            r = r.child(button::<S>(k, &format!("more-client-{}", x.id), "More", false, false, true, Action::ClientMore(x.id.clone())).label(crate::words::fill("More for {name}", &[("name", &x.name)])));
         }
         block = block.child(r);
         if let (Some((who, _)), Some(why)) = (&accounts.client_renaming, accounts.client_rename_problem)
             && *who == x.id
         {
-            block = block.child(row().key("client-rename-problem").w_full().px(24.0).pb(6.0).child(text(why).font(ty::DIALOG_ROW).color(k.c.danger.fg).wrap().w_full().role("status")));
+            block = block.child(row().key("client-rename-problem").w_full().px(12.0).pb(6.0).child(text(why).font(ty::UI).color(k.c.danger.fg).wrap().w_full().role("status")));
         }
         if let Some((who, names)) = &accounts.client_refused
             && *who == x.id
@@ -775,14 +653,14 @@ pub fn clients_block<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, words_w
             } else {
                 crate::words::fill("{accounts} sign in with “{name}”. Remove those accounts first.", &[("accounts", &names.join(", ")), ("name", &x.name)])
             };
-            block = block.child(row().key("client-refused").w_full().px(24.0).pb(6.0).child(text(words).font(ty::DIALOG_ROW).color(k.c.danger.fg).wrap().w_full().role("status")));
+            block = block.child(row().key("client-refused").w_full().px(24.0).pb(6.0).child(text(words).font(ty::UI).color(k.c.danger.fg).wrap().w_full().role("status")));
         }
     }
     Some(block)
 }
 
 fn label_row(k: &Kit, key: &str, label: &str, control: El) -> El {
-    let i = form_ink(k);
+    let i = theme::ink(k.dark);
     row()
         .key(key.to_owned())
         .w_full()
@@ -792,7 +670,7 @@ fn label_row(k: &Kit, key: &str, label: &str, control: El) -> El {
         .center_y()
         // The control carries the name (said once: "Email address, text field"; appearance 77).
         // One width for the labels, so the fields line up.
-        .child(text(label.to_owned()).font(weight(ty::DIALOG_ROW, 600.0)).color(i.strong).w(LABEL_W).min_w(LABEL_W).a11y_hidden())
+        .child(text(label.to_owned()).font(ty::CONTROL).color(i.text).w(LABEL_W).min_w(LABEL_W).a11y_hidden())
         .child(row().grow(1.0).min_w(0.0).child(control.grow(1.0)))
 }
 
@@ -820,6 +698,10 @@ fn field<S: Host>(k: &Kit, form: &Form, key: &str, label: &str, edit: &TextEdit,
     let mut input = TextInput::new(edit)
         .placeholder(label)
         .label(label)
+        .width(None)
+        .height(36.0)
+        .text_style(ty::CONTROL)
+        .invalid(names(form.status) == Some(which))
         .disabled(form.busy())
         .on_edit(move |s: &mut S| s.form_edit(which))
         .on_change(move |s: &mut S, tx: &mut Tx| s.account(Action::Edited(which), tx))
@@ -832,16 +714,14 @@ fn field<S: Host>(k: &Kit, form: &Form, key: &str, label: &str, edit: &TextEdit,
     if which == Field::Password && form.step == crate::accounts::Step::Password && form.app_password().is_some_and(|p| !p.url.is_empty()) {
         input = input.description(crate::words::APP_PASSWORD_WHERE);
     }
-    let i = form_ink(k);
-    let invalid = names(form.status) == Some(which) || problem.is_some();
     col()
         .key(format!("{key}-stack"))
         .w_full()
         .px(24.0)
-        .pb(12.0)
-        .gap(4.0)
-        .child(dialog_field(k, input, edit, weight(ty::DIALOG_ROW, 600.0), invalid, &format!("account-field-{key}")).w_full())
-        .children(problem.map(|why| text(why).key(format!("{key}-problem")).font(ty::DIALOG_ROW).color(i.danger).wrap().w_full().role("status")))
+        .pb(10.0)
+        .gap(5.0)
+        .child(input.build(k).key(format!("account-field-{key}")).w_full())
+        .children(problem.map(|why| text(why).key(format!("{key}-problem")).font(ty::UI).color(k.c.danger.fg).wrap().w_full().role("status")))
 }
 
 /// The address, with `slot` at the field's end (the provider's logo).
@@ -851,41 +731,43 @@ fn address_field<S: Host>(k: &Kit, form: &Form, slot: El) -> El {
         Status::Incomplete(f, why) if f == which => Some(why),
         _ => None,
     };
-    let i = form_ink(k);
     let input = TextInput::new(&form.address)
         .placeholder("Email address")
         .label("Email address")
+        .width(None)
+        .height(36.0)
+        .text_style(ty::CONTROL)
+        .invalid(names(form.status) == Some(which))
         .disabled(form.busy())
         .trailing(slot)
         .on_edit(move |s: &mut S| s.form_edit(which))
         .on_change(move |s: &mut S, tx: &mut Tx| s.account(Action::Edited(which), tx))
         .on_submit(move |s: &mut S, tx: &mut Tx| s.account(Action::Continue, tx));
-    // The dialog's one field: 14/20 at 600 (`ty::FIELD`).
-    let invalid = names(form.status) == Some(which);
     col()
         .key("address-stack")
         .w_full()
         .px(24.0)
-        .pb(12.0)
-        .gap(4.0)
-        .child(dialog_field(k, input, &form.address, ty::FIELD, invalid, "account-field-address").w_full())
-        .children(problem.map(|why| text(why).key("address-problem").font(ty::DIALOG_ROW).color(i.danger).wrap().w_full().role("status")))
+        .pb(10.0)
+        .gap(5.0)
+        .child(input.build(k).key("account-field-address").w_full())
+        .children(problem.map(|why| text(why).key("address-problem").font(ty::UI).color(k.c.danger.fg).wrap().w_full().role("status")))
 }
 
 /// One of the server settings: its name beside it, as Settings' are, and said in full (`said`:
 /// "SMTP port") where the name alone is another field's too.
 #[allow(clippy::too_many_arguments)]
 fn server_field<S: Host>(k: &Kit, form: &Form, key: &str, label: &str, said: &str, edit: &TextEdit, which: Field) -> El {
-    let i = form_ink(k);
     let input = TextInput::new(edit)
         .label(said)
         .placeholder(if which == Field::OutServer { crate::words::OPTIONAL } else { "" })
+        .width(None)
+        .invalid(names(form.status) == Some(which))
         .disabled(form.busy())
         .on_edit(move |s: &mut S| s.form_edit(which))
         .on_change(move |s: &mut S, tx: &mut Tx| s.account(Action::Edited(which), tx))
         .on_submit(move |s: &mut S, tx: &mut Tx| s.account(Action::Add, tx));
     // The field gives way on a narrow sheet rather than running past its edge.
-    let row_ = label_row(k, key, label, dialog_field(k, input, edit, weight(ty::DIALOG_ROW, 600.0), names(form.status) == Some(which), &format!("account-field-{key}")).shrink().min_w(140.0));
+    let row_ = label_row(k, key, label, input.build(k).key(format!("account-field-{key}")).shrink().min_w(140.0));
     let why = match form.status {
         Status::Incomplete(f, why) if f == which => Some(why.to_owned()),
         // What the outgoing server did with the account's sign-in.
@@ -896,61 +778,59 @@ fn server_field<S: Host>(k: &Kit, form: &Form, key: &str, label: &str, said: &st
         _ => None,
     };
     match why {
-        Some(why) => col().w_full().child(row_).child(row().key(format!("{key}-problem")).w_full().px(24.0).pb(6.0).child(text(why).font(ty::DIALOG_ROW).color(i.danger).pl(LABEL_W + 16.0).wrap().w_full().role("status"))),
+        Some(why) => col().w_full().child(row_).child(row().key(format!("{key}-problem")).w_full().px(24.0).pb(6.0).child(text(why).font(ty::UI).color(k.c.danger.fg).pl(LABEL_W + 16.0).wrap().w_full().role("status"))),
         None => row_,
     }
 }
 
-/// How a server's connection is secured, beside its name: the dialog's option tiles
-/// (`settings::tiles`), one Tab stop, the arrows move and pick.
+/// How a server's connection is secured, beside its name.
 fn security_row<S: Host>(k: &Kit, key: &str, said: &str, current: Security, pick: fn(Security) -> Action) -> El {
     let labels: Vec<&str> = Security::ALL.iter().map(|s| s.name()).collect();
-    let control = super::settings::tiles::<S>(k, said, &labels, Security::ALL.iter().position(|s| *s == current), move |s: &mut S, n: usize, tx: &mut Tx| {
-        if let Some(sec) = Security::ALL.get(n) {
-            s.account(pick(*sec), tx);
-        }
-    });
-    label_row(k, key, "Security", row().key("security-tiles").min_w(0.0).child(control))
+    let control = crate::theme::Segmented::new(&labels, Security::ALL.iter().position(|s| *s == current))
+        .label(said)
+        .width(None)
+        .on_pick(move |s: &mut S, n: usize, tx: &mut Tx| {
+            if let Some(sec) = Security::ALL.get(n) {
+                s.account(pick(*sec), tx);
+            }
+        })
+        .build(k);
+    label_row(k, key, "Security", control)
 }
 
-/// The step's one button: Return in a field presses it too.
+/// The step's one button, the sheet's whole width: Return in a field presses it too.
 fn primary<S: Host>(k: &Kit, key: &str, label: &str, enabled: bool, action: Action) -> El {
-    primary_button::<S>(k, key, label, None, enabled, action)
+    row().w_full().px(24.0).pb(6.0).child(primary_button::<S>(k, key, label, None, enabled, action))
 }
 
-/// The step's one button as the dialog's primary word button (`settings::dialog_button`'s look:
-/// 28 tall, 12 at the sides, radius 2, its words as written 12/16 at 600 on the `button` fill in
-/// `on_button`; disabled, no fill and quiet words), with what `dialog_button` doesn't carry: a
-/// sign-in's logo before the words, and Continue's words rolling as the provider changes. Belongs
-/// with `settings::dialog_button`.
 fn primary_button<S: Host>(k: &Kit, key: &str, label: &str, lead: Option<El>, enabled: bool, action: Action) -> El {
-    let i = form_ink(k);
-    let ink = if enabled { i.on_button } else { i.faint };
+    let i = theme::ink(k.dark);
     let b = row()
         .key(key.to_owned())
         .role("button")
         .label(label.to_owned())
-        .h(BUTTON_H)
+        .w_full()
+        .h(36.0)
         .px(12.0)
         .center()
-        .radius(theme::radius::CARD)
+        .radius(9.0)
+        .fill(i.primary)
+        .border(1.0, i.primary_edge)
         .focusable(enabled)
-        // The keys' sign is the accent's ring, as `dialog_button`'s (its words can't change colour
-        // under the keys, so a fill alone would hide them in light).
-        .focus_ring(2.0, 1.0, i.bar)
-        .gap(8.0)
+        .focus_ring(2.0, 2.0, i.accent)
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+        .gap(10.0)
         .children(lead)
         .child(if key == "continue" {
             // The address step's button: its words swap as the provider changes, with no wait
             // (a replaced word is gone in that frame, so a wait would leave a gap).
-            crate::parts::reveal::words("continue-words", label, ty::UI_MEDIUM, ink, 0.0)
+            crate::parts::reveal::words("continue-words", label, weight(ty::CONTROL, 600.0), i.on_primary, 0.0)
         } else {
-            text(label.to_owned()).font(ty::UI_MEDIUM).color(ink).truncate().a11y_hidden()
+            text(label.to_owned()).font(weight(ty::CONTROL, 600.0)).color(i.on_primary).truncate().a11y_hidden()
         });
     if !enabled {
-        return b.disabled(true);
+        return b.disabled(true).layer_opacity(0.5);
     }
-    let b = b.fill(i.button).hover(i.button).hover_motion(theme::motion::FADE, theme::motion::FADE);
     let on_return = action.clone();
     k.interactive(b.cursor(rune::Cursor::Pointer))
         .on_key(move |s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| {
@@ -967,70 +847,19 @@ fn primary_button<S: Host>(k: &Kit, key: &str, label: &str, lead: Option<El>, en
         .on_press_tx(move |s: &mut S, tx: &mut Tx| s.account(action.clone(), tx))
 }
 
-/// A step's sentence: 12/20 a tone back, or what's wrong in `danger`.
+/// A step's sentence.
 fn sentence_row(k: &Kit, key: &str, words: impl Into<String>, problem: bool) -> El {
-    let i = form_ink(k);
-    row().key(key.to_owned()).w_full().px(24.0).pb(10.0).child(text(words.into()).font(ty::DIALOG_ROW).color(if problem { i.danger } else { i.muted }).wrap().w_full().role("status"))
+    let i = theme::ink(k.dark);
+    row().key(key.to_owned()).w_full().px(24.0).pb(10.0).child(text(words.into()).font(ty::UI).color(if problem { k.c.danger.fg } else { i.muted }).wrap().w_full().role("status"))
 }
 
-/// Word links in a row, on the fields' edge (the row's own inset is its parent's).
+/// Links on the sentences' edge (their own 12 pt inset taken back).
 fn links(key: &str, list: Vec<El>) -> Option<El> {
-    (!list.is_empty()).then(|| row().key(key.to_owned()).w_full().gap(16.0).center_y().flex_wrap().children(list))
-}
-
-/// Word links in a step's body, on the fields' edge.
-fn body_links(key: &str, list: Vec<El>) -> Option<El> {
-    links(key, list).map(|r| r.px(24.0).pb(4.0))
-}
-
-/// A step's foot, in the order the keys reach it (as before the dialog's look): what's said over
-/// the buttons, the step's one button, its word links; `cancel`, a secondary word button.
-#[derive(Default)]
-struct Foot {
-    said: Option<El>,
-    primary: Option<El>,
-    links: Vec<El>,
-    cancel: Option<El>,
-}
-
-impl Foot {
-    /// The dialog's actions: right-aligned at the foot, 44 under the content (what's said takes
-    /// 16 + its line + 8 of that), the secondary 8 before the primary, the last one's padding
-    /// taken back (-12) so its words end on the text edge. The links follow as the
-    /// dialog's footer (20 under the buttons, left-aligned); with no primary they share the
-    /// buttons' row on its left (a tertiary action's place). Its height, for the step's room.
-    fn build(self) -> (El, f32) {
-        let mut c = col().key("form-foot").w_full().pb(3.0);
-        let mut h = 3.0;
-        let top = if self.said.is_some() { 8.0 } else { 44.0 };
-        if let Some(said) = self.said {
-            c = c.child(said.pt(16.0).pb(0.0));
-            h += 36.0;
-        }
-        let links = (!self.links.is_empty()).then(|| col().key("form-links").gap(4.0).children(self.links));
-        let n = links.is_some();
-        match (self.primary, self.cancel, links) {
-            (Some(primary), cancel, links) => {
-                let actions = row().key("form-actions").w_full().px(24.0).pt(top).center_y().justify_end().children(cancel.map(|c| c.mr(8.0))).child(primary.mr(-12.0));
-                c = c.child(actions).children(links.map(|l| l.w_full().px(24.0).pt(20.0)));
-                h += top + BUTTON_H + if n { 44.0 } else { 0.0 };
-            }
-            (None, Some(cancel), links) => {
-                c = c.child(row().key("form-actions").w_full().px(24.0).pt(top).gap(16.0).center_y().justify_between().child(links.map_or_else(|| el().grow(1.0), |l| l.grow(1.0).shrink().min_w(0.0))).child(cancel.mr(-12.0)));
-                h += top + BUTTON_H;
-            }
-            (None, None, Some(links)) => {
-                c = c.child(links.w_full().px(24.0).pt(top));
-                h += top + 20.0;
-            }
-            (None, None, None) => {}
-        }
-        (c, h)
-    }
+    (!list.is_empty()).then(|| row().key(key.to_owned()).w_full().px(12.0).gap(2.0).flex_wrap().children(list))
 }
 
 /// What's wrong, in one sentence, where it isn't a field's (said under that).
-fn problem(form: &Form, ready: bool) -> Option<String> {
+pub(crate) fn problem(form: &Form, ready: bool) -> Option<String> {
     use crate::accounts::Step;
     let f = match form.status {
         Status::Failed(f) => f,
@@ -1083,7 +912,7 @@ fn google_sentence(f: Fault, again: bool, own: bool) -> &'static str {
 }
 
 /// A connection fault as the form says it, naming the server.
-fn form_sentence(f: Fault, host: &str) -> String {
+pub(crate) fn form_sentence(f: Fault, host: &str) -> String {
     match f {
         Fault::Offline => format!("Couldn't reach {host}."),
         Fault::Certificate => format!("{host}'s certificate isn't trusted, so nothing was sent to it."),
@@ -1143,7 +972,7 @@ pub fn trouble_words(mail: &Mail, a: &inbox_api::Account) -> Option<(String, boo
 /// will change, then Allow changes; where the server names no Archive or Trash folder, which of
 /// its folders it is (the engine refuses rather than guess).
 fn writes_step<S: Host>(k: &Kit, accounts: &Accounts, account: &str) -> El {
-    let i = form_ink(k);
+    let i = theme::ink(k.dark);
     let w = accounts.writes.as_ref().filter(|w| w.account == account);
     let busy = w.is_some_and(|w| w.request.is_some() || w.settling > 0);
     let need = w.and_then(|w| w.need);
@@ -1151,11 +980,11 @@ fn writes_step<S: Host>(k: &Kit, accounts: &Accounts, account: &str) -> El {
     // Allowed: one line and Done.
     if w.is_some_and(|w| w.done) {
         let words = if w.is_some_and(|w| w.no_move) { crate::words::WRITES_NO_MOVE } else { crate::words::WRITES_ON };
-        return step(accounts, body.child(sentence_row(k, "writes-words", words, false)), Foot { primary: Some(primary::<S>(k, "writes-done", "Done", true, Action::NotNow)), ..Foot::default() });
+        return step(accounts, body.child(sentence_row(k, "writes-words", words, false)), vec![primary::<S>(k, "writes-done", "Done", true, Action::NotNow)]);
     }
     let mut body = body.child(sentence_row(k, "writes-words", need.map_or(crate::words::WRITES_WHAT, crate::words::writes_which), false));
     if let Some(need) = need {
-        let mut list = col().key("writes-folders").w_full().px(24.0).pb(10.0).gap(4.0).items_start();
+        let mut list = col().key("writes-folders").w_full().px(12.0).pb(10.0).gap(2.0).items_start();
         for (owner, id, name) in &accounts.folders_of {
             if owner != account {
                 continue;
@@ -1165,14 +994,16 @@ fn writes_step<S: Host>(k: &Kit, accounts: &Accounts, account: &str) -> El {
         if accounts.folders_of.iter().any(|(o, _, _)| o == account) {
             body = body.child(list);
         } else {
-            body = body.child(row().w_full().px(24.0).pb(10.0).child(text(crate::words::NO_FOLDER_TO_CHOOSE).font(ty::DIALOG_ROW).color(i.muted).wrap().w_full()));
+            body = body.child(row().w_full().px(24.0).pb(10.0).child(text(crate::words::NO_FOLDER_TO_CHOOSE).font(ty::UI).color(i.muted).wrap().w_full()));
         }
     }
-    let foot = Foot {
-        said: w.and_then(|w| w.failed.as_deref()).map(|why| sentence_row(k, "writes-problem", why, true)),
-        primary: need.is_none().then(|| primary::<S>(k, "allow-writes", if busy { "Allowing…" } else { "Allow changes" }, !busy, Action::AllowWrites(account.to_owned()))),
-        ..Foot::default()
-    };
+    let mut foot = Vec::new();
+    if let Some(why) = w.and_then(|w| w.failed.as_deref()) {
+        foot.push(sentence_row(k, "writes-problem", why, true));
+    }
+    if need.is_none() {
+        foot.push(primary::<S>(k, "allow-writes", if busy { "Allowing…" } else { "Allow changes" }, !busy, Action::AllowWrites(account.to_owned())));
+    }
     step(accounts, body, foot)
 }
 
@@ -1182,9 +1013,9 @@ fn other_step<S: Host>(k: &Kit, accounts: &Accounts, signed: &str, typed: &str) 
     // Already here: nothing to keep (7R4).
     let words = if accounts.other_here { "You signed in as {signed}, which is already in Crypt." } else { "You signed in as {signed}, not {typed}." };
     let body = col().key("other-account").w_full().pt(step_top(true)).child(sentence_row(k, "other-words", crate::words::fill(words, &[("signed", signed), ("typed", typed)]), false));
-    let mut foot = Foot { primary: Some(primary::<S>(k, "sign-in-again", &crate::words::fill("Sign in as {typed}", &[("typed", typed)]), true, Action::SignInAgainForTyped)), ..Foot::default() };
+    let mut foot = vec![primary::<S>(k, "sign-in-again", &crate::words::fill("Sign in as {typed}", &[("typed", typed)]), true, Action::SignInAgainForTyped)];
     if !accounts.other_here && !accounts.other_reauth {
-        foot.links.extend(links("other-links", vec![button::<S>(k, "keep-other", &crate::words::fill("Keep {signed}", &[("signed", signed)]), false, false, true, Action::KeepOther)]));
+        foot.extend(links("other-links", vec![button::<S>(k, "keep-other", &crate::words::fill("Keep {signed}", &[("signed", signed)]), false, false, true, Action::KeepOther)]));
     }
     step(accounts, body, foot)
 }
@@ -1200,12 +1031,10 @@ fn role_label(role: &str) -> &'static str {
     }
 }
 
-/// One role's row: its name, then the folder as a menu of the account's folders and "None", as
-/// Superhuman's `.GenericDropdown`: no box, padding 8 / 0 / 7 over a 1 pt underline, the value 12/16
-/// (`text`, "None" at the AA floor) and the caret at the glyphs' tone; focus is a fill step.
+/// One role's row: its name, then the folder as a menu of the account's folders and "None".
 /// `pick` makes the action for a choice.
 fn role_row<S: Host>(k: &Kit, key: String, role: &'static str, folders: &[(String, String)], current: Option<&str>, pick: impl Fn(Option<String>) -> Action + 'static) -> El {
-    let i = form_ink(k);
+    let i = theme::ink(k.dark);
     let shown = current.and_then(|c| folders.iter().find(|(id, _)| id == c)).map_or("None", |(_, n)| n.as_str()).to_owned();
     let items: Vec<(String, String)> = folders.to_vec();
     let anchor = key.clone();
@@ -1214,22 +1043,21 @@ fn role_row<S: Host>(k: &Kit, key: String, role: &'static str, folders: &[(Strin
         .key(key.clone())
         .role("button")
         .label(format!("{}: {shown}", role_label(role)))
-        .w(200.0)
-        .shrink()
+        .w_full()
         .min_w(120.0)
-        .pt(8.0)
-        .pb(7.0)
+        .h(32.0)
+        .px(10.0)
         .gap(8.0)
         .center_y()
         .justify_between()
-        .border_sides([0.0, 0.0, 1.0, 0.0], i.underline)
+        .radius(8.0)
+        .border(1.0, i.rule)
         .focusable(true)
-        .focus_fill(i.selected)
-        .no_focus_ring()
-        .hover_motion(theme::motion::FADE, theme::motion::FADE)
+        .focus_ring(2.0, 1.0, i.accent)
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
         .cursor(rune::Cursor::Pointer)
-        .child(text(shown).font(ty::UI).color(if current.is_some() { i.text } else { i.faint }).truncate().shrink().min_w(0.0).a11y_hidden())
-        .child(row().h(16.0).center_y().child(rune::icon(&crate::icons::CHEVRON_DOWN, 12.0).color(i.glyph)).a11y_hidden())
+        .child(text(shown).font(ty::CONTROL).color(if current.is_some() { i.text } else { i.muted }).truncate().shrink().min_w(0.0).a11y_hidden())
+        .child(rune::icon(&crate::icons::CHEVRON_DOWN, 12.0).color(i.muted).a11y_hidden())
         .on_press_tx(move |_s: &mut S, tx: &mut Tx| {
             use rune::{PopupItem, PopupMenu};
             let mut menu = PopupMenu::new();
@@ -1245,7 +1073,7 @@ fn role_row<S: Host>(k: &Kit, key: String, role: &'static str, folders: &[(Strin
                 }
             });
         });
-    super::settings::setting(k, &format!("role-{role}"), role_label(role), k.interactive(b))
+    label_row(k, &format!("role-{role}"), role_label(role), k.interactive(b))
 }
 
 /// Settings › Accounts, for the composing agent to place under an IMAP account: which of its
@@ -1324,12 +1152,12 @@ fn page_key(accounts: &Accounts) -> String {
 /// its foot, in sight (a sheet at 640x440). Keyed by its page, which comes whole in the frame the
 /// last one goes (N7: the two pages' words crossfaded over each other for ~100 ms); what's new
 /// fades in on its own, and a change inside one page moves as before.
-fn step(accounts: &Accounts, content: El, foot: Foot) -> El {
+fn step(accounts: &Accounts, content: El, foot: Vec<El>) -> El {
     let window = rune::memo::layout_size("window").map_or(900.0, |[_, h]| h);
     // The sheet's top gap, its own foot gap, its title (shell's sheet()) and this foot; on the
     // first run's page, what the page gives less this foot.
     let top = if window < 760.0 { 24.0 } else { 64.0 };
-    let (foot, foot_h) = foot.build();
+    let foot_h = 18.0 + 42.0 * foot.len() as f32;
     let room = match PAGE_ROOM.get() {
         Some(page) => (page - foot_h).max(72.0),
         None => (window - top - 24.0 - 57.0 - foot_h).max(72.0),
@@ -1340,7 +1168,7 @@ fn step(accounts: &Accounts, content: El, foot: Foot) -> El {
         .transition(rune::Transition::none())
         // Named for the step it holds, not a bare "scroll area" (68, 101).
         .child(col().key("form-scroll").label(form_title(accounts)).w_full().max_h(room).scroll(rune::ScrollSpec { stick_bottom: false }).scroll_edge_fade(16.0).child(content))
-        .child(foot);
+        .child(col().key("form-foot").w_full().pt(2.0).pb(14.0).children(foot));
     col().key("form-pinned").w_full().child(page)
 }
 
@@ -1379,32 +1207,8 @@ fn burst<S: Host>(form: bool) -> impl Fn(&mut S, &rune::KeyEvent, &mut Tx) -> bo
     }
 }
 
-/// The add account form's body: the step it's on. In the dialog on a provider's tint, its words
-/// are deepened as far as AA needs there (`form_ink`), the fields' (the kit's) too.
+/// The add account form's body: the step it's on.
 pub fn form<S: Host>(k: &Kit, accounts: &Accounts) -> El {
-    let ground = PAGE_ROOM.get().is_none().then(|| accounts.form.look.as_ref().and_then(|l| crate::parts::mark::brand_color(&l.id))).flatten().map(|brand| {
-        let d = theme::dialog_ink();
-        crate::parts::mark::tinted(d.dialog, d.edge, brand).0
-    });
-    GROUND.set(ground);
-    let tinted;
-    let k = match ground {
-        Some(g) => {
-            let mut t = k.clone();
-            t.c.text_base = legible(t.c.text_base, g, 4.5);
-            t.c.text_faint = legible(t.c.text_faint, g, 4.5);
-            t.c.danger.fg = legible(t.c.danger.fg, g, 4.5);
-            tinted = t;
-            &tinted
-        }
-        None => k,
-    };
-    let e = form_step::<S>(k, accounts);
-    GROUND.set(None);
-    e
-}
-
-fn form_step<S: Host>(k: &Kit, accounts: &Accounts) -> El {
     if let Some((_, signed, typed)) = &accounts.other {
         return other_step::<S>(k, accounts, signed, typed);
     }
@@ -1433,7 +1237,7 @@ fn form_step<S: Host>(k: &Kit, accounts: &Accounts) -> El {
 /// The first step: the address alone, and Continue. What it is decides the rest.
 fn address_step<S: Host>(k: &Kit, accounts: &Accounts, body: El) -> El {
     use crate::parts::{mark, reveal};
-    let i = form_ink(k);
+    let i = theme::ink(k.dark);
     let f = &accounts.form;
     let look = f.look.as_ref();
     let provider = look.and_then(|l| inbox_api::providers::by_id(&l.id));
@@ -1479,21 +1283,21 @@ fn address_step<S: Host>(k: &Kit, accounts: &Accounts, body: El) -> El {
         (None, Some(d)) => (Some(crate::words::did_you_mean(d)), Some(d)),
         (None, None) => (None, None),
     };
-    let body = body.child(reveal::line("address-help", help.clone(), ty::DIALOG_ROW, i.muted, 20.0, 24.0).mt(-6.0).mb(2.0));
-    let mut foot = Foot::default();
+    let body = body.child(reveal::line("address-help", help.clone(), ty::UI, i.muted, 19.0, 24.0).mt(-2.0).mb(6.0));
+    let mut foot = Vec::new();
     let offline = f.status == Status::Failed(Fault::Offline);
     // Continue found a provider with no IMAP: its own words on what it offers instead.
     let no_imap = f.discovery.as_ref().filter(|d| d.no_imap && d.id.is_some() && d.id.as_deref() == look.map(|l| l.id.as_str())).and_then(|d| d.note.clone());
     if let Some(words) = problem(f, true) {
-        foot.said = Some(sentence_row(k, "form-status", words, true));
+        foot.push(sentence_row(k, "form-status", words, true));
     } else if let Some(words) = f.unfinished.clone().filter(|_| f.status == Status::Editing) {
-        foot.said = Some(sentence_row(k, "form-status", words, false));
+        foot.push(sentence_row(k, "form-status", words, false));
     } else if let Some(words) = no_imap.clone() {
-        foot.said = Some(sentence_row(k, "form-note", words, false));
+        foot.push(sentence_row(k, "form-note", words, false));
     } else if let Some(words) = provider.filter(|p| p.kind == inbox_api::providers::Kind::Unsupported).and_then(|p| p.note) {
         // No IMAP by its record: its own words now, as Continue would have said them (its button
         // is the way back, so there is no Continue to say them after).
-        foot.said = Some(sentence_row(k, "form-note", words.to_owned(), false));
+        foot.push(sentence_row(k, "form-note", words.to_owned(), false));
     }
     // "Continue with Google": Google's (or Microsoft's) sign-in opens from here, with its logo.
     // Microsoft's sign-in only where this build carries a registration for the address: the button
@@ -1506,7 +1310,7 @@ fn address_step<S: Host>(k: &Kit, accounts: &Accounts, body: El) -> El {
         Some(_) => crate::words::continue_with("Microsoft"),
         None => crate::words::CONTINUE.to_owned(),
     };
-    let lead = sign_in.map(|kind| reveal::lead_in(mark::sign_in_mark(kind == inbox_api::providers::Kind::Microsoft, 16.0).key(format!("lead-{kind:?}"))));
+    let lead = sign_in.map(|kind| reveal::lead_in(mark::sign_in_mark(kind == inbox_api::providers::Kind::Microsoft, 20.0).key(format!("lead-{kind:?}"))));
     // An address no step after this one can add (a provider with no IMAP, a personal Microsoft
     // address this build can't sign in): the button is the way back (another address); for
     // Microsoft, the developer's own registration is a quiet link after it.
@@ -1520,7 +1324,7 @@ fn address_step<S: Host>(k: &Kit, accounts: &Accounts, body: El) -> El {
     if let Some(words) = &help {
         go = go.description(words.clone());
     }
-    foot.primary = Some(go);
+    foot.push(row().w_full().px(24.0).pb(6.0).child(go));
     // Other ways in without the browser, its servers filled in by hand where they couldn't be
     // looked up (or it has no IMAP), and what Crypt keeps on the page a new person starts from.
     let mut list = Vec::new();
@@ -1547,7 +1351,7 @@ fn address_step<S: Host>(k: &Kit, accounts: &Accounts, body: El) -> El {
     // ways to connect, once the address is Google's) brings the row in whole rather than sliding
     // Privacy across the new words.
     let links_key = format!("address-links-{}", list.len());
-    foot.links.extend(links(&links_key, list).map(|r| r.transition(rune::Transition::none())));
+    foot.extend(links(&links_key, list).map(|r| r.transition(rune::Transition::none())));
     step(accounts, body, foot)
 }
 
@@ -1568,7 +1372,7 @@ fn client_step<S: Host>(k: &Kit, accounts: &Accounts, body: El) -> El {
         } else {
             body = body
                 .child(sentence_row(k, "client-line", crate::words::MS_APP_NEEDED, false))
-                .children(body_links("client-links", vec![link::<S>(k, "open-console", "Open Microsoft Entra", Action::OpenConsole(crate::microsoft::PORTAL.to_owned()))]))
+                .children(links("client-links", vec![link::<S>(k, "open-console", "Open Microsoft Entra", Action::OpenConsole(crate::microsoft::PORTAL.to_owned()))]))
                 .child(el().h(6.0).a11y_hidden())
                 .child(field::<S>(k, f, "client-id", "Application (client) ID", &f.client_id, Field::ClientId, false, Action::SaveClient, id.as_ref().err().copied()));
         }
@@ -1578,7 +1382,7 @@ fn client_step<S: Host>(k: &Kit, accounts: &Accounts, body: El) -> El {
         let secret = crate::clients::check_secret(&f.client_secret.text);
         body = body
             .child(sentence_row(k, "client-line", crate::words::CLIENT_NEEDED, false))
-            .children(body_links(
+            .children(links(
                 "client-links",
                 vec![
                     link::<S>(k, "open-console", "Open Google Cloud", Action::OpenConsole(crate::clients::CONSOLE.to_owned())),
@@ -1590,14 +1394,17 @@ fn client_step<S: Host>(k: &Kit, accounts: &Accounts, body: El) -> El {
             .child(field::<S>(k, f, "client-secret", "Client secret", &f.client_secret, Field::ClientSecret, true, Action::SaveClient, secret.as_ref().err().copied()));
         id.is_ok() && secret.is_ok()
     };
-    let mut foot = Foot { said: problem(f, true).map(|words| sentence_row(k, "form-status", words, true)), ..Foot::default() };
+    let mut foot = Vec::new();
+    if let Some(words) = problem(f, true) {
+        foot.push(sentence_row(k, "form-status", words, true));
+    }
     if needs_own {
         // Its form, and the ways to connect, where this build can't sign the address in itself.
-        foot.links.extend(links("client-links", vec![button::<S>(k, "own-microsoft", crate::words::USE_OWN_APP, false, false, true, Action::OwnMicrosoft)]));
+        foot.extend(links("client-links", vec![button::<S>(k, "own-microsoft", crate::words::USE_OWN_APP, false, false, true, Action::OwnMicrosoft)]));
     } else {
-        foot.primary = Some(primary::<S>(k, "save-client", if f.busy() { crate::words::CHECKING } else { crate::words::CONTINUE }, ready && !f.busy(), Action::SaveClient));
+        foot.push(primary::<S>(k, "save-client", if f.busy() { crate::words::CHECKING } else { crate::words::CONTINUE }, ready && !f.busy(), Action::SaveClient));
     }
-    foot.links.extend(ways::<S>(k, accounts, Vec::new()));
+    foot.extend(ways::<S>(k, accounts, Vec::new()));
     step(accounts, body, foot)
 }
 
@@ -1609,9 +1416,25 @@ fn copy_id<S: Host>(k: &Kit, accounts: &Accounts, id: &str) -> El {
     button::<S>(k, "copy-client-id", &words, false, false, true, Action::CopyClientId(id.to_owned()))
 }
 
-/// A link to a page in the browser: a word link in the link colour.
+/// A link to a page in the browser: a quiet button in the accent's colour.
 fn link<S: Host>(k: &Kit, key: &str, label: &str, action: Action) -> El {
-    word_link(k, key, "link", label).on_press_tx(move |s: &mut S, tx: &mut Tx| s.account(action.clone(), tx))
+    let i = theme::ink(k.dark);
+    k.interactive(
+        row()
+            .key(key.to_owned())
+            .role("link")
+            .label(label.to_owned())
+            .h(30.0)
+            .px(12.0)
+            .center()
+            .radius(8.0)
+            .focusable(true)
+            .focus_ring(2.0, 1.0, i.accent)
+            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+            .cursor(rune::Cursor::Pointer)
+            .child(text(label.to_owned()).font(ty::UI_MEDIUM).color(i.accent).a11y_hidden()),
+    )
+    .on_press_tx(move |s: &mut S, tx: &mut Tx| s.account(action.clone(), tx))
 }
 
 /// The other ways to connect this address, easiest first: one by its name, more behind "Other ways
@@ -1702,12 +1525,13 @@ fn fixes<S: Host>(k: &Kit, accounts: &Accounts) -> Vec<El> {
 
 /// The address being added, quietly, with Change (back to the address).
 fn address_line<S: Host>(k: &Kit, f: &Form) -> El {
-    let i = form_ink(k);
+    let i = theme::ink(k.dark);
     row()
         .key("address-line")
         .w_full()
         .h(40.0)
-        .px(24.0)
+        .pl(24.0)
+        .pr(12.0)
         .mb(4.0)
         .gap(12.0)
         .center_y()
@@ -1726,26 +1550,25 @@ fn address_line<S: Host>(k: &Kit, f: &Form) -> El {
                     let m = if PAGE_ROOM.get().is_some() { m } else { m.matched(crate::parts::mark::look_flight(f.look.as_ref())) };
                     m.motion(crate::parts::reveal::STEP).animated_changes()
                 })
-                .child(text(f.address.text.trim().to_owned()).key("adding-address").font(weight(ty::DIALOG_ROW, 600.0)).color(i.strong).truncate().shrink().min_w(0.0)),
+                .child(text(f.address.text.trim().to_owned()).key("adding-address").font(weight(ty::CONTROL, 560.0)).color(i.text).truncate().shrink().min_w(0.0)),
         )
-        // A secondary word button, its words ending on the text edge.
-        .children((!f.busy()).then(|| act::<S>(k, "change-address", "Change", false, true, Action::Back).mr(-12.0)))
+        .children((!f.busy()).then(|| button::<S>(k, "change-address", "Change", false, false, true, Action::Back)))
 }
 
 /// An IMAP account's server turned its password down: the new one, and nothing else.
 fn password_form<S: Host>(k: &Kit, accounts: &Accounts, body: El) -> El {
-    let i = form_ink(k);
+    let i = theme::ink(k.dark);
     let f = &accounts.form;
     let mut body = body;
     if let Some(address) = f.reauth_address.as_ref().filter(|a| f.reauth.as_ref() != Some(*a)) {
-        body = body.child(row().key("password-address").w_full().px(24.0).pt(8.0).pb(8.0).child(text(address.clone()).font(ty::DIALOG_ROW).color(i.muted).truncate()));
+        body = body.child(row().key("password-address").w_full().px(24.0).pt(8.0).pb(8.0).child(text(address.clone()).font(ty::CONTROL).color(i.muted).truncate()));
     }
     let body = body.child(field::<S>(k, f, "password", "Password", &f.password, Field::Password, true, Action::SetPassword, None));
-    let foot = Foot {
-        said: problem(f, true).map(|words| sentence_row(k, "form-status", words, true)),
-        primary: Some(primary::<S>(k, "set-password", if f.busy() { crate::words::CHECKING } else { "Sign in" }, !f.busy(), Action::SetPassword)),
-        ..Foot::default()
-    };
+    let mut foot = Vec::new();
+    if let Some(words) = problem(f, true) {
+        foot.push(sentence_row(k, "form-status", words, true));
+    }
+    foot.push(primary::<S>(k, "set-password", if f.busy() { crate::words::CHECKING } else { "Sign in" }, !f.busy(), Action::SetPassword));
     step(accounts, body, foot)
 }
 
@@ -1766,7 +1589,7 @@ fn imap_form<S: Host>(k: &Kit, accounts: &Accounts, body: El) -> El {
     if let Some((l, page)) = record.and_then(|(l, p)| p.enable_imap.map(|page| (l, page))) {
         body = body.child(sentence_row(k, "enable-imap", crate::words::fill(crate::words::ENABLE_IMAP_FIRST, &[("name", &l.name)]), false));
         if let Some(url) = page {
-            body = body.children(body_links("enable-imap-links", vec![link::<S>(k, "enable-imap-page", crate::words::TURN_ON_IMAP, Action::OpenConsole(url.to_owned()))])).child(el().h(6.0).a11y_hidden());
+            body = body.children(links("enable-imap-links", vec![link::<S>(k, "enable-imap-page", crate::words::TURN_ON_IMAP, Action::OpenConsole(url.to_owned()))])).child(el().h(6.0).a11y_hidden());
         }
     }
     // Proton's Bridge (the engine may name it by id where the look doesn't know it yet).
@@ -1790,7 +1613,7 @@ fn imap_form<S: Host>(k: &Kit, accounts: &Accounts, body: El) -> El {
         };
         // Its page, where the provider publishes one.
         let page = (!p.url.is_empty()).then(|| link::<S>(k, "app-password-page", crate::words::MAKE_APP_PASSWORD, Action::AppPasswordPage));
-        body = body.child(sentence_row(k, "app-password", words, false)).children(body_links("app-links", page.into_iter().collect()));
+        body = body.child(sentence_row(k, "app-password", words, false)).children(links("app-links", page.into_iter().collect()));
         // Under Google's link: what to call it there, and what comes back.
         body = body.children(google.then(|| sentence_row(k, "app-password-name", crate::words::GOOGLE_NAME_IT, false))).child(el().h(6.0).a11y_hidden());
         if google {
@@ -1807,11 +1630,11 @@ fn imap_form<S: Host>(k: &Kit, accounts: &Accounts, body: El) -> El {
         let timed_out = note.ends_with("fill in its server below.");
         body = body.child(sentence_row(k, "form-note", note, false));
         if timed_out && !f.busy() {
-            body = body.children(body_links("look-again-links", vec![button::<S>(k, "look-again", crate::words::LOOK_AGAIN, false, false, true, Action::LookAgain)]));
+            body = body.children(links("look-again-links", vec![button::<S>(k, "look-again", crate::words::LOOK_AGAIN, false, false, true, Action::LookAgain)]));
         }
         // Proton Mail comes only through its Bridge, part of its paid plans.
         if bridge {
-            body = body.children(body_links("bridge-links", vec![link::<S>(k, "get-bridge", crate::words::GET_BRIDGE, Action::OpenConsole(crate::words::BRIDGE_URL.to_owned()))]));
+            body = body.children(links("bridge-links", vec![link::<S>(k, "get-bridge", crate::words::GET_BRIDGE, Action::OpenConsole(crate::words::BRIDGE_URL.to_owned()))]));
         }
     }
     body = body.child(field::<S>(k, f, "password", if app.is_some() && !f.two_step() { "App password" } else { "Password" }, &f.password, Field::Password, true, Action::Add, None));
@@ -1826,19 +1649,18 @@ fn imap_form<S: Host>(k: &Kit, accounts: &Accounts, body: El) -> El {
             .child(server_field::<S>(k, f, "out-port", "Port", "SMTP port", &f.out_port, Field::OutPort))
             .child(el().h(8.0).a11y_hidden());
     }
-    let mut foot = Foot {
-        said: problem(f, true).map(|words| sentence_row(k, "form-status", words, true)),
-        primary: Some(primary::<S>(k, "add", if f.busy() { crate::words::CHECKING } else { crate::words::CONTINUE }, !f.busy(), Action::Add)),
-        ..Foot::default()
-    };
-    // While it checks with the server, Cancel (2R3), the secondary word button before the
-    // primary; else the server settings, where they were worked out rather than known, and the
-    // other ways to connect.
+    let mut foot = Vec::new();
+    if let Some(words) = problem(f, true) {
+        foot.push(sentence_row(k, "form-status", words, true));
+    }
+    foot.push(primary::<S>(k, "add", if f.busy() { crate::words::CHECKING } else { crate::words::CONTINUE }, !f.busy(), Action::Add));
+    // While it checks with the server, Cancel (2R3); else the server settings, where they were
+    // worked out rather than known, and the other ways to connect.
     if f.status == Status::Testing {
-        foot.cancel = Some(act::<S>(k, "cancel-check-connection", "Cancel", false, true, Action::CancelTest));
+        foot.extend(links("ways", vec![button::<S>(k, "cancel-check-connection", "Cancel", false, false, true, Action::CancelTest)]));
     } else {
         let server = (!open && !known && !f.busy()).then(|| button::<S>(k, "server-settings", crate::words::SERVER_SETTINGS, false, false, true, Action::ToggleServer));
-        foot.links.extend(ways::<S>(k, accounts, server.into_iter().collect()));
+        foot.extend(ways::<S>(k, accounts, server.into_iter().collect()));
     }
     step(accounts, body, foot)
 }
@@ -1846,7 +1668,7 @@ fn imap_form<S: Host>(k: &Kit, accounts: &Accounts, body: El) -> El {
 /// Google's and Microsoft's sign-in: one button that opens the browser, then a quiet wait; where
 /// the browser can't hand the sign-in back, a field takes the address it ended up on.
 fn google_form<S: Host>(k: &Kit, accounts: &Accounts, body: El) -> El {
-    let i = form_ink(k);
+    let i = theme::ink(k.dark);
     let f = &accounts.form;
     let microsoft = f.kind == Kind::Microsoft;
     let ready = accounts.google_ready || microsoft;
@@ -1856,10 +1678,9 @@ fn google_form<S: Host>(k: &Kit, accounts: &Accounts, body: El) -> El {
     let waiting = |words: &str| {
         // It has the keys while it waits (the button that had them is gone): a second Return does
         // no harm.
-        row().key("sign-in-waiting").w_full().px(24.0).pb(4.0).focusable(true).no_focus_ring().child(text(words.to_owned()).font(ty::DIALOG_ROW).color(i.muted).wrap().w_full()).role("status").label(words.to_owned())
+        row().key("sign-in-waiting").w_full().px(24.0).pb(4.0).focusable(true).no_focus_ring().child(text(words.to_owned()).font(ty::UI).color(i.muted).wrap().w_full()).role("status").label(words.to_owned())
     };
-    // Cancel: the dialog's secondary word button, reached after the step's links as before.
-    let cancel = || act::<S>(k, "cancel-sign-in", "Cancel", false, true, Action::CancelSignIn);
+    let cancel = || button::<S>(k, "cancel-sign-in", "Cancel", false, false, true, Action::CancelSignIn);
     match f.status {
         Status::Opening | Status::Browser => {
             // Google warns about Crypt's own client first: the sentence says what to choose.
@@ -1883,6 +1704,7 @@ fn google_form<S: Host>(k: &Kit, accounts: &Accounts, body: El) -> El {
             if accounts.browser_late && f.status == Status::Browser && f.request.is_some() {
                 list.push(button::<S>(k, "paste-instead", crate::words::PASTE_INSTEAD, false, false, true, Action::PasteInstead));
             }
+            list.push(cancel());
             // Late with nothing back: the browser's page may not have loaded.
             let words = if offline {
                 crate::words::YOURE_OFFLINE.to_owned()
@@ -1891,39 +1713,42 @@ fn google_form<S: Host>(k: &Kit, accounts: &Accounts, body: El) -> El {
             } else {
                 crate::words::waiting_for(provider, warns)
             };
-            step(accounts, body.child(waiting(&words)), Foot { links: links("sign-in-links", list).into_iter().collect(), cancel: Some(cancel()), ..Foot::default() })
+            step(accounts, body.child(waiting(&words)), links("sign-in-links", list).into_iter().collect())
         }
-        Status::Finishing | Status::Adding => step(accounts, body.child(waiting(crate::words::SIGNING_IN)), Foot { cancel: (f.status == Status::Finishing).then(cancel), ..Foot::default() }),
+        Status::Finishing | Status::Adding => step(accounts, body.child(waiting(crate::words::SIGNING_IN)), links("sign-in-links", (f.status == Status::Finishing).then(cancel).into_iter().collect()).into_iter().collect()),
         Status::Paste => {
             let input = TextInput::new(&f.redirect)
                 .placeholder("http://localhost…")
                 .label("Address from your browser")
+                .width(None)
+                .height(36.0)
+                .text_style(ty::CONTROL)
                 .on_edit(|s: &mut S| s.form_edit(Field::Redirect))
                 .on_change(|s: &mut S, tx: &mut Tx| s.account(Action::Edited(Field::Redirect), tx))
-                .on_submit(|s: &mut S, tx: &mut Tx| s.account(Action::SubmitRedirect, tx));
-            let input = dialog_field(k, input, &f.redirect, weight(ty::DIALOG_ROW, 600.0), false, "account-field-redirect");
-            body = body.child(sentence_row(k, "paste", crate::words::PASTE_LINE, false)).child(col().w_full().px(24.0).pb(12.0).child(input.w_full()));
-            // Cancel, the secondary, before Continue (Superhuman's order): the one place the keys
-            // now reach Cancel before the primary.
-            let foot = Foot { primary: Some(primary::<S>(k, "continue", crate::words::CONTINUE, !f.redirect.text.trim().is_empty(), Action::SubmitRedirect)), cancel: Some(cancel()), ..Foot::default() };
+                .on_submit(|s: &mut S, tx: &mut Tx| s.account(Action::SubmitRedirect, tx))
+                .build(k)
+                .key("account-field-redirect");
+            body = body.child(sentence_row(k, "paste", crate::words::PASTE_LINE, false)).child(col().w_full().px(24.0).pb(10.0).child(input.w_full()));
+            let mut foot = vec![primary::<S>(k, "continue", crate::words::CONTINUE, !f.redirect.text.trim().is_empty(), Action::SubmitRedirect)];
+            foot.extend(links("sign-in-links", vec![cancel()]));
             step(accounts, body, foot)
         }
         _ => {
             // What the page will ask for, or what went wrong.
-            let mut foot = Foot::default();
+            let mut foot = Vec::new();
             match problem(f, ready) {
-                Some(words) => foot.said = Some(sentence_row(k, "form-status", words, true)),
-                None if f.modify.is_some() => foot.said = Some(sentence_row(k, "modify-line", crate::words::MODIFY_ASKS, false)),
-                None if adding => foot.said = Some(sentence_row(k, "google-line", crate::words::provider_asks(provider), false)),
+                Some(words) => foot.push(sentence_row(k, "form-status", words, true)),
+                None if f.modify.is_some() => foot.push(sentence_row(k, "modify-line", crate::words::MODIFY_ASKS, false)),
+                None if adding => foot.push(sentence_row(k, "google-line", crate::words::provider_asks(provider), false)),
                 None => {}
             }
-            foot.primary = Some({
-                let b = primary_button::<S>(k, "sign-in", &crate::words::continue_with(provider), Some(crate::parts::mark::sign_in_mark(microsoft, 16.0)), ready, Action::SignIn);
+            foot.push(row().w_full().px(24.0).pb(6.0).child({
+                let b = primary_button::<S>(k, "sign-in", &crate::words::continue_with(provider), Some(crate::parts::mark::sign_in_mark(microsoft, 20.0)), ready, Action::SignIn);
                 // The step's one thing to do has the keys when it appears, and Return presses it:
                 // the address, Return, Return is the way through (6R1).
                 if ready { b.autofocus() } else { b }
-            });
-            foot.links.extend(ways::<S>(k, accounts, fixes::<S>(k, accounts)));
+            }));
+            foot.extend(ways::<S>(k, accounts, fixes::<S>(k, accounts)));
             step(accounts, body, foot)
         }
     }

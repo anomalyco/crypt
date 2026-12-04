@@ -88,35 +88,6 @@ impl Worker {
         self.return_snoozed(&z, false)?;
         Ok(Answer::Configured)
     }
-    /// Undoing the move a `Snooze` made ends that conversation's waiting reminder (Gmail labels
-    /// and IMAP moves alike). Undoing any other action on a snoozed conversation, or an undo that
-    /// conflicted with a later change, leaves the reminder alone.
-    pub(super) fn snooze_undone(&mut self, jobs: &[inbox_store::outbox::Job], inv: Option<i64>) {
-        let Some(a) = jobs.first().map(|j| j.a.as_str()) else {
-            return;
-        };
-        let inv_jobs = inv.and_then(|o| crate::log::ok_or_note("store: receipt failed", self.store.receipt(o)));
-        let threads: BTreeSet<&str> = jobs.iter().map(|j| j.thread.as_str()).collect();
-        for thread in threads {
-            let Some(z) = crate::log::ok_or_note("store: snooze_of failed", self.store.snooze_of(a, thread)).flatten() else {
-                continue;
-            };
-            let box_label = format!("box:{}", z.label);
-            let reversed = jobs.iter().any(|j| {
-                j.thread == thread
-                    && !matches!(j.state.as_str(), "satisfied" | "canceled" | "gone" | "conflict" | "rejected")
-                    && j.patches.iter().any(|(f, before, desired)| *f == box_label && !*before && *desired)
-                    && j.patches.iter().any(|(f, before, desired)| f.starts_with("box:") && *f != box_label && *before && !*desired)
-                    && (j.state == "queued"
-                        || inv_jobs.as_ref().is_some_and(|list| {
-                            list.iter().any(|k| k.inverse == Some(j.id) && !matches!(k.state.as_str(), "conflict" | "gone"))
-                        }))
-            });
-            if reversed {
-                crate::log::ok_or_note("store: snooze_cancel failed", self.store.snooze_cancel(a, thread));
-            }
-        }
-    }
     /// Back to the inbox: the label off, Inbox on, unread (when its time came), at the top.
     fn return_snoozed(&mut self, z: &inbox_store::later::Snooze, unread: bool) -> Result<()> {
         let now = submission::now();

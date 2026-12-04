@@ -4,7 +4,7 @@ use crate::Result;
 
 pub fn own() -> Result<PathBuf> {
     if inbox_engine::LAB || cfg!(target_os = "macos") && !inbox_engine::signed_release_helper() {
-        return Err("only a released crypt can use your profile by default; pass --profile PATH".into());
+        return Err("only a released inboxctl can use your profile by default; pass --profile PATH".into());
     }
     if ["INBOX_PROFILE", "RUNE_DIRS_ROOT"].iter().any(|k| std::env::var_os(k).is_some()) {
         return Err("an isolated profile requires --profile PATH".into());
