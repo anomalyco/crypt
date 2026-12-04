@@ -153,7 +153,7 @@ pub fn of_row(t: &Summary) -> Option<SignIn> {
 
 /// The engine's ask for the page: the inboxes' newest, every split.
 pub(crate) fn query() -> ViewQuery {
-    ViewQuery { route: Route { scope: MailScope::Inboxes, all: true, ..Route::default() }, limit: PAGE, ..ViewQuery::new(PresetId::Column) }
+    ViewQuery { route: Route { scope: MailScope::Inboxes, all: true, ..Route::default() }, limit: PAGE, passive: true, ..ViewQuery::new(PresetId::Column) }
 }
 
 /// "expires in 14 min", or how long ago it came when it states no expiry.
@@ -267,9 +267,16 @@ impl Mail {
         self.signins.busy = false;
         // A failed read keeps the last page; the next revision asks again.
         if let Ok(Answer::View(v)) = result {
+            let before = self.signins();
             self.signins.page = v.rows.into_iter().filter_map(|r| if let Row::Thread(t) = r { Some(t) } else { None }).collect();
-            self.signins.rev += 1;
-            self.revs.list += 1;
+            *self.signins.found.borrow_mut() = None;
+            let after = self.signins();
+            let same = before.len() == after.len()
+                && before.iter().zip(after.iter()).all(|(a, b)| a.key == b.key && a.date_ms == b.date_ms && a.sign == b.sign);
+            if !same {
+                self.signins.rev += 1;
+                self.revs.list += 1;
+            }
         }
     }
 

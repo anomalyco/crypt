@@ -48,11 +48,12 @@ pub fn line(k: &Kit, m: &ReaderMessage) -> Option<El> {
         row()
             .key("impostor")
             .w_full()
+            .mt(-6.0)
             .gap(6.0)
             .items_start()
             .role("note")
             .label(said.clone())
-            .child(row().h(ty::UI.line_height).center_y().child(icon(&ALERT, 13.0).color(i.danger).a11y_hidden()))
-            .child(text(said).font(ty::UI).color(i.text).wrap().shrink().a11y_hidden()),
+            .child(row().h(ty::META.line_height).center_y().child(icon(&ALERT, 13.0).color(k.c.danger.fg).a11y_hidden()))
+            .child(text(said).font(ty::META).color(i.text).wrap().shrink().a11y_hidden()),
     )
 }

@@ -813,8 +813,9 @@ pub fn looks_like_address(a: &str) -> bool {
 }
 
 /// Why what was typed can't be one address, in the words the field says under it; None when it
-/// can be. Require exactly one "@", a name before it with no spaces, and a domain of two or
-/// more names joined by dots, each of
+/// can be. Exactly one "@" (two addresses run together, "a@gmail.comb@northstar-lab.example",
+/// passed before and the lookup ran on the last domain: fresh-install recording, 2026-12-02), a
+/// name before it with no spaces, and a domain of two or more names joined by dots, each of
 /// letters, digits and hyphens, not starting or ending with a hyphen.
 pub fn address_problem(a: &str) -> Option<&'static str> {
     let a = a.trim();

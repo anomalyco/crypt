@@ -165,8 +165,8 @@ fn words(m: &Morning, clock: &inbox_core::LocalClock) -> (String, Vec<(Range<usi
     (t, links)
 }
 
-/// The tab's page under the band: the brief, then the list. Everything in it lands at once (the
-/// brief and the selection line take each other's place in a frame), but for a Done that takes
+/// The tab's page under the band: the brief, then the list. Everything in it lands at once, but
+/// for a Done that takes
 /// the brief's last name: then the brief fades in place as the row slides out, and its room is held
 /// and closes with the row's, so nothing above the row goes before it and the list doesn't jump
 /// (acceptance N5). The list keeps its own motion.
@@ -194,21 +194,19 @@ fn hide(s: &mut App, tx: &mut Tx) {
     tx.focus(crate::parts::list::KEY, false);
 }
 
-/// The brief, while it's the morning and it has something to say.
+/// The brief, while it's the morning and it has something to say. It stays while picking: the
+/// picks' bar is the dock's, at the window's foot, and the brief going would move the list under
+/// the rows being picked.
 pub fn block(s: &App, k: &Kit) -> Option<El> {
     let mail = &s.mail;
-    if mail.picking() {
-        return None;
-    }
     let m = mail.morning()?;
     let i = theme::ink(k.dark);
     let (said, links) = words(&m, mail.clock());
-    // Its parts that open something are words in the link colour (the lines over the list's).
-    let spans: Vec<Span> = links.iter().map(|(r, _)| Span::new(r.start, r.end).color(i.link)).collect();
+    let spans: Vec<Span> = links.iter().map(|(r, _)| Span::new(r.start, r.end).color(i.text)).collect();
     // One line at every width, on every split: the first row stays where it is as tabs change.
     let mut t = rich(said.clone(), spans).key("brief-words").font(ty::UI).color(i.muted).truncate().w_full().grow(1.0).shrink().min_w(0.0).label(said);
     for (r, id) in &links {
-        t = t.link(Link::new(r.clone(), id.clone()).hover(LinkPaint::new().underline(i.link)));
+        t = t.link(Link::new(r.clone(), id.clone()).hover(LinkPaint::new().underline(i.text)));
     }
     let keys: Vec<(String, inbox_api::Key)> = m.overnight.iter().chain(&m.today).chain(&m.back).chain(&m.waiting).map(|n| (n.key.row_key(), n.key.clone())).collect();
     t = t.on_link(move |s: &mut App, id: &str, tx: &mut Tx| {
@@ -226,13 +224,12 @@ pub fn block(s: &App, k: &Kit) -> Option<El> {
         .w(28.0)
         .h(28.0)
         .center()
-        .radius(28.0 / 2.0)
+        .radius(7.0)
         .focusable(true)
         .focus_ring(2.0, 1.0, i.accent)
-        .hover_group()
-        .hover_motion(theme::motion::FADE, theme::motion::FADE)
+        .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
         .cursor(rune::Cursor::Pointer)
-        .child(icon(&glyphs::CLOSE, 12.0).color(i.glyph).group_color(i.glyph_on).a11y_hidden())
+        .child(icon(&glyphs::CLOSE, 12.0).color(i.faint).group_color(i.muted).a11y_hidden())
         .on_press_tx(hide)
         // Its own keys (Return, Space) make it a Tab stop after the brief's words, as a link is,
         // without Full Keyboard Access.
@@ -244,11 +241,7 @@ pub fn block(s: &App, k: &Kit) -> Option<El> {
             }
             false
         });
-    // It and the selection line take each other's place in a frame (picking starts or ends):
-    // its fade ran its words through "1 selected" and the line's buttons.
     // A region of its own: F6 takes the keys to it from the list (its links, then Hide, by Tab),
     // and on to the next pane; the list keeps J and K.
-    // On the list's edges: its words from the rows' text edge, the close glyph's 12 pt ending on
-    // their last character's; 12/16.
-    Some(row().key("brief").role("region").label("Morning brief").w_full().pl(f::text_x()).pr(f::end() - (28.0 - 12.0) / 2.0).pt(2.0).pb(12.0).gap(12.0).items_start().child(t).child(k.interactive(close).mt(-6.0)).transition(rune::Transition::none()))
+    Some(row().key("brief").role("region").label("Morning brief").w_full().pl(f::text_x()).pr(f::end() - 6.0).pt(2.0).pb(12.0).gap(12.0).items_start().child(t).child(k.interactive(close).mt(-4.0)).transition(rune::Transition::none()))
 }

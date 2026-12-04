@@ -2,7 +2,7 @@
 //! the service's `POST /api/command` against the in-repo Gmail stand-in.
 //!
 //! A trial gets a throwaway profile and its own stand-in (scripts/gmail-fixture.ts): four
-//! conversations in alpha's inbox, a label, an account signed in with `crypt` for changes, and
+//! conversations in alpha's inbox, a label, an account signed in with `inboxctl` for changes, and
 //! `inbox --serve` on a test port. The model acts on a conversation only where docs/style.md
 //! offers the action, by where the conversation is (Inbox, Archived, Trash, Spam), and every step
 //! is one command and its observation: the six lists, Directory's two counts, and after Settle
@@ -944,7 +944,7 @@ impl MailHost {
             .stderr(File::create(self.path("sign-in.log"))?)
             .spawn()
             .map_err(|e| MbtError::new(format!("starting {}: {e}", programs.ctl)))?;
-        let lines = Lines::spawn(child.stdout.take().expect("crypt's stdout"));
+        let lines = Lines::spawn(child.stdout.take().expect("inboxctl's stdout"));
         let deadline = Instant::now() + START;
         let mut said = Vec::new();
         let url = loop {
@@ -952,7 +952,7 @@ impl MailHost {
             if left.is_zero() {
                 let _ = child.kill();
                 return Err(MbtError::new(format!(
-                    "crypt {} printed no sign-in URL: {}",
+                    "inboxctl {} printed no sign-in URL: {}",
                     args.join(" "),
                     said.join(" | ")
                 )));
@@ -965,7 +965,7 @@ impl MailHost {
                 None => {
                     if let Some(status) = child.try_wait()? {
                         return Err(MbtError::new(format!(
-                            "crypt {} exited ({status}): {} {}",
+                            "inboxctl {} exited ({status}): {} {}",
                             args.join(" "),
                             said.join(" | "),
                             self.log("sign-in.log")
@@ -979,7 +979,7 @@ impl MailHost {
             .header("location")
             .ok_or_else(|| MbtError::new(format!("the sign-in URL answered HTTP {} without a redirect", reply.status)))?
             .to_owned();
-        let stdin = child.stdin.as_mut().ok_or_else(|| MbtError::new("crypt's stdin is closed"))?;
+        let stdin = child.stdin.as_mut().ok_or_else(|| MbtError::new("inboxctl's stdin is closed"))?;
         stdin.write_all(format!("{location}\n").as_bytes())?;
         stdin.flush()?;
         let _ = child.stdin.take();
@@ -990,7 +990,7 @@ impl MailHost {
         let said = said.join(" ");
         if !said.contains("saved=true") {
             return Err(MbtError::new(format!(
-                "crypt {} didn't save the account: {} {}",
+                "inboxctl {} didn't save the account: {} {}",
                 args.join(" "),
                 said.trim(),
                 self.log("sign-in.log")
@@ -1009,7 +1009,7 @@ impl MailHost {
             .output()?;
         if !output.status.success() {
             return Err(MbtError::new(format!(
-                "crypt sync {} ({}) failed: {}",
+                "inboxctl sync {} ({}) failed: {}",
                 ACCOUNT,
                 output.status,
                 tail_of(&String::from_utf8_lossy(&output.stderr))

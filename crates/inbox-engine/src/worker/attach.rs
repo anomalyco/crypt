@@ -60,9 +60,6 @@ impl s::PartSink for FileSink {
 }
 /// Copy the cached file to where the host asked: beside the target, then renamed into place.
 fn save_copy(from: &Path, to: &Path, overwrite: bool) -> Result<()> {
-    if to.exists() && !overwrite {
-        return Err(refusal(s::FailureKind::InvalidRequest, "fileExists"));
-    }
     let parent = to.parent().filter(|p| p.is_dir()).ok_or_else(|| refusal(s::FailureKind::InvalidRequest, "noSuchFolder"))?;
     let tmp = parent.join(format!(".inbox-save-{}", uuid::Uuid::new_v4()));
     std::fs::copy(from, &tmp).map_err(|_| Fault::Storage)?;
@@ -71,6 +68,28 @@ fn save_copy(from: &Path, to: &Path, overwrite: bool) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         // Without it the file keeps the folder's own permissions: still readable by its owner.
         let _kept = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644));
+    }
+    if !overwrite {
+        // Publish the completed sibling only if the name is still free. A prior
+        // exists check followed by rename could replace another caller's export.
+        let linked = std::fs::hard_link(&tmp, to).or_else(|e| {
+            if !matches!(e.kind(), std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied) {
+                return Err(e);
+            }
+            // Volumes without hard links (e.g. FAT): reserve the final name
+            // exclusively before copying, and remove an incomplete export.
+            let mut input = std::fs::File::open(&tmp)?;
+            let mut output = std::fs::File::create_new(to)?;
+            let copy = std::io::copy(&mut input, &mut output).map(|_| ());
+            drop(output);
+            if copy.is_err() { let _gone = std::fs::remove_file(to); }
+            copy
+        });
+        let _gone = std::fs::remove_file(&tmp);
+        return linked.map_err(|e| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => refusal(s::FailureKind::InvalidRequest, "fileExists"),
+            _ => Fault::Storage,
+        });
     }
     // Windows replaces in place (MoveFileEx), retrying while a reader has the target open.
     #[cfg(windows)]

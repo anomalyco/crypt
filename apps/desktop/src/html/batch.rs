@@ -35,9 +35,9 @@ use inbox_html::{HtmlEngine, SurfaceMode};
 use super::{Look, options};
 use crate::mail::{Body, has_html};
 
-/// How much of the dark page shows through light paper in dark mode (`parts::thread`'s
-/// `PAPER_DIM`).
-const BAND_DIM: f32 = 0.08;
+/// How much of the dark page shows through light paper in dark mode: none, as the reader shows a
+/// message the dark-mode check sends to paper (Ryan, 2026-12-02: "just do it in light mode").
+const BAND_DIM: f32 = 0.0;
 
 /// Runs the batch when the arguments ask for it; returns the process's exit code.
 pub fn batch() -> Option<i32> {
@@ -91,9 +91,14 @@ fn run(args: &[String], out: &Path) -> Result<(), String> {
     let dump = args.iter().any(|a| a == "--dump-html");
     // What a screen reader gets of each message (light, the first width), one file each.
     let a11y = args.iter().any(|a| a == "--a11y");
-    // Candidates for dark mode, against what the reader does: `--dark-mode adapt|auto` and the
-    // band's dim with `--band-dim`.
-    let dark_mode = flag(args, "--dark-mode").map(|m| if m == "adapt" { inbox_html::DarkModePolicy::Adapt } else { inbox_html::DarkModePolicy::Auto });
+    // Candidates for dark mode, against what the reader does (`checked`: adapted, light paper when
+    // the dark-mode check fails it): `--dark-mode adapt|auto|checked` and the band's dim with
+    // `--band-dim`.
+    let dark_mode = flag(args, "--dark-mode").map(|m| match m {
+        "adapt" => inbox_html::DarkModePolicy::Adapt,
+        "checked" => inbox_html::DarkModePolicy::AdaptOrLight,
+        _ => inbox_html::DarkModePolicy::Auto,
+    });
     let band_dim: f32 = flag(args, "--band-dim").and_then(|s| s.parse().ok()).unwrap_or(BAND_DIM);
 
     std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
@@ -154,7 +159,7 @@ fn run(args: &[String], out: &Path) -> Result<(), String> {
     // the allocator's bytes in use before and after; `--hold SECONDS` keeps them all and waits, for
     // a heap tool to look at the process.
     if args.iter().any(|a| a == "--memory") {
-        let look = Look { dark: false, width: widths[0], scale, style: super::base_style(crate::theme::Look::default(), crate::theme::reading::BODY), whole: false, fold: false };
+        let look = Look { dark: false, width: widths[0], scale, style: super::base_style(crate::theme::Look::default(), crate::theme::reading::BODY), light: None, whole: false, fold: false };
         let hold: Option<u64> = flag(args, "--hold").and_then(|s| s.parse().ok());
         let settle = || std::thread::sleep(std::time::Duration::from_millis(20));
         let start = in_use();
@@ -203,7 +208,7 @@ fn run(args: &[String], out: &Path) -> Result<(), String> {
         // `--images`: download what the message would block, as Show does, before rendering it.
         // Loopback only, trusting INBOX_FIXTURE_CA alone (the fixture rules in html.rs).
         let fetched = if images {
-            let look = Look { dark: false, width: widths[0], scale, style: super::base_style(crate::theme::Look::default(), crate::theme::reading::BODY), whole: false, fold: false };
+            let look = Look { dark: false, width: widths[0], scale, style: super::base_style(crate::theme::Look::default(), crate::theme::reading::BODY), light: None, whole: false, fold: false };
             let (blocked, refused) = engine.prepare(&body.html, &body.inline, &options(&look, None)).map(|d| (d.blocked_remote_urls().to_vec(), d.picture_trackers().to_vec())).unwrap_or_default();
             let refused: std::collections::HashSet<String> = refused.into_iter().collect();
             let ca = inbox_engine::lab_var_os!("INBOX_FIXTURE_CA").map(PathBuf::from);
@@ -227,7 +232,9 @@ fn run(args: &[String], out: &Path) -> Result<(), String> {
                     type_.size = size;
                     type_ = type_.lh(line);
                 }
-                let look = Look { dark, width, scale, style: super::base_style(tlook, type_), whole: false, fold: false };
+                // In dark mode, light mode's style too, for what the dark-mode check sends to paper.
+                let light = dark.then(|| super::base_style(crate::theme::Look { dark: false, ..tlook }, type_));
+                let look = Look { dark, width, scale, style: super::base_style(tlook, type_), light, whole: false, fold: false };
                 let panel = render(&engine, body, &look, if full { 8000.0 } else { cap }, dark_mode, band_dim, fetched.clone());
                 if a11y && !dark && width == widths[0] {
                     let mut opts = options(&look, None);
@@ -269,6 +276,7 @@ fn run(args: &[String], out: &Path) -> Result<(), String> {
                     "prepare_ms": panel.timing.map(|t| t.0), "first_tile_ms": panel.timing.map(|t| t.1),
                     "layout_ms": panel.layout_ms,
                     "ground": panel.ground.map(hex), "edge": panel.edge().map(|(c, _)| hex(c)), "edge_share": panel.edge().map(|(_, s)| s),
+                    "dark": panel.dark.as_ref().map(dark_facts),
                 }));
                 if full && panel.px_w > 0 {
                     let p = out.join("full").join(format!("{n:04}-{theme}-{width}.png"));
@@ -395,7 +403,7 @@ fn collect(profile: &Path) -> Result<Vec<Item>, String> {
                 if has_html(m) {
                     // As the reader reads it: the quoted history its text marks is cut off.
                     let text = m.header.text.as_deref();
-                    let body = match ask(&mut engine, Command::RichBody { key: key.clone(), message: message.clone() }) {
+                    let body = match ask(&mut engine, Command::RichBody { key: key.clone(), message: message.clone(), passive: false }) {
                         Ok(Answer::RichBody(Some(b))) => {
                             let inline = b.inline_images.into_iter().map(|i| inbox_html::InlinePart { content_id: i.content_id, mime: i.mime, bytes: i.bytes }).collect();
                             Some(Arc::new(Body::read(b.html.into_bytes(), Arc::new(inline), text)))
@@ -482,6 +490,8 @@ struct Panel {
     layout_ms: f64,
     /// `PreparedHtml::ground`: the colour the message paints to its edges, when not the page's.
     ground: Option<[u8; 3]>,
+    /// The dark-mode check's verdict (`PreparedHtml::dark_verdict`).
+    dark: Option<inbox_html::DarkVerdict>,
     page: [u8; 4],
     px_w: u32,
     px_h: u32,
@@ -541,6 +551,7 @@ fn render(engine: &HtmlEngine, body: &Body, look: &Look, cap: f32, dark_mode: Op
         timing: None,
         layout_ms: 0.0,
         ground: None,
+        dark: None,
         page,
         px_w: 0,
         px_h: 0,
@@ -572,6 +583,7 @@ fn render(engine: &HtmlEngine, body: &Body, look: &Look, cap: f32, dark_mode: Op
     panel.timing = Some((ms, doc.stats().first_tile_paint_ms));
     panel.layout_ms = doc.stats().layout_ms();
     panel.ground = doc.ground();
+    panel.dark = doc.dark_verdict().cloned();
     let band = doc.surface_mode() == SurfaceMode::LightPaperCard;
     panel.surface = if band { "band" } else { "page" };
     let verdict = doc.fallback_verdict();
@@ -628,6 +640,18 @@ fn render(engine: &HtmlEngine, body: &Body, look: &Look, cap: f32, dark_mode: Op
     panel.px_h = h;
     panel.rgba = rgba;
     panel
+}
+
+/// The dark-mode verdict, its reasons and what it measured, for `metrics.jsonl`.
+fn dark_facts(v: &inbox_html::DarkVerdict) -> serde_json::Value {
+    let m = &v.measures;
+    let r2 = |x: f32| (x * 100.0).round() / 100.0;
+    serde_json::json!({
+        "light": v.light, "sender_dark": v.sender_dark, "why": v.to_string(), "ms": v.ms,
+        "runs": m.runs, "chars": m.chars, "light_share": r2(m.light_share), "light_largest": m.light_largest.round(),
+        "misses": m.misses.iter().map(|x| serde_json::json!([r2(x.ratio), r2(x.sent), x.chars, x.large, x.over_image])).collect::<Vec<_>>(),
+        "inks": m.inks.iter().map(|x| serde_json::json!([x.rect[2].round(), x.rect[3].round(), x.plated, x.crowded])).collect::<Vec<_>>(),
+    })
 }
 
 fn hex(c: [u8; 3]) -> String {

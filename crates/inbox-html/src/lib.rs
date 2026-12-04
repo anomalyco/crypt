@@ -16,6 +16,7 @@ mod find;
 mod fonts;
 mod ground;
 mod guard;
+mod health;
 mod plain;
 mod sanitize;
 mod net;
@@ -40,6 +41,7 @@ use web_time::Instant;
 pub use a11y::{A11yNode, A11yRole};
 pub use detect::{FallbackReason, FallbackVerdict};
 pub use fonts::BaseStyle;
+pub use health::{ContrastMiss, DarkInk, DarkMeasures, DarkProblem, DarkVerdict};
 pub use code::{set_code_rule, set_code_runs};
 pub use guard::{LinkCheck, LinkOpen, READER_SCHEME, check_link, reader_link, set_reader_link_prefix, display_text, fetch_allowed, link_opens, refused_address, registrable_domain, test_picture_host};
 #[cfg(target_arch = "wasm32")]
@@ -76,6 +78,13 @@ pub enum DarkModePolicy {
     /// down into the page's range, text that doesn't read is moved in lightness until it does;
     /// see `dark.rs`). No light paper.
     Adapt,
+    /// Designed mail (styled, and laid out at a fixed design width) with no dark design of its own
+    /// is prepared exactly as light mode shows it, in `PrepareOptions::light_style`, on light
+    /// paper (`SurfaceMode::LightPaperCard`). Mail with its own dark design keeps it, and prose is
+    /// adapted (`Adapt`); both are then checked (`health.rs`), and one that doesn't read well on
+    /// the dark page (words under AA, light blocks left, dark pictures no plate backs, words over
+    /// pictures) goes to light paper too. The verdict and its reasons: `PreparedHtml::dark_verdict`.
+    AdaptOrLight,
 }
 
 /// Surface framing hint for the UI layer.
@@ -101,10 +110,6 @@ pub struct Verdict {
 /// The app's rule for one picture (`mail/trackers.rs`), asked by the pass.
 pub type PictureVerdict = dyn Fn(&str, &str, &str, &str) -> Verdict + Send + Sync;
 
-/// Known intrinsic `(width, height)` pixel dimensions for a remote image URL (from the host's
-/// cache), used to reserve exact aspect-ratio space on first layout before image bytes arrive.
-pub type ImageDims = dyn Fn(&str) -> Option<(u32, u32)> + Send + Sync;
-
 /// Input options for preparing one HTML message.
 #[derive(Clone)]
 pub struct PrepareOptions {
@@ -121,9 +126,13 @@ pub struct PrepareOptions {
     /// Remote network resource policy (defaults to RemoteContentPolicy::Blocked).
     pub remote_content: RemoteContentPolicy,
     /// True while remote images are still downloading progressively: images not yet in the
-    /// fetcher keep their reserved placeholder box (no layout jump) rather than degrading to
-    /// broken-image alt text.
+    /// fetcher keep their exact `<img>` element with a quiet placeholder SVG sized from
+    /// attributes, CSS, and cached intrinsic dimensions (zero layout shift) rather than degrading
+    /// to broken-image alt text.
     pub images_pending: bool,
+    /// Known intrinsic `(width, height)` dimensions (keyed by canonical parsed URL) from the
+    /// shared image cache, used to reserve exact image boxes even when HTML omits dimensions.
+    pub image_dimensions: Option<Arc<HashMap<String, (u32, u32)>>>,
     /// The app's verdict on each of the mail's pictures (`mail/trackers.rs`): one it names a
     /// tracker is never handed to the downloader, the mail's images shown or not. None keeps the
     /// pass's own rule, a picture 2 px small or hidden outright.
@@ -159,9 +168,13 @@ pub struct PrepareOptions {
     /// time to first show it waits on them. None paints `PRE_TILES` (a tall window's first
     /// screen).
     pub first_screen_pt: Option<f32>,
-    /// Optional host-supplied lookup of cached intrinsic `(width, height)` pixel dimensions for
-    /// remote image URLs, used alongside the worker's own cache to reserve exact aspect-ratio boxes.
-    pub known_image_dims: Option<Arc<ImageDims>>,
+    /// The light appearance's style: what a message `DarkModePolicy::AdaptOrLight` sends to light
+    /// paper is set in, as light mode sets it. None: no check, the message is adapted.
+    pub light_style: Option<BaseStyle>,
+    /// The verdict this message had before (`DarkVerdict::light`), kept so a later preparation
+    /// of it (pictures arriving, its quoted history opened) is on the same surface without
+    /// checking again: no switch from dark to paper under the reader. None checks.
+    pub keep_light: Option<bool>,
 }
 
 impl Default for PrepareOptions {
@@ -174,6 +187,7 @@ impl Default for PrepareOptions {
             base_style: BaseStyle::light(),
             remote_content: RemoteContentPolicy::Blocked,
             images_pending: false,
+            image_dimensions: None,
             picture_verdict: None,
             max_html_bytes: DEFAULT_MAX_HTML_BYTES,
             follow_theme_ink: false,
@@ -182,7 +196,8 @@ impl Default for PrepareOptions {
             narrow_floor: None,
             design_room: None,
             first_screen_pt: None,
-            known_image_dims: None,
+            light_style: None,
+            keep_light: None,
         }
     }
 }
@@ -201,7 +216,7 @@ pub struct Trackers {
 /// The trackers in a message's HTML, read by the same pass that builds Show's list (the app's
 /// verdict asked of every picture's decoded attributes, no document made).
 pub fn trackers(html: &str, verdict: &PictureVerdict) -> Trackers {
-    let pre = preprocess::preprocess_for_blitz(html, &|_| true, false, Some(verdict), false, &|_| None);
+    let pre = preprocess::preprocess_for_blitz(html, &|_| true, false, false, None, Some(verdict), false);
     Trackers { pictures: pre.tracker_urls, services: pre.tracker_services, links: pre.link_hrefs }
 }
 
@@ -349,6 +364,8 @@ struct Adapt {
 }
 
 struct PreparedMeta {
+    /// The dark-mode check's verdict (`PreparedHtml::dark_verdict`).
+    dark_verdict: Option<DarkVerdict>,
     /// `footprint_of` the document as prepared.
     footprint: (usize, usize, usize),
     /// `chrome_lookalike` as prepared: asked of the worker later, the answer waited behind
@@ -364,10 +381,6 @@ struct PreparedMeta {
     blocked_remote_urls: Vec<String>,
     /// What Show downloads (`PreparedHtml::picture_urls`).
     picture_urls: Vec<String>,
-    /// Visible pending remote image URLs laid out inside the first screenful (`y < first_screen_pt`).
-    viewport_pending_urls: Vec<String>,
-    /// True if any pending remote image inside the first screenful lacks known intrinsic/declared height.
-    viewport_unsized_pending: bool,
     /// The pictures the pass found to be trackers, by key (`PreparedHtml::picture_trackers`).
     picture_trackers: Vec<String>,
     /// The services that serve them (`PreparedHtml::tracker_services`).
@@ -413,7 +426,7 @@ enum WorkerCmd {
     Prepare {
         html: Vec<u8>,
         inline_parts: Vec<InlinePart>,
-        options: PrepareOptions,
+        options: Box<PrepareOptions>,
         reply: mpsc::Sender<Result<PreparedMeta, PrepareError>>,
     },
     PaintTile {
@@ -512,21 +525,29 @@ struct WorkerState {
 
 impl WorkerState {
     fn new(font_ctx: FontContext) -> Self {
+        Self::with_cache(font_ctx, Arc::new(std::sync::Mutex::new(net::ImageCache::new())))
+    }
+
+    fn with_cache(font_ctx: FontContext, image_cache: Arc<std::sync::Mutex<net::ImageCache>>) -> Self {
         Self {
             font_ctx,
             ua_cache: HashMap::new(),
             docs: HashMap::new(),
             next_id: AtomicU64::new(1),
-            image_cache: Arc::new(std::sync::Mutex::new(net::ImageCache::new())),
+            image_cache,
         }
     }
 
-    fn ua_stylesheets(&mut self, base: &BaseStyle, light_surface: bool, unstyled: bool) -> Vec<UserAgentStylesheet> {
-        let key = base.ua_cache_key(light_surface, unstyled);
+    fn shared_image_cache(&self) -> Arc<std::sync::Mutex<net::ImageCache>> {
+        Arc::clone(&self.image_cache)
+    }
+
+    fn ua_stylesheets(&mut self, base: &BaseStyle, light_surface: bool) -> Vec<UserAgentStylesheet> {
+        let key = base.ua_cache_key(light_surface);
         let custom = self
             .ua_cache
             .entry(key)
-            .or_insert_with(|| base.build_ua_sheet(light_surface, unstyled))
+            .or_insert_with(|| base.build_ua_sheet(light_surface))
             .clone();
         vec![UserAgentStylesheet::default_sheet(), custom]
     }
@@ -539,7 +560,7 @@ impl WorkerState {
                 options,
                 reply,
             } => {
-                let res = self.prepare_doc(&html, &inline_parts, &options);
+                let res = self.prepare_checked(&html, &inline_parts, &options);
                 let _ = reply.send(res).ok();
             }
             WorkerCmd::PaintTile {
@@ -723,7 +744,7 @@ impl WorkerState {
                     let z = f64::from(stored.zoom);
                     base.tree()
                         .iter()
-                        .filter(|(_, n)| n.element_data().is_some_and(|e| e.attr(markup5ever::LocalName::from("data-inbox-blocked-img")).is_some()))
+                        .filter(|(_, n)| n.element_data().is_some_and(|e| e.attr(markup5ever::LocalName::from("data-inbox-blocked-img")).is_some() || e.attr(markup5ever::LocalName::from("data-inbox-pending-img")).is_some()))
                         // Only what's drawn: one hidden or taken out of the page keeps the
                         // rectangle of an earlier layout.
                         .filter(|&(id, _)| {
@@ -753,37 +774,79 @@ impl WorkerState {
         }
     }
 
-    fn prepare_doc(
+    /// One message, dark or light as `options` say; with `DarkModePolicy::AdaptOrLight` in dark
+    /// mode, checked (`health.rs`) and prepared again as light mode shows it, on paper, when
+    /// it fails. The verdict goes with the document either way.
+    fn prepare_checked(
         &mut self,
         html: &[u8],
         inline_parts: &[InlinePart],
         options: &PrepareOptions,
     ) -> Result<PreparedMeta, PrepareError> {
+        let light = match &options.light_style {
+            Some(style) if options.dark && options.dark_mode == DarkModePolicy::AdaptOrLight => style,
+            _ => return self.prepare_doc(html, inline_parts, options, Pass::Plain).and_then(Prepared::meta),
+        };
+        // Exactly as light mode prepares it: the light style, no dark pass, on paper.
+        let mut light_options = options.clone();
+        light_options.dark = false;
+        light_options.base_style = light.clone();
+        // What its source says is a light design at a fixed width is prepared on paper first: kept
+        // when it lays out as a design, the common case, in one preparation. A reply whose
+        // signature paints a button names no such width and goes straight to the dark pass, which
+        // sends a design it finds there to paper too (the hint only saves work).
+        let mut paper = None;
+        if options.keep_light.is_none() {
+            let source = Source::read(html, options);
+            if source.appearance == EmailAppearance::LightDesigned && !source.sender_dark && fixed_width_hint(&source.html) {
+                let mut meta = self.prepare_doc(html, inline_parts, &light_options, Pass::Paper).and_then(Prepared::meta)?;
+                if meta.design_width_pt.is_some_and(|d| d >= MIN_DESIGN) {
+                    meta.dark_verdict = Some(health::designed());
+                    return Ok(meta);
+                }
+                paper = Some(meta);
+            }
+        }
+        let verdict = match options.keep_light {
+            // Decided before: no check, the same surface.
+            Some(false) => return self.prepare_doc(html, inline_parts, options, Pass::Plain).and_then(Prepared::meta),
+            Some(true) => None,
+            None => match self.prepare_doc(html, inline_parts, options, Pass::Check) {
+                Ok(Prepared::Light(verdict)) => Some(verdict),
+                // Shown dark (or not at all): the paper tried first isn't kept.
+                other => {
+                    if let Some(p) = paper {
+                        self.docs.remove(&p.doc_id);
+                    }
+                    return other.and_then(Prepared::meta);
+                }
+            },
+        };
+        let mut meta = match paper {
+            Some(meta) => meta,
+            None => self.prepare_doc(html, inline_parts, &light_options, Pass::Paper).and_then(Prepared::meta)?,
+        };
+        meta.dark_verdict = verdict;
+        Ok(meta)
+    }
+
+    fn prepare_doc(
+        &mut self,
+        html: &[u8],
+        inline_parts: &[InlinePart],
+        options: &PrepareOptions,
+        pass: Pass,
+    ) -> Result<Prepared, PrepareError> {
+        let paper = pass == Pass::Paper;
+        let mut dark_verdict = None;
         let block_remote = matches!(options.remote_content, RemoteContentPolicy::Blocked);
         let mut width_pt = options.width_pt.max(120.0);
         let scale = options.scale.clamp(0.5, 4.0);
-        let html_lossy = String::from_utf8_lossy(html);
-        // Whether the mail only inks its text and whether it is light-designed are decided on what
-        // the sender actually sent, before dropping white backgrounds to blend onto the card/paper.
-        let ink_only = preprocess::ink_only(&html_lossy);
-        let mut appearance = preprocess::classify_appearance(&html_lossy);
-        let white_dropped = options.white_as_page && preprocess::white_only(&html_lossy);
-        let html_lossy = if white_dropped {
-            std::borrow::Cow::Owned(preprocess::without_backgrounds(&html_lossy))
-        } else {
-            html_lossy
-        };
-        let (sender_dark, outlook_dark) = preprocess::sender_dark(&html_lossy);
-        let force_ink = options.follow_theme_ink
-            && matches!(appearance, EmailAppearance::Unstyled | EmailAppearance::LightDesigned)
-            && ink_only;
-        if force_ink {
-            appearance = EmailAppearance::Unstyled;
-        }
+        let Source { html: html_lossy, white_dropped, appearance, force_ink, sender_dark, outlook_dark } = Source::read(html, options);
         let (scheme, surface_mode, backdrop_rgba) =
-            resolve_surface(options.dark, options.dark_mode, appearance, &options.base_style);
+            resolve_surface(options.dark, options.dark_mode, appearance, &options.base_style, paper);
         let light_surface = matches!(scheme, ColorScheme::Light);
-        let ua_sheets = self.ua_stylesheets(&options.base_style, light_surface, appearance == EmailAppearance::Unstyled);
+        let ua_sheets = self.ua_stylesheets(&options.base_style, light_surface);
         let font_ctx = self.font_ctx.clone();
         // Quantized display-size ceiling for decoded raster images (2x Retina crispness at reader
         // column width without holding 2400-4096 px buffers in RAM or re-scaling per tile paint).
@@ -817,23 +880,21 @@ impl WorkerState {
                 RemoteContentPolicy::Allowed(f) => !f.has(&parsed(url)),
             };
             let degrade_missing = !block_remote && !options.images_pending;
-            let known_size = |url: &str| -> Option<(u32, u32)> {
-                let norm_u = parsed(url);
-                if let Some(lookup) = &options.known_image_dims
-                    && let Some(d) = lookup(url).or_else(|| lookup(&norm_u))
-                {
-                    return Some(d);
-                }
-                image_cache.lock().ok().and_then(|c| c.get_dims(url).or_else(|| c.get_dims(&norm_u)))
-            };
-            let mut pre = preprocess::preprocess_for_blitz(&html_lossy, &keep_out, degrade_missing, options.picture_verdict.as_deref(), !light_surface, &known_size);
+            let mut pre = preprocess::preprocess_for_blitz(
+                &html_lossy,
+                &keep_out,
+                degrade_missing,
+                options.images_pending,
+                options.image_dimensions.as_deref(),
+                options.picture_verdict.as_deref(),
+                !light_surface,
+            );
             if force_ink {
                 pre.html = preprocess::with_theme_ink(&pre.html, options.base_style.text_color, options.base_style.link_color);
             }
             let simple = options.align_simple && appearance == EmailAppearance::Unstyled;
             if simple {
-                let gap_em = (options.base_style.paragraph_gap_pt.clamp(8.0, 32.0) / options.base_style.font_size_pt.clamp(10.0, 32.0)).clamp(0.5, 2.0);
-                pre.html = preprocess::collapse_gaps(&pre.html, gap_em);
+                pre.html = preprocess::collapse_gaps(&pre.html, options.base_style.line_height.clamp(1.1, 2.4) * 0.5);
             }
             let t_parse0 = Instant::now();
             stage("preprocess");
@@ -931,7 +992,7 @@ impl WorkerState {
                 outlook_marks_off(&mut doc);
                 restyle(&mut doc);
             }
-            let adapt = (options.dark && options.dark_mode == DarkModePolicy::Adapt).then_some(Adapt {
+            let adapt = (options.dark && matches!(options.dark_mode, DarkModePolicy::Adapt | DarkModePolicy::AdaptOrLight)).then_some(Adapt {
                 page: options.base_style.page_bg,
                 ink: options.base_style.text_color,
                 images_blocked: block_remote,
@@ -950,12 +1011,13 @@ impl WorkerState {
             // until a restyle, and the words in them would go unjudged.
             // The page under the message, when the sender's ink and grounds are drawn as written:
             // where the reader adapts them (dark mode), no ink is judged against its ground.
-            let [pr, pg, pb, _] = backdrop_rgba;
+            let [pr, pg, pb, _] = options.base_style.page_bg;
             let page = adapt.is_none().then_some([pr, pg, pb]);
             let unseen = sanitize::unseen_and_fixed(&mut doc, page);
             if unseen
                 + degrade_broken_images(&mut doc)
                 + hide_zero_height_images(&mut doc)
+                + hide_unsized_pending_images(&mut doc)
                 + stretch_single_column_cells(&mut doc)
                 + center_aligned_blocks(&mut doc)
                 + center_spacer_tables(&mut doc)
@@ -984,6 +1046,14 @@ impl WorkerState {
             // notification's max-width column): it gets the reader's text column.
             let found = if appearance == EmailAppearance::Unstyled { None } else { design_width(&mut doc, scale, scheme) };
             let design = found.as_ref().map(|(w, _)| *w);
+            // A design (a fixed layout width) with no dark design of its own is shown as designed,
+            // on light paper, not recoloured: a recoloured template read washed out (Ryan,
+            // 2026-12-03: FedEx's purple band over greyed text). One with dark rules of its own
+            // keeps them, and one dark in its own colours keeps those.
+            if pass == Pass::Check && design.is_some_and(|d| d >= MIN_DESIGN) && !sender_dark && !dark::own_dark(&doc) {
+                dark_verdict = Some(health::designed());
+                return Err(());
+            }
             // The probes left it at their width: back at the width it's laid out at, the design's
             // own when the host gave its room.
             if appearance != EmailAppearance::Unstyled {
@@ -998,12 +1068,7 @@ impl WorkerState {
             // design sits on the reader's page (both before the dark pass, which then sees the
             // page behind them).
             let boxes = found.as_ref().map_or(&[][..], |(_, b)| b.as_slice());
-            let reader_ink = if surface_mode == SurfaceMode::LightPaperCard && options.dark {
-                [0x00, 0x00, 0x00, 230]
-            } else {
-                options.base_style.text_color
-            };
-            let reader = (backdrop_rgba, reader_ink);
+            let reader = (options.base_style.page_bg, options.base_style.text_color);
             let grounds = ground::drop_grounds(&mut doc, boxes, options.white_as_page, true, reader);
             let mut grounds_left = 0;
             if grounds.changed() {
@@ -1031,6 +1096,9 @@ impl WorkerState {
             }
             stage("collapse");
             let cleared = Cleared { page_grounds: grounds.around, white_boxes: grounds.white, collapsed_boxes: collapsed, grounds_left };
+            // The dark-mode check: how the words read as the sender painted them, on the page they
+            // painted for, before the dark pass recolours them.
+            let sent = (pass == Pass::Check).then(|| health::sent(&doc, if sender_dark_wins { options.base_style.page_bg } else { [255, 255, 255, 255] }));
             let (zoom, overflow_pt) = lay_out(&mut doc, width_pt, scale, scheme, simple, adapt, options.narrow_floor);
             doc.as_mut().handle_messages();
             stage("lay_out");
@@ -1070,6 +1138,23 @@ impl WorkerState {
             }
             if sanitize::above_the_page(&mut doc) > 0 {
                 rebuild(&mut doc);
+            }
+            // The dark-mode check, on the document as it will be painted, before anything is: a
+            // message that fails is prepared again on light paper and never shows dark.
+            if let Some(sent) = &sent {
+                let t = Instant::now();
+                let area = [width_pt / zoom.max(0.01), measure_content_height(&doc)];
+                let mut verdict = health::judge(health::measure(&doc, sent, options.base_style.page_bg, area, design.is_some()), sender_dark_wins);
+                verdict.ms = ms_since(t, Instant::now());
+                // INBOX_HTML_DEBUG_DARK: the verdict and its reasons (a debugging aid).
+                if std::env::var_os("INBOX_HTML_DEBUG_DARK").is_some() {
+                    eprintln!("dark: verdict {verdict} ({:.2} ms)", verdict.ms);
+                }
+                let light = verdict.light;
+                dark_verdict = Some(verdict);
+                if light {
+                    return Err(());
+                }
             }
             // INBOX_HTML_DUMP_DOC=FILE: the document as prepared (after every pass), for looking at
             // what a pass did. A debugging aid; the file holds the mail's content.
@@ -1153,65 +1238,6 @@ impl WorkerState {
                 let mut seen = HashSet::new();
                 blocked.iter().map(|u| norm(u)).filter(|u| promised.contains(u) && !inbox_domain::url_key(u).is_some_and(|k| trackers.contains(&k)) && guard::fetch_allowed(u) && seen.insert(u.clone())).collect()
             };
-            // Pending non-tracker remote images positioned inside the first screenful: prioritized
-            // first during download and used to gate the brief (<= 150 ms) initial reveal hold.
-            let (viewport_pending_urls, viewport_unsized_pending) = {
-                let screen_pt = options.first_screen_pt.unwrap_or(900.0);
-                let mut vp_urls = Vec::new();
-                let mut vp_unsized = false;
-                let mut seen_vp = HashSet::new();
-                if !pre.pending_imgs.is_empty() {
-                    let base: &blitz_dom::BaseDocument = stored.doc.as_ref();
-                    let zoom = stored.zoom;
-                    for (id, node) in base.tree().iter() {
-                        let Some(idx) = node
-                            .element_data()
-                            .and_then(|e| e.attr(markup5ever::LocalName::from("data-inbox-pending-idx")))
-                            .and_then(|s| s.parse::<usize>().ok())
-                        else {
-                            continue;
-                        };
-                        let Some((raw_url, no_size)) = pre.pending_imgs.get(idx) else { continue };
-                        let mut probe = Some(id);
-                        let mut hidden_ancestor = false;
-                        let mut y_css = None;
-                        while let Some(a) = probe {
-                            let Some(an) = base.get_node(a) else { break };
-                            if an.is_element() {
-                                let disp_none = an.primary_styles().is_none() || base.resolved_style_value(a, "display") == "none";
-                                if disp_none {
-                                    if a != id {
-                                        hidden_ancestor = true;
-                                        break;
-                                    }
-                                } else if y_css.is_none()
-                                    && let Some(r) = base.get_client_bounding_rect(a)
-                                    && (r.width > 0.0 || r.height > 0.0 || a != id)
-                                {
-                                    y_css = Some(r.y as f32);
-                                }
-                            }
-                            probe = an.parent;
-                        }
-                        if hidden_ancestor {
-                            continue;
-                        }
-                        let y_pt = y_css.unwrap_or(0.0) * zoom;
-                        if y_pt < screen_pt {
-                            let u = norm(raw_url);
-                            if promised.contains(&u) && !inbox_domain::url_key(&u).is_some_and(|k| trackers.contains(&k)) {
-                                if *no_size {
-                                    vp_unsized = true;
-                                }
-                                if seen_vp.insert(u.clone()) {
-                                    vp_urls.push(u);
-                                }
-                            }
-                        }
-                    }
-                }
-                (vp_urls, vp_unsized)
-            };
             // What Show would bring that anyone would see: not the pictures it found to be
             // trackers or hidden pictures, nor fonts and stylesheets.
             let not_seen = |u: &str| {
@@ -1254,11 +1280,14 @@ impl WorkerState {
             let ground = ground::page_ground(&stored.doc, &painted, stored.backdrop_rgba);
             stage("ground");
 
-            (stored, (blocked, pictures, (viewport_pending_urls, viewport_unsized_pending), (pre.tracker_urls, pre.tracker_services)), verdict, stats, (initial_tile, more_tiles, a11y_nodes), (overflow_pt, design, cleared, leading_blank_pt, blocked_pictures, design_on_page, ground))
+            Ok((stored, (blocked, pictures, (pre.tracker_urls, pre.tracker_services)), verdict, stats, (initial_tile, more_tiles, a11y_nodes), (overflow_pt, design, cleared, leading_blank_pt, blocked_pictures, design_on_page, ground)))
         }));
 
-        let (stored, (blocked_remote_urls, picture_urls, (viewport_pending_urls, viewport_unsized_pending), (picture_trackers, tracker_services)), fallback_verdict, stats, (initial_tile, more_tiles, a11y_nodes), (overflow_pt, design_width_pt, cleared, leading_blank_pt, blocked_pictures, design_on_page, ground)) =
-            res.map_err(|_| PrepareError::EnginePanic)?;
+        let Ok((stored, (blocked_remote_urls, picture_urls, (picture_trackers, tracker_services)), fallback_verdict, stats, (initial_tile, more_tiles, a11y_nodes), (overflow_pt, design_width_pt, cleared, leading_blank_pt, blocked_pictures, design_on_page, ground))) =
+            res.map_err(|_| PrepareError::EnginePanic)?
+        else {
+            return Ok(Prepared::Light(dark_verdict.unwrap_or_default()));
+        };
         let doc_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let height_pt = stored.height_pt;
         let stored_zoom = stored.zoom;
@@ -1266,7 +1295,8 @@ impl WorkerState {
         let chrome = chrome_lookalike(&stored.doc);
         self.docs.insert(doc_id, stored);
 
-        Ok(PreparedMeta {
+        Ok(Prepared::Meta(Box::new(PreparedMeta {
+            dark_verdict,
             chrome,
             doc_id,
             width_pt,
@@ -1277,8 +1307,6 @@ impl WorkerState {
             backdrop_rgba,
             blocked_remote_urls,
             picture_urls,
-            viewport_pending_urls,
-            viewport_unsized_pending,
             picture_trackers,
             tracker_services,
             remote_fetch_count: net.remote_fetch_count(),
@@ -1300,7 +1328,111 @@ impl WorkerState {
             design_on_page,
             ground,
             footprint,
-        })
+        })))
+    }
+}
+
+/// A design narrower than this (points) is a block in a message, not its layout: a signature's
+/// table (300 pt in Ryan's own replies), a card. The narrowest phone layout is 320.
+const MIN_DESIGN: f32 = 320.0;
+
+/// Whether the source names a layout width a design has (360 to 1200 px: `width="600"`,
+/// `WIDTH=600`, `width: 640px`, `max-width:600px`), a hint that it lays out as a design.
+fn fixed_width_hint(html: &str) -> bool {
+    let b = html.as_bytes();
+    let mut from = 0;
+    while from + 5 <= b.len() {
+        let Some(rel) = b[from..].windows(5).position(|w| w.eq_ignore_ascii_case(b"width")) else {
+            break;
+        };
+        let at = from + rel;
+        from = at + 5;
+        let mut j = from;
+        let mut saw_eq = false;
+        while j < b.len() && matches!(b[j], b' ' | b'\t' | b'=' | b':' | b'"' | b'\'') {
+            if b[j] == b'=' {
+                saw_eq = true;
+            }
+            j += 1;
+        }
+        let start = j;
+        while j < b.len() && b[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j == start || j - start > 4 {
+            continue;
+        }
+        let quoted = start > from && matches!(b[start - 1], b'"' | b'\'') && b.get(j).is_some_and(|c| matches!(c, b'"' | b'\''));
+        let unquoted_attr = saw_eq && b.get(j).is_none_or(|c| matches!(c, b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/'));
+        let px = b.get(j..j + 2).is_some_and(|s| s.eq_ignore_ascii_case(b"px"));
+        if (quoted || unquoted_attr || px) && html[start..j].parse::<u32>().is_ok_and(|w| (360..=1200).contains(&w)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// What a message's source says about it, before anything is parsed.
+struct Source<'a> {
+    /// The HTML as it's laid out (its white backgrounds gone when `white_dropped`).
+    html: std::borrow::Cow<'a, str>,
+    white_dropped: bool,
+    appearance: EmailAppearance,
+    /// Ink-only mail shown as unstyled (`PrepareOptions::follow_theme_ink`).
+    force_ink: bool,
+    /// `preprocess::sender_dark`: dark rules of its own, and Outlook's dark marks.
+    sender_dark: bool,
+    outlook_dark: bool,
+}
+
+impl<'a> Source<'a> {
+    fn read(html: &'a [u8], options: &PrepareOptions) -> Source<'a> {
+        let html_lossy = String::from_utf8_lossy(html);
+        // Whether the mail only inks its text is decided on what it sent: dropping white
+        // backgrounds takes away the band, not the sender's type.
+        let ink_only = preprocess::ink_only(&html_lossy);
+        let white_dropped = options.white_as_page && preprocess::white_only(&html_lossy);
+        let html_lossy = if white_dropped {
+            std::borrow::Cow::Owned(preprocess::without_backgrounds(&html_lossy))
+        } else {
+            html_lossy
+        };
+        let mut appearance = preprocess::classify_appearance(&html_lossy);
+        let (sender_dark, outlook_dark) = preprocess::sender_dark(&html_lossy);
+        let force_ink = options.follow_theme_ink
+            && matches!(appearance, EmailAppearance::Unstyled | EmailAppearance::LightDesigned)
+            && ink_only;
+        if force_ink {
+            appearance = EmailAppearance::Unstyled;
+        }
+        Source { html: html_lossy, white_dropped, appearance, force_ink, sender_dark, outlook_dark }
+    }
+}
+
+/// Which preparation of a message this is (`prepare_checked`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pass {
+    /// As the options say.
+    Plain,
+    /// Dark, then checked: stops before painting when the check fails.
+    Check,
+    /// Light mode's own, on paper in the dark window (the check failed).
+    Paper,
+}
+
+/// A preparation, or the verdict that sends it to light paper.
+enum Prepared {
+    Meta(Box<PreparedMeta>),
+    Light(DarkVerdict),
+}
+
+impl Prepared {
+    /// The prepared document. Only `Pass::Check` stops for paper, so the others always give one.
+    fn meta(self) -> Result<PreparedMeta, PrepareError> {
+        match self {
+            Prepared::Meta(meta) => Ok(*meta),
+            Prepared::Light(_) => Err(PrepareError::EnginePanic),
+        }
     }
 }
 
@@ -1329,6 +1461,16 @@ impl HtmlEngine {
             tx: Arc::new(tx),
             init_ms,
         }
+    }
+
+    /// Start a paired (interactive UI, speculative background) HTML engine sharing one font
+    /// index and decoded image cache, so background read-ahead never blocks an interactive open.
+    pub fn new_pair() -> (Self, Self) {
+        let (ui_tx, bg_tx, init_ms) = worker::start_pair();
+        (
+            Self { tx: Arc::new(ui_tx), init_ms },
+            Self { tx: Arc::new(bg_tx), init_ms },
+        )
     }
 
     /// Time taken to initialize the shared font context, in milliseconds.
@@ -1367,7 +1509,7 @@ impl HtmlEngine {
             .send(WorkerCmd::Prepare {
                 html: html.to_vec(),
                 inline_parts: inline_parts.to_vec(),
-                options: options.clone(),
+                options: Box::new(options.clone()),
                 reply: reply_tx,
             })
             .map_err(|_| PrepareError::WorkerClosed)?;
@@ -1384,14 +1526,13 @@ impl HtmlEngine {
             backdrop_rgba: meta.backdrop_rgba,
             blocked_remote_urls: meta.blocked_remote_urls,
             picture_urls: meta.picture_urls,
-            viewport_pending_urls: meta.viewport_pending_urls,
-            viewport_unsized_pending: meta.viewport_unsized_pending,
             picture_trackers: meta.picture_trackers,
             tracker_services: meta.tracker_services,
             remote_fetch_count: meta.remote_fetch_count,
             cid_served_count: meta.cid_served_count,
             data_served_count: meta.data_served_count,
             fallback_verdict: meta.fallback_verdict,
+            dark_verdict: meta.dark_verdict,
             stats: meta.stats,
             initial_tile: Some(meta.initial_tile),
             more_tiles: meta.more_tiles,
@@ -1430,10 +1571,6 @@ pub struct PreparedHtml {
     blocked_remote_urls: Vec<String>,
     /// What Show downloads (`PreparedHtml::picture_urls`).
     picture_urls: Vec<String>,
-    /// Visible pending remote image URLs laid out inside the first screenful (`y < first_screen_pt`).
-    viewport_pending_urls: Vec<String>,
-    /// True if any pending remote image inside the first screenful lacks known intrinsic/declared height.
-    viewport_unsized_pending: bool,
     /// The pictures the pass found to be trackers, by key (`PreparedHtml::picture_trackers`).
     picture_trackers: Vec<String>,
     /// The services that serve them (`PreparedHtml::tracker_services`).
@@ -1466,6 +1603,8 @@ pub struct PreparedHtml {
     released: bool,
     /// `chrome_lookalike`, asked before it was released.
     chrome: Option<bool>,
+    /// The dark-mode check's verdict (`DarkModePolicy::AdaptOrLight`).
+    dark_verdict: Option<DarkVerdict>,
 }
 
 const _: fn() = || {
@@ -1526,16 +1665,6 @@ impl PreparedHtml {
         self.picture_urls.clone()
     }
 
-    /// Pending non-tracker remote image URLs positioned inside the first screenful.
-    pub fn viewport_pending_urls(&self) -> &[String] {
-        &self.viewport_pending_urls
-    }
-
-    /// Whether any pending first-screen remote image lacks known intrinsic or declared height.
-    pub fn has_viewport_unsized_pending(&self) -> bool {
-        self.viewport_unsized_pending
-    }
-
     /// The pictures the pass found to be trackers, by their address's key
     /// (`inbox_domain::url_key`): never downloaded; on the desktop, a redirect to one is not
     /// followed either.
@@ -1559,6 +1688,12 @@ impl PreparedHtml {
 
     pub fn data_served_count(&self) -> usize {
         self.data_served_count
+    }
+
+    /// The dark-mode check's verdict and its reasons: None when it didn't run (light mode, another
+    /// policy, or a surface kept from before with `PrepareOptions::keep_light`).
+    pub fn dark_verdict(&self) -> Option<&DarkVerdict> {
+        self.dark_verdict.as_ref()
     }
 
     /// Post-layout fallback decision from the anomaly detector.
@@ -2179,7 +2314,8 @@ fn paint_marks(scene: &mut impl anyrender::PaintScene, marks: &[(Vec<Rect>, find
 /// An address as the URL parser writes it (Blitz asks for pictures that way): the text itself
 /// when the parser won't take it.
 fn parsed(url: &str) -> String {
-    blitz_traits::net::Url::parse(url.trim()).map(|u| u.to_string()).unwrap_or_else(|_| url.trim().to_owned())
+    let norm = preprocess::normalize_remote_url(url);
+    blitz_traits::net::Url::parse(&norm).map(|u| u.to_string()).unwrap_or(norm)
 }
 
 /// The remote pictures the laid-out document's elements have as backgrounds (`background-image`
@@ -2893,6 +3029,46 @@ fn propagate_body_background(doc: &mut HtmlDocument) -> usize {
     }
 }
 
+/// Hide pending `<img>` placeholders that had neither HTML/inline dimensions, cached intrinsic
+/// dimensions, nor author CSS `width`/`height` rules, so unsized icons never inflate to a
+/// synthetic placeholder box while loading; any image sized by `<style>` CSS keeps its exact box.
+fn hide_unsized_pending_images(doc: &mut HtmlDocument) -> usize {
+    use markup5ever::{QualName, local_name, ns};
+    let targets: Vec<(blitz_dom::NodeId, String)> = {
+        let base: &blitz_dom::BaseDocument = doc;
+        base.tree()
+            .iter()
+            .filter_map(|(id, node)| {
+                let el = node.element_data()?;
+                if el.name.local != local_name!("img")
+                    || el.attr(markup5ever::LocalName::from("data-inbox-pending-unsized")).is_none()
+                {
+                    return None;
+                }
+                let styles = node.primary_styles()?;
+                let pos = styles.get_position();
+                let w_auto = format!("{:?}", pos.width) == "Auto";
+                let h_auto = format!("{:?}", pos.height) == "Auto";
+                if w_auto && h_auto {
+                    let old = el.attr(local_name!("style")).unwrap_or("").trim().trim_end_matches(';').to_owned();
+                    let sep = if old.is_empty() { "" } else { ";" };
+                    Some((id, format!("{old}{sep}display:none !important")))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    };
+    if targets.is_empty() {
+        return 0;
+    }
+    let mut m = doc.mutate();
+    for (id, style) in &targets {
+        m.set_attribute(*id, QualName::new(None, ns!(), local_name!("style")), style);
+    }
+    targets.len()
+}
+
 /// Collapse `<img>` elements whose author CSS explicitly sets `height: 0px` (e.g. Oxygen's
 /// `.force-width-gmail { min-width: 600px; height: 0px !important }` spacer hack) that Blitz's
 /// replaced layout otherwise paints at natural height.
@@ -3148,11 +3324,71 @@ fn fit_narrow_tables(doc: &mut HtmlDocument) -> usize {
     n
 }
 
+/// Extract the first short person-name text inside `root` (for deriving initials beside a broken
+/// helpdesk avatar `<img>` whose own `alt` attribute is empty).
+fn first_adjacent_name(base: &blitz_dom::BaseDocument, img_id: blitz_dom::NodeId) -> Option<String> {
+    fn first_text_in(base: &blitz_dom::BaseDocument, root: blitz_dom::NodeId) -> Option<String> {
+        let mut stack = vec![root];
+        let mut visited = 0usize;
+        while let Some(nid) = stack.pop() {
+            visited += 1;
+            if visited > 64 {
+                break;
+            }
+            let Some(n) = base.get_node(nid) else { continue };
+            if let Some(t) = n.text_data() {
+                let s = t.content.trim();
+                if !s.is_empty() {
+                    if let Some(init) = preprocess::initials_from_name(s) {
+                        return Some(init);
+                    }
+                    // Stop after the first substantial text run so we don't grab body prose.
+                    if s.len() > 24 {
+                        return None;
+                    }
+                }
+            }
+            for &c in n.children.iter().rev() {
+                stack.push(c);
+            }
+        }
+        None
+    }
+    // Walk up 1-3 ancestors (e.g. <img> -> <td> -> <tr>, or <img> -> <div> -> <div class="flex">)
+    // and inspect the immediate following element sibling.
+    let mut cur = img_id;
+    for _ in 0..3 {
+        let parent_id = base.get_node(cur)?.parent?;
+        let parent = base.get_node(parent_id)?;
+        if let Some(pos) = parent.children.iter().position(|&c| c == cur) {
+            for &sib in parent.children.iter().skip(pos + 1) {
+                if let Some(sn) = base.get_node(sib)
+                    && sn.is_element()
+                {
+                    if let Some(init) = first_text_in(base, sib) {
+                        return Some(init);
+                    }
+                    break;
+                }
+            }
+        }
+        cur = parent_id;
+    }
+    None
+}
+
 /// Degrade any `<img>` whose resource failed to load or decode (missing `cid:`, invalid `data:`,
-/// corrupt bytes) to its `alt` text so broken images never leave invisible 0x0 gaps or empty boxes.
+/// broken/auth-gated remote URL, corrupt bytes): circular avatars become centered initials circles
+/// (from `alt`/`title` or the adjacent name beside them), non-avatar images fall back to `alt`
+/// text, and empty decorative circular shells collapse cleanly instead of leaving empty grey discs.
 fn degrade_broken_images(doc: &mut HtmlDocument) -> usize {
     use markup5ever::{QualName, local_name, ns};
-    let broken: Vec<(blitz_dom::NodeId, String, bool)> = {
+    enum BrokenKind {
+        Initials { text: String, w: u32, h: u32, block: bool },
+        Alt { text: String, block: bool },
+        Hide { hide_parent: Option<blitz_dom::NodeId> },
+    }
+    let broken: Vec<(blitz_dom::NodeId, BrokenKind)> = {
         let base: &blitz_dom::BaseDocument = doc;
         base.tree()
             .iter()
@@ -3165,8 +3401,75 @@ fn degrade_broken_images(doc: &mut HtmlDocument) -> usize {
                     return None;
                 }
                 let alt = el.attr(local_name!("alt")).unwrap_or("").trim().to_owned();
+                let title = el.attr(local_name!("title")).unwrap_or("").trim().to_owned();
                 let block = base.resolved_style_value(id, "display") == "block";
-                Some((id, alt, block))
+                let marked_avatar = el.attr(markup5ever::LocalName::from("data-inbox-broken-avatar")).is_some();
+                let attrs_vec: Vec<(String, String)> = el
+                    .attrs()
+                    .iter()
+                    .map(|a| (a.name.local.to_string(), a.value.to_string()))
+                    .collect();
+                let layout_sz = node.final_layout().size;
+                let w = el
+                    .attr(markup5ever::LocalName::from("data-inbox-avatar-w"))
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .or_else(|| el.attr(local_name!("width")).and_then(|v| v.trim().trim_end_matches("px").parse::<u32>().ok()))
+                    .or_else(|| (layout_sz.width >= 20.0).then_some(layout_sz.width.round() as u32));
+                let h = el
+                    .attr(markup5ever::LocalName::from("data-inbox-avatar-h"))
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .or_else(|| el.attr(local_name!("height")).and_then(|v| v.trim().trim_end_matches("px").parse::<u32>().ok()))
+                    .or_else(|| (layout_sz.height >= 20.0).then_some(layout_sz.height.round() as u32));
+                let computed_radius = base.resolved_style_value(id, "border-top-left-radius");
+                let computed_round = computed_radius
+                    .trim_end_matches("px")
+                    .trim()
+                    .parse::<f32>()
+                    .is_ok_and(|r| r >= 12.0)
+                    || computed_radius.contains('%');
+                let is_avatar = marked_avatar
+                    || preprocess::is_round_avatar_attrs(&attrs_vec, w, h)
+                    || (computed_round && w.or(h).is_some_and(|s| (20..=96).contains(&s)));
+                if is_avatar {
+                    let initials = preprocess::initials_from_name(&alt)
+                        .or_else(|| preprocess::initials_from_name(&title))
+                        .or_else(|| first_adjacent_name(base, id));
+                    if let Some(text) = initials {
+                        return Some((
+                            id,
+                            BrokenKind::Initials {
+                                text,
+                                w: w.unwrap_or(40),
+                                h: h.unwrap_or(40),
+                                block,
+                            },
+                        ));
+                    }
+                }
+                if !alt.is_empty() {
+                    return Some((id, BrokenKind::Alt { text: alt, block }));
+                }
+                // Check if immediate parent is an empty circular shell (no other visible content)
+                // so hiding a broken avatar doesn't leave an empty grey circle wrapper behind.
+                let hide_parent = node.parent.filter(|&pid| {
+                    let Some(pn) = base.get_node(pid) else { return false };
+                    let Some(pel) = pn.element_data() else { return false };
+                    if matches!(pel.name.local.as_ref(), "body" | "html" | "td" | "tr" | "table") {
+                        return false;
+                    }
+                    let only_child = pn.children.iter().all(|&c| {
+                        c == id
+                            || base
+                                .get_node(c)
+                                .and_then(|n| n.text_data())
+                                .is_some_and(|t| t.content.trim().is_empty())
+                    });
+                    let pr = base.resolved_style_value(pid, "border-top-left-radius");
+                    let round = pr.contains('%')
+                        || pr.trim_end_matches("px").trim().parse::<f32>().is_ok_and(|r| r >= 12.0);
+                    only_child && round
+                });
+                Some((id, BrokenKind::Hide { hide_parent }))
             })
             .collect()
     };
@@ -3175,25 +3478,47 @@ fn degrade_broken_images(doc: &mut HtmlDocument) -> usize {
     }
     let qual_style = QualName::new(None, ns!(), local_name!("style"));
     let mut m = doc.mutate();
-    for (id, alt, block) in &broken {
+    for (id, kind) in &broken {
         if !m.node_has_parent(*id) {
             continue;
         }
-        if alt.is_empty() {
-            m.set_attribute(*id, qual_style.clone(), "display:none !important");
-        } else {
-            let disp = if *block { "block" } else { "inline-block" };
-            let span = m.create_element(
-                QualName::new(None, ns!(html), local_name!("span")),
-                vec![
-                    blitz_dom::Attribute { name: QualName::new(None, ns!(), "data-inbox-broken-img".into()), value: "1".into() },
-                    blitz_dom::Attribute { name: qual_style.clone(), value: format!("display:{disp};max-width:100%;color:inherit;font-size:13px;line-height:1.4;opacity:0.8;overflow-wrap:anywhere;") },
-                ],
-            );
-            let text = m.create_text_node(alt);
-            m.append_children(span, &[text]);
-            m.insert_nodes_before(*id, &[span]);
-            m.remove_and_drop_node(*id);
+        match kind {
+            BrokenKind::Initials { text, w, h, block } => {
+                let style = preprocess::avatar_initials_style(*w, *h, *block, "");
+                let span = m.create_element(
+                    QualName::new(None, ns!(html), local_name!("span")),
+                    vec![
+                        blitz_dom::Attribute { name: QualName::new(None, ns!(), "data-inbox-broken-img".into()), value: "1".into() },
+                        blitz_dom::Attribute { name: qual_style.clone(), value: style },
+                    ],
+                );
+                let tn = m.create_text_node(text);
+                m.append_children(span, &[tn]);
+                m.insert_nodes_before(*id, &[span]);
+                m.remove_and_drop_node(*id);
+            }
+            BrokenKind::Alt { text, block } => {
+                let disp = if *block { "block" } else { "inline-block" };
+                let span = m.create_element(
+                    QualName::new(None, ns!(html), local_name!("span")),
+                    vec![
+                        blitz_dom::Attribute { name: QualName::new(None, ns!(), "data-inbox-broken-img".into()), value: "1".into() },
+                        blitz_dom::Attribute { name: qual_style.clone(), value: format!("display:{disp};max-width:100%;color:inherit;font-size:13px;line-height:1.4;opacity:0.8;overflow-wrap:anywhere;") },
+                    ],
+                );
+                let tn = m.create_text_node(text);
+                m.append_children(span, &[tn]);
+                m.insert_nodes_before(*id, &[span]);
+                m.remove_and_drop_node(*id);
+            }
+            BrokenKind::Hide { hide_parent } => {
+                m.set_attribute(*id, qual_style.clone(), "display:none !important");
+                if let Some(pid) = hide_parent
+                    && m.node_has_parent(*pid)
+                {
+                    m.set_attribute(*pid, qual_style.clone(), "display:none !important");
+                }
+            }
         }
     }
     broken.len()
@@ -4534,11 +4859,16 @@ fn resolve_surface(
     policy: DarkModePolicy,
     appearance: EmailAppearance,
     base: &BaseStyle,
+    paper: bool,
 ) -> (ColorScheme, SurfaceMode, [u8; 4]) {
+    // The dark-mode check's fallback: light mode's own rendering, on paper in the dark window.
+    if paper {
+        return (ColorScheme::Light, SurfaceMode::LightPaperCard, base.page_bg);
+    }
     if !dark || matches!(policy, DarkModePolicy::ForceLight) {
         return (ColorScheme::Light, SurfaceMode::AppPage, base.page_bg);
     }
-    if matches!(policy, DarkModePolicy::ForceDark | DarkModePolicy::Adapt) {
+    if matches!(policy, DarkModePolicy::ForceDark | DarkModePolicy::Adapt | DarkModePolicy::AdaptOrLight) {
         return (ColorScheme::Dark, SurfaceMode::AppPage, base.page_bg);
     }
     match appearance {
@@ -4563,4 +4893,147 @@ fn round2(v: f64) -> f64 {
 
 fn ms_since(start: Instant, end: Instant) -> f64 {
     round2((end - start).as_secs_f64() * 1000.0)
+}
+
+#[cfg(test)]
+mod image_layout_tests {
+    use super::*;
+
+    fn make_png(w: u32, h: u32) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let mut enc = png::Encoder::new(&mut buf, w, h);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().expect("png header");
+        writer.write_image_data(&vec![0x44; (w * h * 4) as usize]).expect("png data");
+        drop(writer);
+        buf
+    }
+
+    struct MemFetcher(HashMap<String, Vec<u8>>);
+    impl RemoteFetcher for MemFetcher {
+        fn fetch(&self, url: &str) -> Option<FetchedAsset> {
+            self.0.get(url).map(|b| FetchedAsset { bytes: b.clone() })
+        }
+        fn has(&self, url: &str) -> bool {
+            self.0.contains_key(url)
+        }
+    }
+
+    #[test]
+    fn pending_images_reserve_exact_box_with_zero_layout_shift() {
+        let engine = HtmlEngine::new();
+        let html = br#"<!DOCTYPE html><html><head><style>
+            img.css-only { display: block; width: 100%; height: 220px; }
+        </style></head><body style="margin:0;background:#ffffff;color:#111111">
+        <table width="600" cellpadding="0" cellspacing="0" style="width:600px;margin:0 auto">
+          <tr><td><img src="https://cdn.example.com/banner.png" width="600" height="150" alt="Banner"></td></tr>
+          <tr><td><p>AFTER-ATTR</p></td></tr>
+          <tr><td><img class="css-only" src="https://cdn.example.com/css.png" alt="CSS hero"></td></tr>
+          <tr><td><p>AFTER-CSS</p></td></tr>
+          <tr><td><img src="https://cdn.example.com/fluid.png" style="display:block;width:100%;height:auto;margin-bottom:14px" alt="Fluid"></td></tr>
+          <tr><td><p>AFTER-CACHED-DIMS</p></td></tr>
+        </table></body></html>"#;
+
+        let mut map = HashMap::new();
+        map.insert("https://cdn.example.com/banner.png".to_owned(), make_png(600, 150));
+        map.insert("https://cdn.example.com/css.png".to_owned(), make_png(600, 220));
+        map.insert("https://cdn.example.com/fluid.png".to_owned(), make_png(600, 300));
+        let mut dims = HashMap::new();
+        dims.insert("https://cdn.example.com/fluid.png".to_owned(), (600, 300));
+
+        // Test both full-width (640 pt) and narrowed fit-to-column (420 pt, zoom = 0.7).
+        for width_pt in [640.0f32, 420.0f32] {
+            let pending_opts = PrepareOptions {
+                width_pt,
+                scale: 2.0,
+                remote_content: RemoteContentPolicy::Blocked,
+                images_pending: true,
+                image_dimensions: Some(Arc::new(dims.clone())),
+                ..PrepareOptions::default()
+            };
+            let loaded_opts = PrepareOptions {
+                width_pt,
+                scale: 2.0,
+                remote_content: RemoteContentPolicy::Allowed(Arc::new(MemFetcher(map.clone()))),
+                images_pending: false,
+                ..PrepareOptions::default()
+            };
+            let mut pending_doc = engine.prepare(html, &[], &pending_opts).expect("pending");
+            let mut loaded_doc = engine.prepare(html, &[], &loaded_opts).expect("loaded");
+
+            assert!(
+                (pending_doc.height_pt() - loaded_doc.height_pt()).abs() <= 0.5,
+                "width {width_pt}: height shifted {:.2} -> {:.2}",
+                pending_doc.height_pt(),
+                loaded_doc.height_pt(),
+            );
+            let pa = pending_doc.accessible();
+            let la = loaded_doc.accessible();
+            for marker in ["AFTER-ATTR", "AFTER-CSS", "AFTER-CACHED-DIMS"] {
+                let py = pa.iter().find(|n| n.text.contains(marker)).expect("pending marker").rect[1];
+                let ly = la.iter().find(|n| n.text.contains(marker)).expect("loaded marker").rect[1];
+                assert!(
+                    (py - ly).abs() <= 0.5,
+                    "width {width_pt}, {marker}: y shifted {py:.2} -> {ly:.2}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn helpdesk_avatars_load_protocol_relative_and_degrade_broken_to_initials() {
+        let engine = HtmlEngine::new();
+        // Public SupportPal-style ticket thread HTML with:
+        // 1) protocol-relative working avatar,
+        // 2) data-src lazy-loaded working avatar,
+        // 3) broken/auth-gated avatar with NO alt beside "Aster Hollow" -> "AH",
+        // 4) unfetchable plain-HTTP avatar with alt="Rowan Vale" -> "RV".
+        let html = br#"<!DOCTYPE html><html><body style="margin:0;background:#ffffff;color:#111111">
+        <table role="presentation" width="100%" style="max-width:560px">
+          <tr>
+            <td width="56" valign="top"><img src="//cdn.example.com/ok-proto.png" width="48" height="48" style="border-radius:50%" alt="Sable Lantern"></td>
+            <td><strong>Sable Lantern</strong><br>Staff reply</td>
+          </tr>
+          <tr>
+            <td width="56" valign="top"><img src="" data-src="https://cdn.example.com/ok-lazy.png" width="48" height="48" style="border-radius:50%" alt="Dawn Paperleaf"></td>
+            <td><strong>Dawn Paperleaf</strong><br>Staff reply</td>
+          </tr>
+          <tr>
+            <td width="56" valign="top"><img class="sp-avatar" src="https://portal.example.com/user/avatar/12" width="48" height="48" style="border-radius:50%"></td>
+            <td><strong>Aster Hollow</strong><br>Staff - Today</td>
+          </tr>
+          <tr>
+            <td width="56" valign="top"><img src="http://portal.example.com/user/avatar/99" width="48" height="48" style="border-radius:50%" alt="Rowan Vale"></td>
+            <td><strong>Rowan Vale</strong><br>User - Yesterday</td>
+          </tr>
+        </table></body></html>"#;
+
+        // Pass 1 (blocked): verify protocol-relative and data-src URLs are normalized and discoverable.
+        let blocked_doc = engine.prepare(html, &[], &PrepareOptions::default()).expect("blocked");
+        let urls = blocked_doc.picture_urls();
+        assert!(urls.contains(&"https://cdn.example.com/ok-proto.png".to_owned()), "missing proto-rel url: {urls:?}");
+        assert!(urls.contains(&"https://cdn.example.com/ok-lazy.png".to_owned()), "missing data-src url: {urls:?}");
+        assert!(urls.contains(&"https://portal.example.com/user/avatar/12".to_owned()), "missing portal url: {urls:?}");
+        assert!(!urls.iter().any(|u| u.starts_with("http://")), "plain http must never be requested: {urls:?}");
+
+        // Pass 2 (allowed, downloads finished): working avatars paint, broken/http degrade to initials!
+        let mut map = HashMap::new();
+        map.insert("https://cdn.example.com/ok-proto.png".to_owned(), make_png(48, 48));
+        map.insert("https://cdn.example.com/ok-lazy.png".to_owned(), make_png(48, 48));
+        let loaded = engine
+            .prepare(
+                html,
+                &[],
+                &PrepareOptions {
+                    remote_content: RemoteContentPolicy::Allowed(Arc::new(MemFetcher(map))),
+                    images_pending: false,
+                    ..PrepareOptions::default()
+                },
+            )
+            .expect("loaded");
+        let a11y_texts: Vec<String> = loaded.accessible().iter().map(|n| n.text.clone()).collect();
+        assert!(a11y_texts.iter().any(|t| t == "AH"), "expected initials AH for broken avatar without alt, got {a11y_texts:?}");
+        assert!(a11y_texts.iter().any(|t| t == "RV"), "expected initials RV for plain-http avatar, got {a11y_texts:?}");
+    }
 }

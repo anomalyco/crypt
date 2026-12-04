@@ -1,4 +1,4 @@
-//! crypt delivery-check FROM TO --allow-send: four messages each way between two of the
+//! inboxctl delivery-check FROM TO --allow-send: four messages each way between two of the
 //! person's own accounts (plain, with a file, a reply, non-ASCII names), each followed to the
 //! other side and compared with what was sent; the test messages trashed afterwards. Sending is
 //! allowed for this run only (Options.send_for_run); nothing about it is kept.

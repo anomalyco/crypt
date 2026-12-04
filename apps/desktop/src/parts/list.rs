@@ -23,8 +23,6 @@ use crate::theme::{self, frame};
 pub const KEY: &str = "message-list";
 /// The rows' stack; each row is keyed by its item under it (`message-rows/work:t0042`).
 pub const ROWS_KEY: &str = "message-rows";
-/// The column in the list's scroll that holds the rows and the cursor's layer under them.
-pub const COLUMN_KEY: &str = "list-column";
 
 /// The rows' element key: one per density and text size. Rune keeps a row's measured height by
 /// its key until the row is in view again, so rows measured at one density stayed that tall
@@ -54,7 +52,10 @@ pub fn look(mail: &Mail) -> RowLook {
 
 pub fn state_of(mail: &Mail, item: Option<&Item>) -> RowState {
     // The open conversation left the list elsewhere: the row that took its place is the cursor.
-    let under = item.is_some() && (mail.cursor().as_ref() == item || mail.gap() == item);
+    // The cursor shows once the keys have moved it, or while rows are picked: a list just
+    // opened, or come back to by the pointer, has no row filled (Ryan, 2026-12-02: "we don't
+    // want select by default"), and Escape puts it away again (Mail::back).
+    let under = item.is_some() && (mail.cursor().as_ref() == item || mail.gap() == item) && (mail.cursor_shown() || mail.picking());
     // While the search field has the keys, the results' cursor shows where Down will go, not
     // that the keys are on it.
     // A picked row has the calm fill (and a check where its dot was); the cursor's keeps its own.
@@ -82,14 +83,16 @@ fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
     let pressed = item.clone();
     column::set_keys_driving(mail.keys_driving());
     // Sent sets its rows differently ("To …", no unread): its rows aren't the inbox's.
-    // The frame's own measures change with the width and pixel scale (edges, columns, pre-elision).
-    let style = (theme::look(), mail.keys_driving(), mail.in_sent(), frame::text_x().to_bits(), frame::sender().to_bits(), frame::width().to_bits(), frame::scale().to_bits());
+    // The frame's own measures change with the width (a narrow window's edges and columns).
+    let style = (theme::look(), mail.keys_driving(), mail.in_sent(), frame::text_x().to_bits(), frame::sender().to_bits());
     let row = match entry {
         Row::Heading { .. } if list.bare_heading(i) => return col().h(0.0).a11y_hidden(),
         Row::Heading { label, count, .. } => {
             let first = i == 0 && !list.keeps_air(&key);
             let _ = count;
-            return memo(key, (label, first, look.density, style), || column::header_row(k, label, first, look.density).transition(heading_out()));
+            // It slots back in with the rows after a conversation closes (shell/turn.rs slot).
+            let heading = memo(key, (label, first, look.density, style), || column::header_row(k, label, first, look.density).transition(heading_out()));
+            return crate::shell::turn::slot(heading, None, i, first_in_sight(mail));
         }
         Row::Thread(t) | Row::Member { row: t, .. } => {
             let facts = (t.facts.unread, t.facts.starred, t.facts.messages, t.facts.date, t.fresh, t.facts.preview.len(), mail.has_draft(&t.key), (t.facts.draft, t.facts.unread_count, t.facts.attachment, mail.is_picked(&t.key)), (mail.sending_in(&t.key), mail.back_at(&t.key), column::hold_words(mail, &t.key)));
@@ -98,21 +101,27 @@ fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
             // bundled: its rows are the list's own).
             let inside = matches!(entry, Row::Member { stack, .. } if *stack != "newsletters");
             // The one-line row's room, in steps (whether its preview fits: appearance 61).
-            let room = (column::one_line_room(column::arrival_column(mail)) / 24.0).round() as i32;
-            // Picked rows beside each other are one band, square where they meet
-            // (column::set_joined); the cursor's fill is the list's layer, never part of it.
-            let joined = if mail.is_picked(&t.key) {
-                let joins = |j: Option<usize>| j.and_then(|j| list.row(j)).is_some_and(|r| matches!(r, Row::Thread(n) | Row::Member { row: n, .. } if mail.is_picked(&n.key)));
-                (joins(i.checked_sub(1)), joins(Some(i + 1)))
+            let room = (column::one_line_room() / 24.0).round() as i32;
+            // While picking, filled rows beside each other (picked, or the cursor's) are one band
+            // (column::set_joined). Not without picks: the cursor's row alone stays a pill.
+            let joined = if mail.picking() {
+                let cursor = mail.cursor();
+                let filled = |k: &inbox_api::Key| mail.is_picked(k) || matches!(&cursor, Some(Item::Thread(c)) if c == k);
+                if filled(&t.key) {
+                    let joins = |j: Option<usize>| {
+                        j.and_then(|j| list.row(j)).is_some_and(|r| matches!(r, Row::Thread(n) | Row::Member { row: n, .. } if filled(&n.key) && (mail.is_picked(&n.key) || mail.is_picked(&t.key))))
+                    };
+                    (joins(i.checked_sub(1)), joins(Some(i + 1)))
+                } else {
+                    (false, false)
+                }
             } else {
                 (false, false)
             };
             column::set_joined(joined.0, joined.1);
-            column::set_inside(inside);
             // A fresh sign-in's action on the row, and its spoken words (parts/signin.rs).
             let signin = mail.signin_row_state(&t.key);
-            let r = memo(key, (facts, state, look, style, draft, mail.directory().revision, room, (mail.picking(), joined, inside), signin), || column::thread_row::<S>(k, mail, t, look, state));
-            column::set_inside(false);
+            let r = memo(key, (facts, state, look, style, draft, mail.directory().row_meta_rev, room, (mail.picking(), joined), signin), || column::thread_row::<S>(k, mail, t, look, state));
             column::set_joined(false, false);
             if inside { col().w_full().pl(24.0).child(r) } else { r }
         }
@@ -129,6 +138,14 @@ fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
             memo(key, (n, unread, state, look.density, style), || column::more_row(k, n, unread, look.density, state))
         }
     };
+    // Under an open conversation it sinks behind it, and slots back up into its place when the
+    // conversation closes, the one just read first (shell/turn.rs slot): by its own offset and
+    // opacity, never its layout.
+    let thread = match &item {
+        Some(Item::Thread(k)) => Some(k),
+        _ => None,
+    };
+    let row = crate::shell::turn::slot(row, thread, i, first_in_sight(mail));
     // For a screen reader: the picked rows are selected; with none picked, the cursor's row is
     // (appearance 49). The list names the cursor's row as its active descendant.
     let picked = matches!(&item, Some(Item::Thread(k)) if mail.is_picked(k));
@@ -140,9 +157,12 @@ fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
         Some(n) => row.position_in_set(n, list.count.total.max(n)),
         None => row,
     };
-    // The pointer moves the cursor as a key does, so the keys act on the row under it; only a
-    // move's new point counts, so a row that slides under a still pointer doesn't take it. Not
-    // under a finger, which has no hover.
+    // The pointer moves the cursor as a key does, so the keys act on the row under it (Ryan,
+    // 2026-12-03: "when I hover over … Fish Audio and press E it should E whatever I'm hovering
+    // over"); its row shows the cursor's quiet fill, nothing more (no quick actions: "I hate this
+    // hover activity", 2026-12-02). Only a move's new point counts (Mail::hover), so a row that
+    // slides under a still pointer (a wheel scroll, mail arriving, a J that scrolls) doesn't take
+    // it. Not under a finger, which has no hover.
     let row = match &item {
         Some(item) if !inbox_html_rune::touch() => {
             let under = item.clone();
@@ -162,10 +182,18 @@ fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
             let item = Item::Thread(key.clone());
             let pick = key.clone();
             let dragged = key.clone();
-            // Shift-click picks a run of rows, Cmd-click one more; a plain click opens.
+            // Shift-click picks a run of rows, Cmd-click one more; a plain click opens. While
+            // rows are picked a plain click picks or lets go of its row, so a pick can be undone
+            // where it was made (Escape lets them all go).
             let row = row.on_press_tx(move |s: &mut S, tx| {
                 let m = tx.mods();
-                let event = if m.shift { Event::PickTo(pick.clone()) } else if m.cmd { Event::TogglePickOf(pick.clone()) } else { Event::Activate(item.clone()) };
+                let event = if m.shift {
+                    Event::PickTo(pick.clone())
+                } else if m.cmd || s.mail().picking() {
+                    Event::TogglePickOf(pick.clone())
+                } else {
+                    Event::Activate(item.clone())
+                };
                 s.send(event, tx);
             })
             .on_secondary_press(move |s: &mut S, p, tx| {
@@ -212,6 +240,12 @@ fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
         Some(item) => row.on_press_tx(move |s: &mut S, tx| s.send(Event::Activate(item.clone()), tx)),
         None => row,
     }
+}
+
+/// The first row clear of the day's heading held over the list's top: scrolled at all, the
+/// first row in sight is (partly) under it.
+fn first_in_sight(mail: &Mail) -> usize {
+    mail.visible().start + usize::from(scrolled() > 0.5)
 }
 
 /// A day's heading in the list leaves by fading in place on the row's time: one whose last row the
@@ -358,7 +392,7 @@ pub fn drag_badge(k: &Kit, mail: &Mail) -> Option<El> {
         .h(26.0)
         .px(10.0)
         .center_y()
-        .radius(theme::radius::CARD)
+        .radius(8.0)
         // Raised, in the page's own text, with the overlays' edge.
         .fill(i.raised)
         .border(1.0, i.edge)
@@ -679,8 +713,86 @@ fn zero(k: &Kit, mail: &Mail) -> El {
 /// How long a first inbox's syncing line waits before it shows (seconds).
 const FIRST_LINE_WAIT: f32 = 0.12;
 
-/// Inbox zero's words: Superhuman's zero header, 16/20 (spec-gaps §8), the day under it 12/16.
-const ZERO_TYPE: rune::TextStyle = crate::theme::ty::DIALOG_TITLE;
+/// Inbox zero's words: the reader's title size, a touch lighter.
+const ZERO_TYPE: rune::TextStyle = rune::TextStyle::new(24.0, 600.0).lh(30.0).tracking(-0.3);
+
+thread_local! {
+    /// The days `held_days` last found, as `(first, last, how many)`.
+    static HELD_MARK: std::cell::Cell<(Option<usize>, Option<usize>, usize)> = const { std::cell::Cell::new((None, None, 0)) };
+}
+
+/// The day headings whose copies the list holds at its top (`held_copies`): the one over the
+/// first row in sight, the one before it, and every one in sight or among the rows mounted
+/// past it (Rune mounts two viewports beyond the view). Consecutive, in list order. Headings
+/// the list no longer holds (more than `KEEP` rows above) aren't looked for.
+fn held_days(mail: &Mail) -> Vec<usize> {
+    let list = mail.list();
+    let seen = mail.visible();
+    let end = list.published_end().min(list.total());
+    if seen.start >= end {
+        return Vec::new();
+    }
+    let day = |i: usize| matches!(list.row(i), Some(Row::Heading { .. })) && !list.bare_heading(i);
+    let before = |from: usize| (0..=from).rev().take_while(|&i| list.row(i).is_some()).find(|&i| day(i));
+    let mut days = Vec::new();
+    let current = before(seen.start);
+    if let Some(c) = current {
+        days.extend(c.checked_sub(1).and_then(before));
+        days.push(c);
+    }
+    let past = seen.end + 3 * seen.len().max(8);
+    days.extend((seen.start + 1..past.min(end)).filter(|&i| day(i)));
+    days
+}
+
+/// Day headings held at the list's top, iOS and macOS style (Ryan, 2026-12-02): the day of the
+/// first row in sight keeps its heading under the band, and the next day's heading pushes it up
+/// and out as it comes. Each held day is an empty box over its rows in the list's column, from
+/// its heading's strip to the next one's, with a copy of the strip in it held by
+/// `El::sticky_top`: Rune works out the hold and the push from each frame's scroll offset as it
+/// paints, so the copy never trails the scroll and the view runs again only when the days about
+/// change (`HELD_MARK`) or a heading moves. Nothing moves in the list: each heading keeps its
+/// row, and its copy covers it exactly until it holds. Positions are the headings' laid-out
+/// rows, read where Rune mounts them; a held day whose heading isn't mounted (far above)
+/// starts at the column's top, and one whose next heading isn't (far below) ends with the rows.
+fn held_copies<S: Host>(k: &Kit, mail: &Mail) -> Vec<El> {
+    let list = mail.list();
+    let days = held_days(mail);
+    let (Some(column), Some(rows)) = (rune::memo::layout_with("list-column", |r| r[1]), rune::memo::layout_with(&rows_key(mail), |r| r[1] + r[3])) else { return Vec::new() };
+    let strip = |i: usize| rune::memo::layout_with(list.vkey(i), |r| r[1] + r[3] - column::HEADING_STRIP).map(|y| y - column);
+    let tops: Vec<Option<f32>> = days.iter().map(|&i| strip(i)).collect();
+    let current = days.iter().rposition(|&i| i <= mail.visible().start);
+    let mut out = Vec::new();
+    for (n, &i) in days.iter().enumerate() {
+        let next = tops.get(n + 1).copied();
+        let top = match tops[n] {
+            Some(y) => y,
+            // Far above: the day over the first row in sight still holds, and the one before it
+            // matters only while the next heading, laid out, is pushing it.
+            None if Some(n) == current || (current.is_some_and(|c| n < c) && next.flatten().is_some()) => 0.0,
+            None => continue,
+        };
+        let bottom = next.flatten().unwrap_or(rows - column);
+        let Some(Row::Heading { label, .. }) = list.row(i) else { continue };
+        if bottom - top < column::HEADING_STRIP {
+            continue;
+        }
+        out.push(
+            col()
+                .key(format!("held-{}", list.vkey(i)))
+                .pin(Some(0.0), Some(top), Some(0.0), None)
+                .h(bottom - top)
+                .a11y_hidden()
+                .transition(rune::Transition::none())
+                .instant_changes()
+                // A held heading takes the pointer as its row's does: a click on it never opens
+                // the conversation scrolling under it. It slots back in first after a
+                // conversation closes, ahead of the rows it covers (shell/turn.rs slot_lead).
+                .child(crate::shell::turn::slot_lead(column::held_heading(k, label).sticky_top(0.0).animated_changes()).on_press(|_: &mut S| {})),
+        );
+    }
+    out
+}
 
 /// The list, filling the height it's given.
 pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
@@ -730,7 +842,7 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
             .transition(rune::Transition::none())
             .child(said)
             .on_key(step_tabs::<S>);
-        return col().key("list-frame").transition(rune::Transition::none()).w_full().h_full().min_h(0.0).child(emptied);
+        return col().key("list-frame").transition(rune::Transition::none()).w_full().h_full().min_h(0.0).child(k.scroll_bar(emptied));
     }
     let rows = col()
         .key(rows_key(mail))
@@ -753,26 +865,23 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
                 if s.mail().list().is_empty() {
                     return empty_row(&kit, layout, note.as_deref());
                 }
-                // The rows sit on the cursor's layer: they fill nothing of their own for it.
-                column::set_layered(true);
-                let row = build_row(&kit, s, i, look);
-                column::set_layered(false);
-                row
+                build_row(&kit, s, i, look)
             },
         )
-        .virtual_rows_version((mail.list().version, look, (theme::look(), frame::text_x().to_bits(), frame::sender().to_bits(), frame::width().to_bits(), frame::scale().to_bits()), mail.directory().revision, mail.revisions().dir, mail.pick_rev(), mail.snooze_rev(), mail.signins_rev()))
+        .virtual_rows_version((mail.list().version, look, (theme::look(), frame::text_x().to_bits(), frame::sender().to_bits()), mail.directory().row_meta_rev, mail.pick_rev(), mail.snooze_rev(), mail.signins_rev(), crate::shell::turn::rows_version()))
         .on_visible_rows(move |s: &mut S, r: std::ops::Range<usize>| {
-            note_visible_rows(s.mail().list(), r.clone());
             let before = s.mail().list().version;
             s.visible_rows(r);
-            s.mail().list().version != before
+            // The view runs again for the held headings only when the days about change.
+            let days = held_days(s.mail());
+            let mark = (days.first().copied(), days.last().copied(), days.len());
+            s.mail().list().version != before || HELD_MARK.replace(mark) != mark
         });
+    let held = held_copies::<S>(k, mail);
     // Room for a notice under the last row, always, not on the list's frame and not only while one
     // is up: a notice floats over the list and nothing it does moves or resizes it, and the last
     // row still scrolls clear of it.
-    // 2 over the first row (Superhuman's list), the cursor's layer under the rows.
-    let content = col().key(COLUMN_KEY).w_full().pt(2.0).pb(notice::LIST_ROOM).children(cursor_layer(k, mail)).child(rows);
-    let page = mail.page();
+    let content = col().key("list-column").w_full().pt(4.0).pb(notice::LIST_ROOM).child(rows).children(held);
     let viewport = col()
         .key(KEY)
         .transition(rune::Transition::none())
@@ -785,13 +894,16 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
         .h_full()
         .min_h(0.0)
         .scroll(ScrollSpec { stick_bottom: false })
-        // Where the list is scrolled to, for the person's place, and its tab's page's own
-        // (shell/turn.rs keeps each tab's scroll).
-        .on_scroll_offset(move |at: rune::ScrollPos| {
-            note_scroll_offset(at);
-            crate::shell::turn::note_scroll(&page, at.offset[1]);
-        })
+        .scroll_edge_fade(24.0)
+        // Where the list is scrolled to, for the person's place.
+        .on_scroll_offset(note_scroll_offset)
         .on_wheel(move |s: &mut S, ev, tx| wheel_list(look, s, ev, tx))
+        // The pointer leaving the list: the row it showed goes back to rest (the keys' cursor stays).
+        .on_hover_change(|s: &mut S, inside: bool, tx: &mut rune::Tx| {
+            if !inside && s.mail().cursor_shown() && !s.mail().keys_driving() {
+                s.send(Event::Unhover, tx);
+            }
+        })
         // Moving down, a row of what comes next stays in view (W15).
         .scroll_margin(margin(look, KEY))
         // Tab and Shift-Tab step the inbox's splits while the list has the keys.
@@ -809,7 +921,7 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
             .h(28.0)
             .px(12.0)
             .center_y()
-            .radius(theme::radius::CARD)
+            .radius(14.0)
             .fill(i.raised)
             .border(1.0, i.edge)
             .child(rune::text(words.clone()).font(crate::theme::weight(crate::theme::ty::UI, 600.0)).color(i.text))
@@ -817,166 +929,5 @@ pub fn message_list<S: Host>(k: &Kit, mail: &Mail) -> El {
             .label(words);
         k.elevate(b, &k.elevation.overlay).pin(None, Some(y), Some(18.0), None)
     });
-    // No scroll bar on the list (Superhuman's has none): the wheel, the keys and End move it.
-    col().key("list-frame").transition(rune::Transition::none()).w_full().h_full().min_h(0.0).child(viewport).children(bubble)
-}
-
-/// Last measured cursor row inside `COLUMN_KEY`, so single-row cursor moves (`j`/`k`, nearby
-/// hover) derive the next row's exact offset from deterministic row heights without querying a
-/// newly-keyed `rune::memo::layout` and forcing a second full measure pass (`settle_layout_reads`).
-struct CursorAnchor {
-    rows_key: String,
-    page: String,
-    list_version: u64,
-    density: inbox_core::Density,
-    narrow: bool,
-    col_w_bits: u32,
-    index: usize,
-    item_key: String,
-    y_in_col: f32,
-    min_mounted: usize,
-}
-
-thread_local! {
-    static CURSOR_ANCHOR: std::cell::RefCell<Option<CursorAnchor>> = const { std::cell::RefCell::new(None) };
-    static LAST_VISIBLE_START: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// Exact laid-out height of row `i` in the virtual list when it is published and held.
-fn exact_row_height(list: &crate::mail::List, i: usize, look: RowLook) -> Option<f32> {
-    if i >= list.published_end() {
-        return None;
-    }
-    let entry = list.row(i)?;
-    Some(match entry {
-        Row::Heading { .. } if list.bare_heading(i) => 0.0,
-        Row::Heading { .. } => {
-            let first = i == 0 && !list.keeps_air(list.vkey(i));
-            column::header_height(first, look.density)
-        }
-        Row::Thread(_) | Row::Member { .. } => column::row_height(look.density, look.narrow),
-        Row::Stack(st) if st.id == "newsletters" => 0.0,
-        Row::Stack(_) | Row::More { .. } => column::row_height(look.density, false),
-    })
-}
-
-/// Invalidates `CURSOR_ANCHOR` if scrolling upward mounts a non-estimate-height row above it for
-/// the first time (which shifts laid-out Y coordinates below that row).
-fn note_visible_rows(list: &crate::mail::List, r: std::ops::Range<usize>) {
-    LAST_VISIBLE_START.with(|s| s.set(r.start));
-    CURSOR_ANCHOR.with_borrow_mut(|slot| {
-        let Some(a) = slot.as_mut() else { return };
-        if r.start < a.min_mounted {
-            let end = a.min_mounted.min(a.index);
-            let shifted = (r.start..end).any(|i| !matches!(list.row(i), Some(Row::Thread(_) | Row::Member { .. })));
-            if shifted {
-                *slot = None;
-            } else {
-                a.min_mounted = r.start;
-            }
-        }
-    });
-}
-
-fn cursor_geometry(mail: &Mail, item: &Item) -> Option<(f32, f32, f32)> {
-    let (top, col_w) = rune::memo::layout_with(COLUMN_KEY, |r| (r[1], r[2]))?;
-    let rk = rows_key(mail);
-    let item_key = crate::mail::item_key(item);
-    let list = mail.list();
-    let row_look = look(mail);
-    let page = mail.page();
-    let target_idx = list.position(item).filter(|&i| i < list.published_end() && list.vkey(i) == item_key);
-    if let Some(target) = target_idx {
-        let fast = CURSOR_ANCHOR.with_borrow_mut(|slot| {
-            let a = slot.as_mut()?;
-            if a.rows_key != rk
-                || a.page != page
-                || a.list_version != list.version
-                || a.density != row_look.density
-                || a.narrow != row_look.narrow
-                || a.col_w_bits != col_w.to_bits()
-                || a.index >= list.published_end()
-                || list.vkey(a.index) != a.item_key
-                || target.abs_diff(a.index) > 20
-            {
-                return None;
-            }
-            let mut y = a.y_in_col;
-            if target > a.index {
-                for j in a.index..target {
-                    y += exact_row_height(list, j, row_look)?;
-                }
-            } else if target < a.index {
-                for j in target..a.index {
-                    y -= exact_row_height(list, j, row_look)?;
-                }
-            }
-            let h = exact_row_height(list, target, row_look)?;
-            a.index = target;
-            a.item_key.clone_from(&item_key);
-            a.y_in_col = y;
-            Some((col_w, y, h))
-        });
-        if let Some(geom) = fast {
-            return Some(geom);
-        }
-    }
-    let at = rune::memo::layout(&format!("{rk}/{item_key}"))?;
-    let y = at[1] - top;
-    let (w, h) = (at[2], at[3]);
-    if let Some(target) = target_idx {
-        let min_mounted = LAST_VISIBLE_START.with(std::cell::Cell::get).min(target);
-        CURSOR_ANCHOR.with_borrow_mut(|slot| {
-            *slot = Some(CursorAnchor {
-                rows_key: rk,
-                page,
-                list_version: list.version,
-                density: row_look.density,
-                narrow: row_look.narrow,
-                col_w_bits: col_w.to_bits(),
-                index: target,
-                item_key,
-                y_in_col: y,
-                min_mounted,
-            });
-        });
-    } else {
-        CURSOR_ANCHOR.with_borrow_mut(|slot| *slot = None);
-    }
-    Some((w, y, h))
-}
-
-/// The cursor (Superhuman's highlight): one fill under the rows, as wide as a row's and as tall,
-/// radius 2, moved to the cursor's row by a translate on the cursor's curve (256 ms expo-out,
-/// retargeting from where it is) while the rows' own state changes in the frame it moves. The
-/// pointer moves it as the keys do; there's no other hover fill. `list_cursor` while the list
-/// has the keys, the quieter `selected` while they're elsewhere (search, the reader, a composer),
-/// in the same frame; it fades out over a picked row. No bar on any edge (Ryan's standing rule).
-/// It reads where layout put the cursor's row: one element, nothing per row, and the view runs
-/// again only when that row moves. A row not laid out yet (far off, just reached by End) has no
-/// layer until it is, so it lands there rather than sliding across the whole list.
-fn cursor_layer(k: &Kit, mail: &Mail) -> Option<El> {
-    let item = mail.cursor()?;
-    let (w, y, h) = cursor_geometry(mail, &item)?;
-    let i = theme::ink(k.dark);
-    let keys = state_of(mail, Some(&item)) == RowState::Focused;
-    let picked = matches!(&item, Item::Thread(key) if mail.is_picked(key));
-    let inset = frame::inset();
-    Some(
-        rune::el()
-            .key("list-cursor")
-            .absolute(inset, 0.0)
-            .w((w - 2.0 * inset).max(0.0))
-            .h(h)
-            .radius(theme::radius::ROW)
-            .fill(if keys { i.list_cursor } else { i.selected })
-            // Its size and colour land at once; only the move travels.
-            .motion(rune::Spring::NONE)
-            .offset(0.0, y)
-            .offset_motion(theme::motion::CURSOR)
-            .opacity(if picked { 0.0 } else { 1.0 })
-            .opacity_motion(theme::motion::FADE)
-            .transition(rune::Transition::none())
-            .a11y_hidden(),
-    )
+    col().key("list-frame").transition(rune::Transition::none()).w_full().h_full().min_h(0.0).child(k.scroll_bar(viewport)).children(bubble)
 }

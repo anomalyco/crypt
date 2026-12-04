@@ -13,28 +13,21 @@ pub struct BaseStyle {
     pub font_family: String,
     /// Body text size in CSS points/pixels.
     pub font_size_pt: f32,
-    /// Unitless line height (e.g. `1.71`).
+    /// Unitless line height (e.g. `1.55`).
     pub line_height: f32,
     /// Default body ink RGBA (straight sRGB 0..=255).
     pub text_color: [u8; 4],
     /// Default link ink RGBA.
     pub link_color: [u8; 4],
-    /// Card/page background RGBA (used when rendering directly on the card tone).
+    /// App page background RGBA (used when rendering directly on the app's page tone).
     pub page_bg: [u8; 4],
-    /// Isolated light-paper card background RGBA (used in dark mode for light-designed mail).
+    /// Isolated light-paper card background RGBA (used in dark mode for dark-mode-hostile mail).
     pub light_paper_bg: [u8; 4],
-    /// Horizontal rule divider RGBA (straight sRGB 0..=255), from the host's `divider` role.
-    pub divider_color: [u8; 4],
-    /// Vertical gap between paragraphs in plain/text-like mail, in points (e.g. 16.0).
-    pub paragraph_gap_pt: f32,
     /// Selected text's tint, drawn over the text (so translucent): the app's selection colour.
     pub selection_color: [u8; 4],
     /// Mail the app calls machine mail (a code host, a monitor): its code takes the fixed-width
     /// face, by the rule `set_code_rule` registers (appearance 90).
     pub machine: bool,
-    /// Quoted history's ink (RGBA, straight) where the sender sets none: plain mail's `dim` or
-    /// a person's reply quotes a step back from their own words. None: quotes take text's colour.
-    pub quote_color: Option<[u8; 4]>,
     /// Find's marks (RGBA, straight): every match's tint, the current match's tint, and the ring
     /// around the current one. The app passes the reader's `thread::find_ink`, so formatted
     /// mail and plain text mark matches alike (the person's accent, 20% / 34% in light, 34% / 50%
@@ -43,103 +36,70 @@ pub struct BaseStyle {
 }
 
 impl BaseStyle {
-    /// Neutral light defaults matching the reader's 14/24 Snow card.
+    /// Neutral light defaults matching Inbox's Paper tone.
     pub fn light() -> Self {
         Self {
             font_family: "Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif".into(),
-            font_size_pt: 14.0,
-            line_height: 1.71,
-            text_color: [0x00, 0x00, 0x00, 230],
-            link_color: [0x1b, 0x72, 0xa8, 0xff],
-            page_bg: [0xff, 0xff, 0xff, 0xff],
+            font_size_pt: 15.0,
+            line_height: 1.55,
+            text_color: [0x1c, 0x1e, 0x24, 0xff],
+            link_color: [0x3b, 0x5b, 0xd9, 0xff],
+            page_bg: [0xfc, 0xfc, 0xfa, 0xff],
             light_paper_bg: [0xff, 0xff, 0xff, 0xff],
-            divider_color: [0xed, 0xed, 0xed, 0xff],
-            paragraph_gap_pt: 16.0,
-            selection_color: [0x3b, 0x5b, 0xd9, 0x4c],
+            selection_color: [0x3b, 0x5b, 0xd9, 0x50],
             machine: false,
-            quote_color: Some([0x00, 0x00, 0x00, 153]),
             find_ink: [[0x3b, 0x5b, 0xd9, 51], [0x3b, 0x5b, 0xd9, 87], [0x3b, 0x5b, 0xd9, 255]],
         }
     }
 
-    /// Neutral dark defaults matching the reader's 14/24 Carbon card.
+    /// Neutral dark defaults matching Inbox's dark Paper tone.
     pub fn dark() -> Self {
         Self {
             font_family: "Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif".into(),
-            font_size_pt: 14.0,
-            line_height: 1.71,
-            text_color: [0xff, 0xff, 0xff, 230],
-            link_color: [0x54, 0xac, 0xdc, 0xff],
-            page_bg: [0x36, 0x3a, 0x40, 0xff],
-            light_paper_bg: [0xe9, 0xea, 0xea, 0xff],
-            divider_color: [0x5f, 0x61, 0x65, 0xff],
-            paragraph_gap_pt: 16.0,
-            selection_color: [0x6a, 0x86, 0xad, 0x5c],
+            font_size_pt: 15.0,
+            line_height: 1.55,
+            text_color: [0xe4, 0xe6, 0xeb, 0xff],
+            link_color: [0x8c, 0xa8, 0xff, 0xff],
+            page_bg: [0x17, 0x18, 0x1c, 0xff],
+            light_paper_bg: [0xff, 0xff, 0xff, 0xff],
+            selection_color: [0x8c, 0xa8, 0xff, 0x55],
             machine: false,
-            quote_color: Some([0xff, 0xff, 0xff, 158]),
-            find_ink: [[0x54, 0xac, 0xdc, 87], [0x54, 0xac, 0xdc, 128], [0x54, 0xac, 0xdc, 255]],
+            find_ink: [[0x8c, 0xa8, 0xff, 87], [0x8c, 0xa8, 0xff, 128], [0x8c, 0xa8, 0xff, 255]],
         }
     }
 
     /// Cache key for sharing parsed UA stylesheets across documents.
-    pub(crate) fn ua_cache_key(&self, light_surface: bool, unstyled: bool) -> String {
-        let (text, link, divider) = self.effective_inks(light_surface);
-        let key = format!(
-            "{}|{:.2}|{:.2}|{:.2}|{:02x}{:02x}{:02x}{:02x}|{:02x}{:02x}{:02x}{:02x}|{:02x}{:02x}{:02x}{:02x}|{}",
+    pub(crate) fn ua_cache_key(&self, light_surface: bool) -> String {
+        let (text, link) = self.effective_inks(light_surface);
+        format!(
+            "{}|{:.2}|{:.2}|{:02x}{:02x}{:02x}|{:02x}{:02x}{:02x}",
             self.font_family,
             self.font_size_pt,
             self.line_height,
-            self.paragraph_gap_pt,
             text[0],
             text[1],
             text[2],
-            text[3],
             link[0],
             link[1],
-            link[2],
-            link[3],
-            divider[0],
-            divider[1],
-            divider[2],
-            divider[3],
-            u8::from(unstyled)
-        );
-        match self.quote_ink(light_surface) {
-            Some(q) => format!("{key}|q{:02x}{:02x}{:02x}{:02x}", q[0], q[1], q[2], q[3]),
-            None => key,
-        }
+            link[2]
+        )
     }
 
-    /// `quote_color`, unless the message is drawn on light paper in dark mode (its quotes then
-    /// keep the paper's ink).
-    fn quote_ink(&self, light_surface: bool) -> Option<[u8; 4]> {
-        self.quote_color.filter(|_| !(light_surface && luminance(self.text_color) > 0.55))
-    }
-
-    fn effective_inks(&self, light_surface: bool) -> ([u8; 4], [u8; 4], [u8; 4]) {
+    fn effective_inks(&self, light_surface: bool) -> ([u8; 4], [u8; 4]) {
         if light_surface && luminance(self.text_color) > 0.55 {
-            // Host passed dark-mode light ink, but this message renders on an isolated light paper card
-            // (Superhuman .isMarketing: 90% black text, AA blue links, light divider).
-            ([0x00, 0x00, 0x00, 230], [0x1b, 0x72, 0xa8, 0xff], [0xed, 0xed, 0xed, 0xff])
+            // Host passed dark-mode light ink, but this message renders on an isolated light paper card.
+            ([0x1c, 0x1e, 0x24, 0xff], [0x3b, 0x5b, 0xd9, 0xff])
         } else {
-            (self.text_color, self.link_color, self.divider_color)
+            (self.text_color, self.link_color)
         }
     }
 
-    /// Build a User-Agent origin stylesheet applying the host's base typography and colors without
-    /// overriding author styles. For plain and text-like mail (`unstyled == true`), applies the
-    /// reader's prose rules (14/24 weight 400, paragraph gap, link/divider/quote roles, pre 14/20
-    /// mono -0.02em, img max-width 100%, hr 1 pt ±10 px); designed HTML keeps Chrome-standard UA
-    /// defaults for p/img/hr.
-    pub(crate) fn build_ua_sheet(&self, light_surface: bool, unstyled: bool) -> UserAgentStylesheet {
-        let (text, link, divider) = self.effective_inks(light_surface);
-        let css_rgba = |c: [u8; 4]| {
-            if c[3] == 255 {
-                format!("rgb({}, {}, {})", c[0], c[1], c[2])
-            } else {
-                format!("rgba({}, {}, {}, {:.3})", c[0], c[1], c[2], f32::from(c[3]) / 255.0)
-            }
-        };
+    /// Build a User-Agent origin stylesheet applying the host's font, size, text color and link
+    /// color to unstyled mail without overriding any author rule. One rule does override the
+    /// sender (a user-agent `!important` wins over theirs): preformatted text wraps, since the
+    /// reader can't scroll a code block sideways and would otherwise cut its lines.
+    pub(crate) fn build_ua_sheet(&self, light_surface: bool) -> UserAgentStylesheet {
+        let (text, link) = self.effective_inks(light_surface);
         // Strip braces/semicolons from caller-supplied font_family to keep CSS well-formed.
         let safe_family: String = self
             .font_family
@@ -153,49 +113,25 @@ impl BaseStyle {
         };
         let size = self.font_size_pt.clamp(10.0, 32.0);
         let lh = self.line_height.clamp(1.1, 2.4);
-        let gap = self.paragraph_gap_pt.clamp(8.0, 32.0);
-        let text_css = css_rgba(text);
-        let link_css = css_rgba(link);
-        let hr_css = css_rgba(divider);
-        let plain_rules = if unstyled {
-            format!(
-                "p {{ margin: {gap:.2}px 0; }}
-             body > p:first-child {{ margin-top: 0; }}
-             body > p:last-child {{ margin-bottom: 0; }}
-             img {{ max-width: 100%; }}
-             hr {{ border: 0; border-top: 1px solid {hr_css}; margin: 10px 0; }}
-             pre {{ font-size: 14px; line-height: 20px; letter-spacing: -0.02em; white-space: pre-wrap !important; overflow-wrap: anywhere !important; }}
-             blockquote {{ margin: 8px 0 8px 0; padding-left: 16px; border-left: 1px solid {hr_css}; }}"
-            )
-        } else {
-            "pre { white-space: pre-wrap !important; overflow-wrap: anywhere !important; }
-             blockquote { margin: 8px 0 8px 0; padding-left: 12px; border-left: 2px solid rgba(128,128,128,0.35); }"
-                .to_owned()
-        };
         let css = format!(
             "html, body {{
              font-family: {family};
              font-size: {size:.2}px;
-             font-weight: 400;
              line-height: {lh:.2};
-             color: {text_css};
+             color: rgb({}, {}, {});
              margin: 0;
              overflow-wrap: break-word;
              }}
-             a:any-link {{ color: {link_css}; }}
+             a:any-link {{ color: rgb({}, {}, {}); }}
              center {{ display: block; text-align: -moz-center; }}
              table[align='center' i] {{ margin-left: auto; margin-right: auto; }}
              table[align='right' i] {{ margin-left: auto; margin-right: 0; }}
              pre, code {{ font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }}
-             {plain_rules}
-"
+             pre {{ white-space: pre-wrap !important; overflow-wrap: anywhere !important; }}
+             blockquote {{ margin: 8px 0 8px 0; padding-left: 12px; border-left: 2px solid rgba(128,128,128,0.35); }}
+",
+            text[0], text[1], text[2], link[0], link[1], link[2],
         );
-        // Quoted history a step back (an author's own colour still wins).
-        let css = match self.quote_ink(light_surface) {
-            Some(q) => format!("{css}             blockquote {{ color: {}; }}
-", css_rgba(q)),
-            None => css,
-        };
         UserAgentStylesheet::parse(&css)
     }
 }

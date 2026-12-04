@@ -99,10 +99,12 @@ case "$source_mode" in
         # provenance, check the synced checkout's actual Git tree before compiling.
         tree=$(git rev-parse 'HEAD^{tree}')
         case "$stamp" in *-dirty) tree=dirty ;; esac
-        # Anomaly's Google client is compiled in from these two (inbox --version names it). A local
-        # build inherits them; the Studio's gets them only when they are set here.
+        # Anomaly's Google client is compiled in from the first two (inbox --version names it), and
+        # Microsoft's app registration for personal accounts from the last two (tenant "consumers"
+        # when unset). A local build inherits them; the Studio's gets them only when they are set
+        # here.
         google=()
-        for name in CRYPT_GOOGLE_CLIENT_ID CRYPT_GOOGLE_CLIENT_SECRET; do
+        for name in CRYPT_GOOGLE_CLIENT_ID CRYPT_GOOGLE_CLIENT_SECRET INBOX_MICROSOFT_APP_ID INBOX_MICROSOFT_TENANT; do
             [ -z "${!name:-}" ] || google+=(-e "$name=${!name}")
         done
         # shellcheck disable=SC2016 # Expand HOME/PATH and argv on the Studio.

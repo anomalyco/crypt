@@ -1,4 +1,4 @@
-//! `crypt mcp`: MCP over stdio, for an agent that starts it as its server, carried to the
+//! `inboxctl mcp`: MCP over stdio, for an agent that starts it as its server, carried to the
 //! profile's running service (POST /mcp over loopback, the registration's secret as a Bearer).
 //!
 //! One line in is one message, one line out is the answer: nothing else ever goes to stdout. Each
@@ -11,7 +11,7 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::Value;
@@ -37,7 +37,7 @@ pub fn run(profile: &Path) -> i32 {
 /// Bind the transport to the identity in the owner's launch configuration.
 pub fn run_as(profile: &Path, client: Option<&str>) -> i32 {
     if client.is_some_and(|id| id == "unbound" || super::clients::id_of(id) != id) {
-        eprintln!("crypt: invalid client id");
+        eprintln!("inboxctl: invalid client id");
         return 2;
     }
     let carried = Arc::new(Carried { client: client.map(str::to_owned), profile: profile.to_path_buf(), out: Mutex::new(()), session: Mutex::new(Session::default()), restart: Mutex::new(()) });
@@ -130,6 +130,7 @@ impl Drop for Slot {
 enum Absent {
     /// No registration, no address, or nothing read as an answer.
     NotRunning,
+    Unavailable,
     /// An answer whose body isn't a JSON-RPC message: the status it came with.
     Refused(u16),
 }
@@ -138,7 +139,12 @@ enum Absent {
 fn answered(carried: &Carried, text: &str, message: &Value, id: Option<&Value>) {
     let answer = match carry(carried, text, message) {
         Ok(answer) => answer,
-        Err(Absent::NotRunning) => failed(id, -31000, "Crypt isn't running on this Mac. Open Crypt, then try again."),
+        Err(Absent::Unavailable) => id.map(|id| serde_json::json!({
+            "jsonrpc":"2.0","id":id,"error":{"code":-31000,
+            "message":"Crypt is restarting or unavailable. Retry in 3 seconds.",
+            "data":{"reason":"service_unavailable","retry_after_seconds":3}}
+        })),
+        Err(Absent::NotRunning) => failed(id, -31002, "Crypt disconnected before answering. Check the result before repeating a change."),
         Err(Absent::Refused(status)) => failed(id, -31001, &format!("Crypt's service refused this ({status}).")),
     };
     if let Some(answer) = answer {
@@ -269,9 +275,24 @@ struct Answer {
 /// buys nothing. The registration is read again here: its port and secret change when the service
 /// restarts.
 fn post(carried: &Carried, message: &str, headers: &[(&'static str, String)]) -> Result<Answer, Absent> {
-    let registration = registration::read(&carried.profile).ok_or(Absent::NotRunning)?;
-    let address = registration::address(&registration.url).ok_or(Absent::NotRunning)?;
-    let mut stream = TcpStream::connect_timeout(&address, CONNECT).map_err(|_| Absent::NotRunning)?;
+    // Retry discovery and connection only. Once bytes have been sent a tool could
+    // already have changed mail; replaying it after an interrupted reply is unsafe.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut delay = Duration::from_millis(50);
+    let (registration, address, mut stream) = loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(Absent::Unavailable);
+        }
+        if let Some(reg) = registration::read(&carried.profile)
+            && let Some(address) = registration::address(&reg.url)
+            && let Ok(stream) = TcpStream::connect_timeout(&address, CONNECT.min(remaining))
+        {
+            break (reg, address, stream);
+        }
+        std::thread::sleep(delay.min(deadline.saturating_duration_since(Instant::now())));
+        delay = (delay * 2).min(Duration::from_millis(500));
+    };
     stream.set_read_timeout(Some(WAIT)).map_err(|_| Absent::NotRunning)?;
     stream.set_write_timeout(Some(WRITE)).map_err(|_| Absent::NotRunning)?;
     let mut head = format!(

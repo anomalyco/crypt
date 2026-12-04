@@ -12,7 +12,7 @@ use crate::host::Host;
 
 /// The choices the service keeps, by name. One the person never set is absent.
 const KEYS: [&str; 22] = [
-    "appearance", "theme", "accent", "text_size", "density", "bundles", "done_after_copy", "notify", "badge", "keep_running", "spellcheck", "signatures", "snippets", "splits", "pinned_labels", "tab", "nav_hidden", "morning_brief", "reader", "side_pane", "contact_pictures", "gravatar",
+    "appearance", "theme", "accent", "text_size", "density", "bundles", "done_after_copy", "notify", "badge", "keep_running", "spellcheck", "signatures", "snippets", "splits", "pinned_labels", "tab", "nav_hidden", "morning_brief", "reader", "contact_pictures", "gravatar", "open_motion",
 ];
 /// The built-in inbox tabs a choice can name (a split's tab isn't one of them).
 const TABS: [&str; 3] = ["important", "feed", "other"];
@@ -64,9 +64,9 @@ impl Known {
         values.insert("nav_hidden".to_owned(), json(s.mail.nav_hidden()));
         values.insert("morning_brief".to_owned(), json(settings.morning_brief));
         values.insert("reader".to_owned(), json(settings.reader));
-        values.insert("side_pane".to_owned(), json(settings.side_pane));
         values.insert("contact_pictures".to_owned(), json(settings.contact_pictures));
         values.insert("gravatar".to_owned(), json(settings.gravatar));
+        values.insert("open_motion".to_owned(), json(settings.open_motion));
         Known {
             values,
             settings: s.mail.revisions().settings,
@@ -188,11 +188,11 @@ fn apply(s: &mut App, tx: &mut rune::Tx, values: &BTreeMap<String, Value>, held:
         s.send(Event::SetReaderStyle(v), tx);
         changed = true;
     }
-    if !holds("side_pane")
-        && let Some(v) = values.get("side_pane").and_then(|v| serde_json::from_value::<inbox_core::settings::SidePane>(v.clone()).ok())
-        && s.mail.settings().side_pane != v
+    if !holds("open_motion")
+        && let Some(v) = values.get("open_motion").and_then(|v| serde_json::from_value::<inbox_core::settings::OpenMotion>(v.clone()).ok())
+        && s.mail.settings().open_motion != v
     {
-        s.send(Event::SetSidePane(v), tx);
+        s.send(Event::SetOpenMotion(v), tx);
         changed = true;
     }
     if !holds("contact_pictures")

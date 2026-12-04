@@ -111,7 +111,7 @@ One weighted budget and six HTTP slots serve each Gmail account. Interactive ope
 - **Open:** submit `Open` with the selected key and displayed revision. Gmail returns the local reader immediately and hydrates missing messages, unread first and then newest. `reader.focus` is the preferred message; its chronological window is `reader.start`. On each reader change, submit `Reader { key, after: reader.start }`; consume per-message `ContentState` immediately. `ready` is the whole-thread loaded count, `failure` exposes a failed member outside the current window. Another open replaces the eager target; `CloseReaderFor { open }` stops eager reads only for that exact `submit(Open)` request ID, even on reopening the same key. Save the returned ID with the open intent; an obsolete or repeated close is `NoChange`. The legacy unit `CloseReader` is a no-op because its owner cannot be determined. Explicit `Hydrate` joins/promotes speculative work on the same message.
 - **Refresh:** `CheckNew(account)` checks the current history head. A manual `Sync` or `SyncPages` during Gmail backfill does the same, rather than rejecting the request or waiting for inventory. A no-change check takes one history GET on a warm connection; changed messages may require metadata GETs. `Delta.visible_check` identifies the result: it does **not** mean backfill has finished. Changed head pages are committed separately. Late inventory results are rejected and the original request resumes from its last committed suffix.
 - **Inventory:** Inbox newest first, then starred newest first, then account-wide mail including archived, spam and trash. The last pass is authoritative. IDs already seen in this generation do not require another metadata GET; history replay still covers changes during the scan. Existing continuations retain their old account-wide meaning.
-- **Prefetch:** send `VisibleScope { account, scope }` on navigation, and an IMAP account's `RowsInView { account, conversations }` (on screen and the next screenful) as they change. An unknown network path is fetched ahead on as an unmetered one. An IMAP account reads list previews for the rows in view first, then the newest 20 of the place (one connection, a folder's in one fetch, on the background readers' shared clock; the newest 1,000 kept). On a metered or constrained path nothing is fetched in bulk: previews for the rows in view alone. Offline, nothing. Only the long-running service and the app's engine fetch ahead: a one-shot process (`Options::prefetch` false, every crypt command but `preview-timing` and `--unmetered` test runs) reads what's stored. The default working set is the newest 20 Inbox conversations by date, with starred filling unused slots. Within the selected set, unread conversations warm first; older unread mail cannot displace a newer read conversation. An explicitly visible scope takes precedence. `Account.prefetch` reports path, target/ready conversations, speculative messages/bytes, active and capped. Readiness covers *all currently indexed members*, so new thread members can reopen work. One speculative message at a time; at most 20 conversations, 640 messages, 512 KiB per message and 8 MiB combined original + display bytes per account. Only speculative rows are evicted on view rotation. An opened conversation is retained as demand content. No binary attachment bytes are prefetched.
+- **Prefetch:** send `VisibleScope { account, scope }` on navigation, and an IMAP account's `RowsInView { account, conversations }` (on screen and the next screenful) as they change. An unknown network path is fetched ahead on as an unmetered one. An IMAP account reads list previews for the rows in view first, then the newest 20 of the place (one connection, a folder's in one fetch, on the background readers' shared clock; the newest 1,000 kept). On a metered or constrained path nothing is fetched in bulk: previews for the rows in view alone. Offline, nothing. Only the long-running service and the app's engine fetch ahead: a one-shot process (`Options::prefetch` false, every inboxctl command but `preview-timing` and `--unmetered` test runs) reads what's stored. The default working set is the newest 20 Inbox conversations by date, with starred filling unused slots. Within the selected set, unread conversations warm first; older unread mail cannot displace a newer read conversation. An explicitly visible scope takes precedence. `Account.prefetch` reports path, target/ready conversations, speculative messages/bytes, active and capped. Readiness covers *all currently indexed members*, so new thread members can reopen work. One speculative message at a time; at most 20 conversations, 640 messages, 512 KiB per message and 8 MiB combined original + display bytes per account. Only speculative rows are evicted on view rotation. An opened conversation is retained as demand content. No binary attachment bytes are prefetched.
 - **Network:** unknown, offline, metered and constrained paths disallow prefetch. `NetworkChanged(NetworkPath)` cancels queued/in-flight speculation; successful connectivity or an unmetered path resumes it. Long-lived macOS engines use a sleeping Network.framework path monitor. Cargo puts `inbox-network-path` beside the binary; bundle/sign that helper beside the executable in a distribution. An explicit host `NetworkChanged` takes over path reporting and stops that helper. Hosts on other platforms should supply their native cost/path signal (Windows ConnectionCost, Linux NetworkManager); unknown stays paused. Marked fixtures inject path transitions and never start the native monitor. Short-lived CLI reads do not start speculative work.
 
 ## Account settings and stack previews
@@ -130,7 +130,7 @@ One weighted budget and six HTTP slots serve each Gmail account. Interactive ope
 
 A failed Gmail member has its own `ContentState::Failed`. Eager reading continues to the other members; `ready` and `failed` are conversation totals. Reopening retries failed members. A valid base64url body in a complete HTTP response uses its actual decoded byte count. Gmail's declared size does not attest transport completeness. Root and nested text share the manifest/depth planner; external display text follows the attachment endpoint. Byte and nesting caps still apply. With `--diagnose-http`, one sanitized line per observed MIME part reports depth, allowlisted type (`other` otherwise), filename/attachment-ID presence, declared and decoded sizes, inline presence and a fixed check name.
 
-On an unmetered path, IMAP warms **snippets**, not bodies: the newest member of each of the first 20 conversations in the visible scope. IMAP uses a separate cancellable connection, `EXAMINE`, UIDVALIDITY, UID/section/origin checks and at most 4,096 transfer bytes via partial `BODY.PEEK`. Interactive reads displace that work; changing scope or network fences obsolete completions. The durable 20-entry cache holds at most 220 characters per snippet. List and reader projections can show it while content stays `NotLoaded`; full hydration still fetches the whole part. Unsupported transfer encodings skip the preview; text decoding honors declared charsets and falls back for missing/unknown ones. Use `crypt --profile "$P" --fixture preview-timing ACCOUNT [--cancel]` on a fixture to observe the lane.
+On an unmetered path, IMAP warms **snippets**, not bodies: the newest member of each of the first 20 conversations in the visible scope. IMAP uses a separate cancellable connection, `EXAMINE`, UIDVALIDITY, UID/section/origin checks and at most 4,096 transfer bytes via partial `BODY.PEEK`. Interactive reads displace that work; changing scope or network fences obsolete completions. The durable 20-entry cache holds at most 220 characters per snippet. List and reader projections can show it while content stays `NotLoaded`; full hydration still fetches the whole part. Unsupported transfer encodings skip the preview; text decoding honors declared charsets and falls back for missing/unknown ones. Use `inboxctl --profile "$P" --fixture preview-timing ACCOUNT [--cancel]` on a fixture to observe the lane.
 
 `ReaderMessage.header.size_estimate: Option<u32>` comes from Gmail metadata `sizeEstimate` or IMAP `RFC822.SIZE`, with no body request. Older headers without an estimate remain `None`. `header.unread: bool` is the individual entry's current read flag, independent of the thread total and body cache. Source implementations constructing an `inbox_source::Entry` supply `size_estimate: None` if unavailable.
 
@@ -164,10 +164,10 @@ Read `Account.write_rights` from `Command::Directory`. It lists read, star, Arch
 
 Use the displayed revision and opening collection ID (or `@inboxes`, `@live`, `@starred`). `Action(op)` means the frozen targets, undo preimages and visible projection are durable; it does not mean the server accepted them. `NoChange` has no undo. A writer with automatic sync enabled interrupts backfill at its durable cursor and drains the account queue before resuming. Manual-sync clients submit `Sync(account)` to drain; offline clients can leave the queue on disk indefinitely.
 
-The writer probes one frozen member, claims it in SQLite, sends only the desired field delta, then rereads that member before releasing its overlay. Receipts distinguish queued, sending, uncertain (needs a probe), applied, satisfied (already true on server; no inverse), gone, conflict, waiting and canceled. Same-entry commands keep FIFO order. A five-second UI notice does not shorten the 24-hour durable undo window. Read-only consent or a locally disabled write policy is refused before enqueue with `modifyScopeRequired`; an expired grant pauses the queue, which resumes after fresh consent for the same address. An IMAP login refusal also pauses the queue across restart; `SetImapPassword { account, password }` verifies the replacement before resuming. Undo skips a member whose touched field has a newer edit and reports its conflict separately from successful members. See [CLI checks](crypt.md#provider-actions-on-test-servers).
+The writer probes one frozen member, claims it in SQLite, sends only the desired field delta, then rereads that member before releasing its overlay. Receipts distinguish queued, sending, uncertain (needs a probe), applied, satisfied (already true on server; no inverse), gone, conflict, waiting and canceled. Same-entry commands keep FIFO order. A five-second UI notice does not shorten the 24-hour durable undo window. Read-only consent or a locally disabled write policy is refused before enqueue with `modifyScopeRequired`; an expired grant pauses the queue, which resumes after fresh consent for the same address. An IMAP login refusal also pauses the queue across restart; `SetImapPassword { account, password }` verifies the replacement before resuming. Undo skips a member whose touched field has a newer edit and reports its conflict separately from successful members. See [CLI checks](inboxctl.md#provider-actions-on-test-servers).
 
 
-For an exact-message Gmail first-use check use `CompareGoogleStar { account, message }` → `GoogleStar { local, server }`, then `StarGoogleMessage { account, message }` → `Action(op)`. Both require a locally bound Gmail message and an otherwise idle mail queue. `crypt mail star-check` drives these with bounded sync, receipt inspection and guarded undo; it never acts on the whole thread.
+For an exact-message Gmail first-use check use `CompareGoogleStar { account, message }` → `GoogleStar { local, server }`, then `StarGoogleMessage { account, message }` → `Action(op)`. Both require a locally bound Gmail message and an otherwise idle mail queue. `inboxctl mail star-check` drives these with bounded sync, receipt inspection and guarded undo; it never acts on the whole thread.
 
 ## Compose, hold and submission
 
@@ -182,7 +182,7 @@ Drafts are local SQLite records, never provider drafts. No compose command accep
 | Outgoing UI | `Outgoing(id)` / `ListOutgoing(account)`; subscribe to committed outgoing changes before the initial list. `held` → `submitting` → `accepted` or `rejected`; `uncertain` needs a Sent lookup. `unconfirmed` means the lookup did not find the ID. Filing state is independent of submission state. |
 | Check or retry an unclear result | A sync or `DriveOutgoing(id)` checks Sent. Only for `unconfirmed` offer explicit `RetrySend(id)`: probe again, accept a unique match or re-arm the same frozen MIME for another ten-second hold if absent. Ambiguous/multiple matches never authorize a resend. |
 | Capability / account setup | `Directory` → `Account.rights.can_send`, `Account.identities`. Google requires modify consent. `TestSmtp { account, host, port, tls, user, password, sent, append }` verifies SMTP authentication and the selected IMAP Sent folder before saving settings. Omitted credentials explicitly link to IMAP. |
-| Developer diagnostic | `crypt mail send-check` explicitly sends between configured accounts. It never enables sending or sets the filing policy. |
+| Developer diagnostic | `inboxctl mail send-check` explicitly sends between configured accounts. It never enables sending or sets the filing policy. |
 
 For replies, Reply-To takes precedence over From. Reply-all deduplicates the original participants and omits account-owned addresses. Forwards start with no recipients and a quoted plain-text original. Both replies and forwards keep the original subject, parent Message-ID, bounded References and Gmail thread ID to stay in the original conversation.
 
@@ -297,7 +297,7 @@ pub enum UnsubscribeHow { OneClick, Mail }
 
 ### New mail and sync
 - `CheckNow(Option<account>)` checks at once and clears the backoff ("Try now"). `SetForeground(bool)`: while a window is active, every 15 s (Gmail: one history.list, 2 units); otherwise the 60 s poll. IMAP servers with IDLE report new mail as it arrives (one more connection per account, renewed every 25 minutes).
-- Coming forward (`SetForeground(true)` after false) and the network coming back (`NetworkChanged` from Offline) have a quick look for new mail (`worker/live.rs` `freshen`): per account, skipped if a round or look ended well in the last 15 s (an IDLE push's look included), if one is under way, or if the account is cooling down, failing, signed out or writing; no backoff is cleared. Gmail: one history.list. IMAP: the inbox's UIDs above the last known one, 32 at most, on a connection of its own (a round follows at once for more), and IDLE set up again if it went. Agents and crypt get the same with `SetForeground`, or an undebounced look with `CheckNow`.
+- Coming forward (`SetForeground(true)` after false) and the network coming back (`NetworkChanged` from Offline) have a quick look for new mail (`worker/live.rs` `freshen`): per account, skipped if a round or look ended well in the last 15 s (an IDLE push's look included), if one is under way, or if the account is cooling down, failing, signed out or writing; no backoff is cleared. Gmail: one history.list. IMAP: the inbox's UIDs above the last known one, 32 at most, on a connection of its own (a round follows at once for more), and IDLE set up again if it went. Agents and inboxctl get the same with `SetForeground`, or an undebounced look with `CheckNow`.
 - `Account.trouble: Option<Trouble { kind, since_ms, attempts, next_attempt_ms }>`, with kinds Offline, SignIn, Certificate, ServerRefusing, RateLimited, Unavailable, Storage and Other. `Fault::trouble_kind()` maps any failure.
 - `NewMail { after, limit }` → `Arrivals(ArrivalPage { items: [Arrival { seq, key, message, from, address, subject, preview, arrived_ms, date_ms }], last })`: messages that arrived after the account was first caught up, unread, in an inbox, not the person's own. Keep `last`.
 - `Outgoing.waiting: Option<Waiting { reason, next_try_ms }>` (held, checking, or the account's trouble kind).
@@ -427,7 +427,7 @@ Order of lookups: the known providers by domain (Gmail, Google Workspace by MX, 
 
 ## Tables by kind, and the oldest reader (round 5)
 
-`crypt --profile P schema` (read-only, no lock, works on any profile) prints `schema=N min_reader=M this_build=B` and one line per table, `table=NAME kind=derived|mail|state|precious|unknown rows=N`. `crypt --profile P schema --derived` prints only the derived tables' names, one a line, for scripts. The list is `inbox_store::TABLES`.
+`inboxctl --profile P schema` (read-only, no lock, works on any profile) prints `schema=N min_reader=M this_build=B` and one line per table, `table=NAME kind=derived|mail|state|precious|unknown rows=N`. `inboxctl --profile P schema --derived` prints only the derived tables' names, one a line, for scripts. The list is `inbox_store::TABLES`.
 
 - **derived**: worked out from the mail here (search index, list projection, completion, caches, the change feed, has-attachment marks, entry_fts of round 2). The engine may rebuild, shrink or drop them; a shrink is never a loss. correspondent (completion) is derived: round 4 removed the person's own addresses from it.
 - **mail**: the local copy of the provider's mail (entries, parts, recipients, conversations, memberships, collections, compose_headers, thread_alias, invites). Re-downloadable, but a shrink without a matching server change is a loss.
@@ -511,7 +511,7 @@ When the database is damaged:
 
 ### Schema versions and the shape check
 
-`crypt schema` also names the tables this build drops from older profiles (`inbox_store::RETIRED`, all derived) as `table=NAME kind=derived rows=gone`, so a migration check can tell them from unknown tables.
+`inboxctl schema` also names the tables this build drops from older profiles (`inbox_store::RETIRED`, all derived) as `table=NAME kind=derived rows=gone`, so a migration check can tell them from unknown tables.
 
 Version 5 is round 5's shape (label_undo, profile_repair, role_override), version 6 adds label_color (mail) and unsubscribed (precious); both have oldest reader 3. See "Tables by kind, and the oldest reader" for the check that keeps the version honest.
 
@@ -575,9 +575,9 @@ Per account, today:
 - **IMAP writes**: only for a marked fixture profile (the outbox's own query asks `profile.fixture`, and `ConfigureImapWrites` sets the folders). To turn them on for real accounts: drop that condition in `Store::next_write` (outbox.rs) after the decision below; the write policy (archive and trash folders) is already per account.
 - **Sending**: on when the transport is ready (Gmail: modify and a verified From; IMAP: authenticated SMTP).
 
-Before deciding, run from the signed app's crypt, with the second account added and synced:
+Before deciding, run from the signed app's inboxctl, with the second account added and synced:
 
-    crypt --profile <profile> delivery-check <first account> <second account> --allow-send
+    inboxctl --profile <profile> delivery-check <first account> <second account> --allow-send
 
 and look for: `pass` on all eight lines (plain, file, non-ASCII and reply, each way); `result=pass`; `test_conversations_left=0` (or the number it couldn't trash, by hand). A `fail` line names what differed (did not arrive, arrived twice, Message-ID, subject, body, To, file bytes, threading, copies in the sender's mail).
 
@@ -611,7 +611,7 @@ and look for: `pass` on all eight lines (plain, file, non-ASCII and reply, each 
 
 ### Google sign-in (B5)
 
-- The engine keeps all of this. The app, `crypt` and the agents' add_account offer it for new accounts only with `CRYPT_GOOGLE_SIGN_IN=1` (`inbox_api::google_sign_in_offered`); without it new Gmail and Workspace accounts are added with IMAP and an app password. Signing an existing Google account in again and `AuthorizeGoogleModify` are offered either way.
+- The engine keeps all of this. The app, `inboxctl` and the agents' add_account offer it for new accounts only with `CRYPT_GOOGLE_SIGN_IN=1` (`inbox_api::google_sign_in_offered`); without it new Gmail and Workspace accounts are added with IMAP and an app password. Signing an existing Google account in again and `AuthorizeGoogleModify` are offered either way.
 
 - Adding (or signing in again) asks for gmail.modify alone, the scope the app is verified for (before google/scopes it asked gmail.readonly with it). A grant that lists only gmail.readonly, from an earlier consent to this client, adds the account read-only (`write_rights.upgrade`; `AuthorizeGoogleModify` asks again) and the reply is `Answer::ConnectedReadOnly`, not a failure. Accounts that granted both refresh as before, with no new consent. Nothing ticked: Provider Permission "readDenied". An organisation's block that comes back to Inbox (admin_policy_enforced, org_internal): "adminPolicy". A refusal: "consentDenied".
 - `Engine::subscribe_sign_in()` -> `SignInProgress { request, stage: Finishing }` once the browser has come back (or the address was pasted) and the code is being exchanged: "Finishing sign-in…". CancelGoogle still stops it at once. (A subscription, not an Event: the app matches Event exhaustively.)
@@ -640,7 +640,7 @@ Not run: the Mac Studio has no container runtime (no Docker, Podman, OrbStack, C
 
 ## Portability (round 7)
 
-The engine and its crates (inbox-engine, inbox-store, inbox-source, source-gmail, source-imap, source-synthetic, inbox-mail, inbox-core) and crypt are Rust with three platform seams. inbox-mac is macOS by design and not part of the engine.
+The engine and its crates (inbox-engine, inbox-store, inbox-source, source-gmail, source-imap, source-synthetic, inbox-mail, inbox-core) and inboxctl are Rust with three platform seams. inbox-mac is macOS by design and not part of the engine.
 
 | What | macOS today | Windows | Linux |
 |---|---|---|---|
@@ -656,7 +656,7 @@ Elsewhere the engine already behaves: without a helper the path is what the app 
 |---|---|---|
 | as the Studio is | stops in C build scripts: ring (rustls's crypto) and libsqlite3-sys (bundled SQLite) find no C cross compiler, and with clang no target headers (`assert.h`) | the same |
 | inbox-core, inbox-source, inbox-mail, source-synthetic | clean | clean |
-| every engine crate and crypt, with a stand-in C compiler that writes empty objects (check links nothing) | 0 errors, 0 warnings | 0 errors, 0 warnings |
+| every engine crate and inboxctl, with a stand-in C compiler that writes empty objects (check links nothing) | 0 errors, 0 warnings | 0 errors, 0 warnings |
 | inbox-html-rune (the HTML renderer, not the engine) | E0432: fontique 0.13's fontconfig backend imports functions fontconfig-sys doesn't provide as configured (a dependency feature, not fixed here) | clean |
 
 So the Rust needs no change for either system; nothing needed fixing. A real build needs the C side: on Linux natively (or a glibc sysroot with clang or zig), for windows-gnu mingw-w64 (for ring and SQLite). Then the network path and power seams above decide how well it behaves; without them it is correct but cautious (waits for an unmetered path it is never told about).
@@ -832,7 +832,7 @@ With CONDSTORE and ENABLE, `ENABLE CONDSTORE` follows login; the complete checkp
 ## Round 10
 
 ### The first launch: safe to be wrong
-Adopting a configuration file's client (round 9) is all or nothing and runs only on the app's own start (automatic sync on) or `crypt account adopt`; never on crypt's other commands or check-migration. Per account on a file:
+Adopting a configuration file's client (round 9) is all or nothing and runs only on the app's own start (automatic sync on) or `inboxctl account adopt`; never on inboxctl's other commands or check-migration. Per account on a file:
 1. Its sign-in item is read with the keychain's user interaction off (`source_imap::secrets::without_prompts`). If macOS would have asked, it is held as `keychainWouldAsk` and nothing is written.
 2. The client's item is written and read back, prompts off. The reasons: `keychainWouldAsk`, `keychainDenied`, `keychainUnavailable`, `keychainMissing` and `keychainError`, from the OSStatus.
 3. One token refresh with the new client follows. Only when it works does the account name the client (`google_adoption` state "done"); until then it stays on its file ("trying").
@@ -854,7 +854,7 @@ Every item is a generic password in the login keychain, service `ly.anoma.inbox.
 
 Nothing else is written; nothing is removed at first launch.
 
-#### crypt first-launch-plan
+#### inboxctl first-launch-plan
 Prints what the next start does to a profile, without writing anything and without touching the keychain:
 - schema from and to, and the oldest readers;
 - tables and columns added, tables dropped;
@@ -876,7 +876,7 @@ The database is opened immutable when it has no write-ahead log (so not even `-w
 - Offer once, quietly; never automatic. One is kept at a time; removing the account removes it.
 
 ### Token and profile answers
-`oauth::token_answer` and `profile_answer` read every documented shape. Checked by `crypt parse-check`: 200 cases, no panic, no unknown shape taken as a success.
+`oauth::token_answer` and `profile_answer` read every documented shape. Checked by `inboxctl parse-check`: 200 cases, no panic, no unknown shape taken as a success.
 - `expires_in` may be a string of digits.
 - `token_type` missing or not Bearer is `invalidResponse`, not a sign-in.
 - A read-only account whose refresh lists modify is taken as read.
@@ -919,7 +919,7 @@ An interactive demand read may now go up to `BORROW` = 120 units (one threads.ge
 
 **Ended elsewhere.** If the person moves it back to the inbox on the phone before the time (or a reply arrives there and their phone's rules put it back), the next sync sees a message of it in the inbox and the snooze ends without a write. Unsnooze (the person, here) puts it back now, keeping its read state.
 
-**Facts and commands.** `Command::Snooze { key, until_ms }` → Action (the move); `Command::Unsnooze(key)`; `Command::Snoozes(Option<account>)` → `Answer::Snoozes(Vec<Snooze { a, conversation, until_ms, at_ms, label, state, returned_ms }>)`; `Command::LaterNow` (tooling: do what is due now). `SNOOZE_LABEL` is the label's name. crypt: `mail snooze A T UNTIL_MS`, `mail unsnooze A T`, `mail snoozed [A]`, `mail later-now`.
+**Facts and commands.** `Command::Snooze { key, until_ms }` → Action (the move); `Command::Unsnooze(key)`; `Command::Snoozes(Option<account>)` → `Answer::Snoozes(Vec<Snooze { a, conversation, until_ms, at_ms, label, state, returned_ms }>)`; `Command::LaterNow` (tooling: do what is due now). `SNOOZE_LABEL` is the label's name. inboxctl: `mail snooze A T UNTIL_MS`, `mail unsnooze A T`, `mail snoozed [A]`, `mail later-now`.
 
 **Schema 10** adds `snoozes` (precious). An older build ignores it: a snoozed conversation stays under "Snoozed by Inbox" until this build runs again.
 
@@ -935,7 +935,7 @@ An interactive demand read may now go up to `BORROW` = 120 units (one threads.ge
 
 **Older builds.** A build of schema 9 or older never sends a `scheduled` message (it sends only `held` and `uncertain` ones), so going back to one leaves it waiting, not sent early.
 
-**Facts and commands.** `Command::SendLater { id, revision, at_ms }` (at least 10 s ahead) → Submission; `Command::Reschedule { op, at_ms }`; `UndoSend(op)` as before; `Outgoing.scheduled_ms`, `Outgoing.released_ms`. crypt: `mail send-later DRAFT REV AT_MS`, `mail reschedule OP AT_MS`, `mail later-now`; `mail outgoing OP` prints `scheduled_ms= released_ms= late_ms=`.
+**Facts and commands.** `Command::SendLater { id, revision, at_ms }` (at least 10 s ahead) → Submission; `Command::Reschedule { op, at_ms }`; `UndoSend(op)` as before; `Outgoing.scheduled_ms`, `Outgoing.released_ms`. inboxctl: `mail send-later DRAFT REV AT_MS`, `mail reschedule OP AT_MS`, `mail later-now`; `mail outgoing OP` prints `scheduled_ms= released_ms= late_ms=`.
 
 
 ## Round 11 (the rest)
@@ -952,13 +952,13 @@ Other draft changes:
 - A conflict names the other version (`DraftChange.other`, `Draft.other_version`).
 
 ### What may touch the credential store
-- **Declared:** every crypt command declares whether it makes no credential-store call, reads, or writes. `source_imap::secrets` enforces it (a refused call is counted, and errors).
+- **Declared:** every inboxctl command declares whether it makes no credential-store call, reads, or writes. `source_imap::secrets` enforces it (a refused call is counted, and errors).
 - **Tested:** `apps/inboxctl/tests/credential_calls.rs` counts calls through a stand-in (`INBOX_TEST_CREDENTIAL_LOG`, debug builds only) and proves that `directory`, `schema`, `first-launch-plan`, `profile-facts` and the other read-only commands make none on a non-test profile.
 - **The engine's own start** (adoption, client IDs, the unfinished-sign-in sweep) touches the store only with automatic sync on.
 - **A copy of a profile:** `last-opened` records the folder a profile was started from. A database opened from another folder is a copy: read-only commands work, and anything that would use credentials or a server refuses (`profileCopy`) unless `--this-is-the-profile` is given.
 - **Reserved handles:** every item the engine writes is reserved in `pending_credential` first. The start removes only reserved items no table names (`pending_credentials_unreferenced`), with prompts off; an item it can't account for is never removed without the person asking.
 
-### crypt keychain-orphans [--remove]
+### inboxctl keychain-orphans [--remove]
 Lists the items of service `ly.anoma.inbox.imap` that no table of the profile names: account and created date, never a secret. `--remove` deletes them with prompts off; an item that would prompt is left and listed with its reason.
 
 It runs only:
@@ -977,7 +977,7 @@ It runs only:
 | -25300 | keychainMissing | keychainMissing |
 
 ### Adopt now, because the person asked
-`Command::AdoptClientNow { account }` (crypt `account adopt-now NAME`) reads the account's sign-in item with prompts allowed, off the worker's thread, then adopts as at start. It answers Configured, or the reason it is held. A held `keychainWouldAsk` is the app's cue to offer "Try again" on a button press.
+`Command::AdoptClientNow { account }` (inboxctl `account adopt-now NAME`) reads the account's sign-in item with prompts allowed, off the worker's thread, then adopts as at start. It answers Configured, or the reason it is held. A held `keychainWouldAsk` is the app's cue to offer "Try again" on a button press.
 
 ### Repairs heard late
 A repair under way is kept with the broadcast: a subscriber that comes after it began gets `Repairing` at once, and the finished repair is in `DirectoryPage.repaired`.
@@ -1040,7 +1040,7 @@ don't tell them apart; the account keeps which it was (`imap_accounts.oauth`: `"
 "builtIn"` or `"own"`). This build carries none: `microsoft_built_in()` is false and BuiltIn
 is refused `msNoBuiltInClient`. A build names one at compile time (`INBOX_MICROSOFT_APP_ID`,
 `INBOX_MICROSOFT_TENANT`, "consumers" when unset); a test profile of a debug build may name one
-in `INBOX_FIXTURE_MS_BUILT_IN` ("APP-ID[/TENANT]"). `crypt account add microsoft --name N`
+in `INBOX_FIXTURE_MS_BUILT_IN` ("APP-ID[/TENANT]"). `inboxctl account add microsoft --name N`
 without `--app` asks for the built-in one.
 
 ## Round 12: the provider's own counts during a first pass

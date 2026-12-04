@@ -31,7 +31,7 @@ use crate::web;
 
 /// The profile's service lock: a second service for the same profile must not start.
 pub(crate) const LOCK: &str = "service.lock";
-/// The exit code when another process has the profile (EX_TEMPFAIL), as crypt answers it: the
+/// The exit code when another process has the profile (EX_TEMPFAIL), as inboxctl answers it: the
 /// profile is not broken, and the caller may try again once the other program has quit.
 pub const BUSY: i32 = 75;
 /// The exit code when another service holds the service lock: one that is stopping, or one just

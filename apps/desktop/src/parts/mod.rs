@@ -10,7 +10,6 @@ pub mod brief;
 pub mod browse;
 pub mod commands;
 pub mod compose;
-pub mod gist;
 pub mod keycap;
 pub mod list;
 pub mod mark;

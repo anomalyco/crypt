@@ -41,6 +41,14 @@ pub struct KeptAnswer {
     #[serde(with = "inbox_domain::statics::vec")]
     pub changed: Vec<inbox_domain::statics::Text>,
 }
+/// Stored RFC message metadata. None for headers not retained by older profiles.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MessageHeaders {
+    pub message_id_header: Option<String>,
+    pub reply_to: Vec<String>,
+    pub list_unsubscribe: Option<String>,
+    pub delivered_to: Option<Vec<String>>,
+}
 /// What the reader can show of a message's text, on or offline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TextState {
@@ -70,6 +78,8 @@ pub struct ReaderMessage {
     /// The sender's name exactly as the message gave it (`header.from.name`, and the To and
     /// Cc names, are cleaned: stray quotes and "'Name' via List" quoting dropped).
     pub from_raw: String,
+    #[serde(default)]
+    pub headers: MessageHeaders,
     pub text: TextState,
     pub from_me: bool,
     pub header: Header,

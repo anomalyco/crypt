@@ -14,7 +14,7 @@ use markup5ever::{QualName, local_name, ns};
 const CONTRAST: f32 = 4.5;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Rgb([f32; 3]);
+pub(crate) struct Rgb(pub(crate) [f32; 3]);
 
 #[derive(Clone, Copy, Debug)]
 struct Lab {
@@ -24,7 +24,7 @@ struct Lab {
 }
 
 impl Rgb {
-    fn from_u8(c: [u8; 4]) -> Rgb {
+    pub(crate) fn from_u8(c: [u8; 4]) -> Rgb {
         Rgb([f32::from(c[0]) / 255.0, f32::from(c[1]) / 255.0, f32::from(c[2]) / 255.0])
     }
     fn lab(self) -> Lab {
@@ -40,7 +40,7 @@ impl Rgb {
         }
     }
     /// WCAG relative luminance.
-    fn luminance(self) -> f32 {
+    pub(crate) fn luminance(self) -> f32 {
         let lin = self.0.map(|c| if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) });
         0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
     }
@@ -74,13 +74,13 @@ impl Lab {
     }
 }
 
-fn contrast(a: Rgb, b: Rgb) -> f32 {
+pub(crate) fn contrast(a: Rgb, b: Rgb) -> f32 {
     let (x, y) = (a.luminance(), b.luminance());
     (x.max(y) + 0.05) / (x.min(y) + 0.05)
 }
 
 /// "rgb(1, 2, 3)" / "rgba(1, 2, 3, 0.5)" as a colour and its alpha; "transparent" has none.
-fn parse(css: &str) -> Option<(Rgb, f32)> {
+pub(crate) fn parse(css: &str) -> Option<(Rgb, f32)> {
     let inner = css.trim().strip_prefix("rgba(").or_else(|| css.trim().strip_prefix("rgb("))?.strip_suffix(')')?;
     let parts: Vec<f32> = inner.split([',', ' ', '/']).filter(|s| !s.is_empty()).filter_map(|s| s.parse().ok()).collect();
     match parts.as_slice() {
@@ -108,7 +108,7 @@ fn solid_gradient(css: &str) -> Option<Rgb> {
 }
 
 /// The colours of a gradient's stops (resolved, as rgb()/rgba()), opaque ones only; None with none.
-fn gradient_stops(css: &str) -> Option<Vec<Rgb>> {
+pub(crate) fn gradient_stops(css: &str) -> Option<Vec<Rgb>> {
     let mut out = Vec::new();
     let mut rest = css;
     while let Some(at) = rest.find("rgb") {
@@ -236,7 +236,7 @@ fn holds_only_blocked_imgs(base: &BaseDocument, id: NodeId) -> bool {
         }
         let Some(node) = base.get_node(n) else { continue };
         if let Some(el) = node.element_data() {
-            if el.attr(markup5ever::LocalName::from("data-inbox-blocked-img")).is_some() {
+            if el.attr(markup5ever::LocalName::from("data-inbox-blocked-img")).is_some() || el.attr(markup5ever::LocalName::from("data-inbox-pending-img")).is_some() {
                 found_blocked = true;
                 // Do not descend into the placeholder's own alt caption.
                 continue;
@@ -275,13 +275,17 @@ pub(crate) fn adapt(doc: &mut HtmlDocument, page: [u8; 4], text: [u8; 4], images
             continue;
         }
         let tag: &str = &el.name.local;
-        // A small dark logo on a transparent ground at the top of the mail (a wordmark made for a
-        // white page) vanished on the dark one: it gets a quiet light plate the size of the
-        // picture.
-        if !sender_dark && tag == "img" && behind.luminance() < 0.15 && sent_behind.luminance() > 0.4 && dark_logo(base, id, node) {
+        // A small dark logo on a transparent ground (a wordmark made for a white page, at the top
+        // or in a signature) vanished on the dark one: it gets a quiet light plate reaching
+        // `PLATE_PAD` past the picture, drawn as a spread shadow so nothing moves.
+        if !sender_dark && tag == "img" && el.attr(markup5ever::LocalName::from("data-inbox-pending-img")).is_none() && behind.luminance() < 0.15 && sent_behind.luminance() > 0.4 && dark_logo(base, id, node) {
             let old = el.attr(local_name!("style")).unwrap_or("").trim().trim_end_matches(';').to_owned();
             let sep = if old.is_empty() { "" } else { ";" };
-            changes.push((id, format!("{old}{sep}background-color:{PLATE} !important;border-radius:4px !important")));
+            let spread = plate_spread(node);
+            // The same outer corner, however far the plate reaches past the picture.
+            let radius = (6.0 - spread).max(1.0);
+            let shadow = if spread > 0.0 { format!("box-shadow:0 0 0 {spread:.1}px {PLATE} !important;") } else { String::new() };
+            changes.push((id, format!("{old}{sep}background-color:{PLATE} !important;{shadow}border-radius:{radius:.1}px !important")));
             continue;
         }
         if matches!(tag, "head" | "style" | "script" | "title" | "img" | "svg" | "video" | "picture" | "canvas") {
@@ -604,17 +608,60 @@ fn holds_picture(base: &BaseDocument, id: NodeId) -> bool {
 }
 
 /// The light plate behind a dark logo on the dark page: quiet, a little below white.
-const PLATE: &str = "#d4d7dc";
+pub(crate) const PLATE: &str = "#d4d7dc";
+/// How much plate a logo's ink has around it, in CSS px: a wordmark cropped to its letters had
+/// them touching the plate's edge (Ryan, 2026-12-02: the Vuori logo).
+pub(crate) const PLATE_PAD: f32 = 6.0;
 
-/// A picture that is a logo drawn dark on a transparent ground near the top of the mail: at most
-/// 360 by 120 CSS px, its top within the first 400 px, at least a fifth of it transparent, and
-/// what isn't transparent dark (mean luminance under 0.2).
+/// How far the plate reaches past the picture (a spread shadow) so its ink has `PLATE_PAD` of
+/// plate on every side: a logo drawn with transparent margins of its own needs less, none when
+/// they're that wide already (a signature's logo reached the line above it).
+pub(crate) fn plate_spread(node: &blitz_dom::Node) -> f32 {
+    let size = node.final_layout().size;
+    let Some(img) = node.element_data().and_then(|e| e.raster_image_data()) else { return PLATE_PAD };
+    let (w, h) = (img.width as usize, img.height as usize);
+    let data: &[u8] = img.data.as_ref();
+    if w == 0 || h == 0 || data.len() < w * h * 4 || size.width <= 0.0 || size.height <= 0.0 {
+        return PLATE_PAD;
+    }
+    // The ink's box in the picture's pixels, read on a grid of at most about 20,000 points.
+    let step = ((w * h) as f32 / 20_000.0).sqrt().ceil().max(1.0) as usize;
+    let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
+    for y in (0..h).step_by(step) {
+        for x in (0..w).step_by(step) {
+            if data[(y * w + x) * 4 + 3] > 40 {
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x);
+                y1 = y1.max(y);
+            }
+        }
+    }
+    if x0 > x1 || y0 > y1 {
+        return PLATE_PAD;
+    }
+    let (sx, sy) = (size.width / w as f32, size.height / h as f32);
+    let margin = [x0 as f32 * sx, (w - 1 - x1) as f32 * sx, y0 as f32 * sy, (h - 1 - y1) as f32 * sy].into_iter().fold(f32::INFINITY, f32::min);
+    // An icon in a line of words (a padlock beside a sentence) gets a key cap's edge, not a logo's
+    // margin: six pixels reached over the next word.
+    let pad = if size.width.max(size.height) <= ICON { ICON_PAD } else { PLATE_PAD };
+    (pad - margin).clamp(0.0, pad)
+}
+
+/// A picture this small (CSS px, its longer side) is an icon...
+const ICON: f32 = 24.0;
+/// ...and its plate reaches this far past its ink.
+const ICON_PAD: f32 = 2.0;
+
+/// A picture that is a logo drawn dark on a transparent ground, anywhere in the mail (a
+/// signature's wordmark at the foot vanished as a header's did): at most 360 by 120 CSS px, at
+/// least a fifth of it transparent, and what isn't transparent dark (mean luminance under 0.2).
 fn dark_logo(base: &BaseDocument, id: NodeId, node: &blitz_dom::Node) -> bool {
     let size = node.final_layout().size;
     if size.width <= 0.0 || size.height <= 0.0 || size.width > 360.0 || size.height > 120.0 {
         return false;
     }
-    if base.get_client_bounding_rect(id).is_none_or(|r| r.y > 400.0) {
+    if base.get_client_bounding_rect(id).is_none() {
         return false;
     }
     let Some(img) = node.element_data().and_then(|e| e.raster_image_data()) else { return false };
@@ -640,7 +687,7 @@ fn dark_logo(base: &BaseDocument, id: NodeId, node: &blitz_dom::Node) -> bool {
 /// Whether at least 70% of the mail's words sit on a dark ground of its own (luminance under
 /// 0.04, painted by the mail, not the page), and its light paint is at most a quarter of its
 /// dark: a dark design.
-fn own_dark(doc: &HtmlDocument) -> bool {
+pub(crate) fn own_dark(doc: &HtmlDocument) -> bool {
     let base: &BaseDocument = doc;
     let (mut on_dark, mut total) = (0usize, 0usize);
     for (_, node) in base.tree().iter() {

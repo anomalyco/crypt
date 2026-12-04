@@ -109,6 +109,13 @@ pub struct App {
     pub find: TextEdit,
     /// Effects that need a frame's Tx, taken when there was none (`App::run`).
     deferred: Vec<Effect>,
+    /// Where the open conversation's page goes, asked for before it was on screen (its page in,
+    /// its formatting not yet: shell/zen.rs reader_visible): placed in the change that first draws
+    /// it (`place_reader`).
+    reader_place: Option<(inbox_api::Key, crate::mail::Opening)>,
+    /// The conversation the reader has been placed for since it was last drawn: it's placed once,
+    /// the change that first draws it.
+    placed: Option<inbox_api::Key>,
     /// A draft deleted from the Drafts list is on its way back: it returns to the list, closed.
     quiet_back: bool,
     /// The window's width as the view last laid it out (0 before the first frame).
@@ -145,8 +152,8 @@ pub struct App {
     when_read: Option<(inbox_api::Key, Event, Instant)>,
     /// The row chosen for a list that had none (rest_cursor): not the person's choice.
     rested: Option<crate::mail::Item>,
-    /// The notice's fade as its time runs out, for the notice it belongs to.
-    pub notice_timer: Option<(u64, rune::Tween<f32>)>,
+    /// The notice's emptying bar, for the notice it belongs to.
+    pub notice_timer: Option<(u64, rune::Tween<[f32; 4]>)>,
     /// What the bar was made for: the notice, when it goes, since when it stood still.
     notice_stamp: Option<(u64, u64, Option<u64>)>,
     /// A message's notice the app keeps saying where it is (`tend_send_notice`): the notice's id,
@@ -217,6 +224,9 @@ pub struct App {
     /// The first minutes' coach (coach.rs): showing, finished or skipped once (store::Frame::coached),
     /// and due once the first account added from the first-run page has mail listed.
     pub(crate) coach: Option<crate::coach::Coach>,
+    /// The first run (onboard/): its pages in place of the app until an account of the person's
+    /// own is here, then the hand-off into the inbox.
+    pub(crate) onboard: crate::onboard::Onboard,
     coached: bool,
     coach_due: bool,
     /// An address whose sign-in waited on the browser when the app last closed (7N5).
@@ -336,8 +346,7 @@ impl App {
             })
         });
         let html_ca = inbox_api::lab_var_os!("INBOX_FIXTURE_CA").map(std::path::PathBuf::from).filter(|_| profile.fixture);
-        let html_cache = Some(profile.path.join(inbox_api::IMAGE_CACHE_DIR));
-        let mut html = Html::new(html_wake, profile.fixture, html_ca, html_cache);
+        let mut html = Html::new(html_wake, &profile.path, profile.fixture, html_ca);
         // Senders whose pictures show without asking, as kept in Settings › Images.
         html.set_trusted_senders(settings.trusted_senders.iter().cloned());
         let service_failure = crate::mailer::ServiceFailure::default();
@@ -362,6 +371,7 @@ impl App {
             coach: None,
             coached: false,
             coach_due: false,
+            onboard: crate::onboard::Onboard::default(),
             signing_in: None,
             ms_other: Vec::new(),
             ms_dirty: false,
@@ -402,6 +412,8 @@ impl App {
             query: TextEdit::new(""),
             find: TextEdit::new(""),
             deferred: Vec::new(),
+            reader_place: None,
+            placed: None,
             quiet_back: false,
             window_width: std::cell::Cell::new(0.0),
             window_height: std::cell::Cell::new(0.0),
@@ -487,6 +499,9 @@ impl App {
         app.native.prefs = mac.unwrap_or_default();
         // The mailbox the person left, before the first list is asked for (`native::session`).
         crate::native::begin(&mut app, session);
+        // Pre-warm rune::text::measure's fallback font tables once at launch (Emoji, Math, CJK,
+        // Cyrillic, Arabic) so scrolling onto the first non-ASCII subject never drops a frame.
+        let _ = rune::text::measure("\u{034F}\u{2500}\u{2728}\u{1F384}\u{FE0F}🎉∑中あ한Аب", &[], crate::parts::rows::column::ROW_TEXT, None);
         if headless {
             app.settle(Duration::from_secs(30));
         }
@@ -584,8 +599,8 @@ impl App {
         self.notice_entering.is_some()
     }
 
-    /// A new notice gets a fresh fade, one whose time stood still or goes on again one from where
-    /// it stood; none keeps none.
+    /// A new notice gets a fresh timer bar, one whose time stood still or goes on again a bar from
+    /// where it stood; none keeps none.
     fn sync_notice(&mut self) {
         let shown = self.mail.notice_time();
         let stamp = shown.map(|(id, _, due, paused)| (id, due.to_bits(), paused.map(f64::to_bits)));
@@ -598,14 +613,15 @@ impl App {
                 _ => self.notice_entering,
             };
             self.notice_stamp = stamp;
+            let region = crate::shell::notice_region(self, self.window_width.get());
             let now = self.mail.last_now();
-            // One saying something under way ("Sending…", "Undoing…") doesn't fade: what it waits
+            // One saying something under way ("Sending…", "Undoing…") has no bar: what it waits
             // for has no time to show.
             let under_way = matches!(self.mail.notice(), crate::mail::Notice::Shown { text, undo: UndoRef::None, .. } if text == crate::words::SENDING || text == crate::words::UNDOING);
             self.notice_timer = shown.filter(|_| !under_way).map(|(id, secs, due, paused)| {
                 let at = paused.unwrap_or(now);
                 let left = ((due - at) / secs.max(0.01)).clamp(0.0, 1.0) as f32;
-                (id, crate::parts::notice::timer(left, due - at, paused.is_some()))
+                (id, crate::parts::notice::timer(left, due - at, paused.is_some(), crate::parts::notice::width_for(&self.mail, region)))
             });
         }
     }
@@ -684,6 +700,56 @@ impl App {
         self.run(fx, None);
     }
 
+    /// Where the open conversation's page goes: now, where the reader is drawn, and it counts as
+    /// placed; else kept until the change that first draws it (`place_reader`). Asked for with no
+    /// conversation open (a page read ahead under the cursor), it goes nowhere.
+    fn place_page(&mut self, place: crate::mail::Opening, tx: &mut Tx) {
+        let Some(key) = self.mail.open_key().cloned() else { return };
+        if crate::shell::zen::reader_visible(self) {
+            self.scroll_reader(&place, tx);
+            self.placed = Some(key);
+        } else {
+            self.reader_place = Some((key, place));
+        }
+    }
+
+    fn scroll_reader(&self, place: &crate::mail::Opening, tx: &mut Tx) {
+        match place {
+            crate::mail::Opening::Message(id) => {
+                let (key, at) = thread::reveal_at(&self.mail, id);
+                tx.scroll_key_to(key, at);
+            }
+            crate::mail::Opening::At(y) => tx.scroll_to_y(thread::KEY, *y),
+        }
+    }
+
+    /// The change that first draws the open conversation's page (an open from the list, J or K)
+    /// draws it where it goes, never at its top first: where it was asked to go while it waited,
+    /// else where the person left it this session, else its first new or newest message
+    /// (`Mail::opening`). Placing it as the page lands wasn't enough (Ryan, 2026-12-03: a
+    /// six-message conversation opened at its first): a page read ahead under the cursor lands
+    /// before the conversation opens, with no reader to place.
+    fn place_reader(&mut self, tx: &mut Tx) {
+        let open = self.mail.open_key().filter(|_| !self.mail.composing_new()).cloned();
+        if self.reader_place.as_ref().is_some_and(|(k, _)| Some(k) != open.as_ref()) {
+            self.reader_place = None;
+        }
+        let Some(key) = open.filter(|_| crate::shell::zen::reader_visible(self)) else {
+            if self.mail.open_key().is_none() {
+                self.placed = None;
+            }
+            return;
+        };
+        if self.placed.as_ref() == Some(&key) {
+            return;
+        }
+        let place = self.reader_place.take().map(|(_, p)| p).or_else(|| self.mail.opening());
+        if let Some(p) = place {
+            self.scroll_reader(&p, tx);
+        }
+        self.placed = Some(key);
+    }
+
     /// The cursor always has a place: a list that comes up with none puts it on the first
     /// row, so the first key acts and the reader has something to preview. Returns that row.
     fn rest_cursor(&mut self) -> Option<String> {
@@ -693,6 +759,8 @@ impl App {
             return None;
         }
         let fx = self.mail.step(Event::Move(1), 0.0);
+        // Put there for the first key, not shown filled until one moves it.
+        self.mail.cursor_unshown();
         self.run(fx, None);
         self.rested = self.mail.cursor();
         self.mail.cursor().map(|i| crate::mail::item_key(&i))
@@ -921,7 +989,7 @@ impl App {
                 }
                 Effect::ScrollReader(y) => {
                     if let Some(tx) = tx.as_deref_mut() {
-                        tx.scroll_to_y(thread::KEY, y);
+                        self.place_page(crate::mail::Opening::At(y), tx);
                     }
                 }
                 Effect::RevealKey(key, at) => {
@@ -948,7 +1016,7 @@ impl App {
                 }
                 Effect::RevealMessage(id) => {
                     if let Some(tx) = tx.as_deref_mut() {
-                        tx.scroll_key_to(format!("m-{id}"), thread::FOCUS_AT);
+                        self.place_page(crate::mail::Opening::Message(id), tx);
                     }
                 }
                 // Earlier messages landed above: what was being read stays where it was drawn.
@@ -1091,6 +1159,7 @@ impl App {
         let started = Instant::now();
         let mut changed = false;
         let mut more = false;
+        let mut need_aux_drain = false;
         loop {
             if started.elapsed() > DRAIN && (!self.headless || self.realtime) {
                 more = true;
@@ -1149,13 +1218,8 @@ impl App {
                 }
                 EngineEvent::Notice(EngineNotice::Changed { revision, accounts, threads, directory, list, reader, whole_account }) => {
                     let before = self.mail.revisions();
-                    let need_aux = list || reader || whole_account || !threads.is_empty();
+                    need_aux_drain |= list || reader || whole_account || !threads.is_empty();
                     self.mail.changed(Changed { revision, accounts, threads, directory, list, reader, whole_account });
-                    if need_aux {
-                        self.ask_followups();
-                        self.ask_quiet();
-                        self.ask_snoozes();
-                    }
                     let settings = *self.mail.overlay() == Overlay::Settings;
                     self.mail.rules_mut().news(settings, inbox_core::time::now_ms());
                     if self.mail.revisions() != before || settings {
@@ -1166,7 +1230,6 @@ impl App {
                     changed = true;
                     let before = self.mail.directory().progress(&account).synced_ms;
                     if state == inbox_api::SyncState::Removed {
-                        self.html.clear_image_cache();
                         self.account_left(&account, now);
                     }
                     self.mail.sync(&account, state, &delta);
@@ -1212,10 +1275,10 @@ impl App {
                     }
                     // A read-ahead list page buffered off-screen or speculative Ahead cache fill
                     // changes nothing visible unless revisions, version, or effects moved.
-                    Some(Pending::Mail(req)) if matches!(*req, Req::View { .. } | Req::Ahead { .. } | Req::AheadBody { .. }) => {
-                        let before = (self.mail.revisions(), self.mail.list().version, self.mail.pick_rev(), self.mail.arriving());
+                    Some(Pending::Mail(req)) if matches!(*req, Req::View { .. } | Req::WarmSplit { .. } | Req::Ahead { .. } | Req::AheadBody { .. } | Req::SignIns) => {
+                        let before = (self.mail.revisions(), self.mail.list().version, self.mail.pick_rev(), self.mail.arriving(), self.mail.signins_rev());
                         let fx = self.mail.answer(*req, result, now);
-                        let moved = !fx.is_empty() || before != (self.mail.revisions(), self.mail.list().version, self.mail.pick_rev(), self.mail.arriving());
+                        let moved = !fx.is_empty() || before != (self.mail.revisions(), self.mail.list().version, self.mail.pick_rev(), self.mail.arriving(), self.mail.signins_rev());
                         if moved {
                             changed = true;
                         }
@@ -1264,6 +1327,11 @@ impl App {
                 }
             }
             self.pump();
+        }
+        if need_aux_drain {
+            self.ask_followups();
+            self.ask_quiet();
+            self.ask_snoozes();
         }
         while let Some(t) = self.transfers.as_mut() {
             match t.try_recv() {
@@ -1438,6 +1506,12 @@ impl App {
         self.profile.fixture
     }
 
+    /// True only on the initial launch frames so the root view can pre-warm Rune's isolated
+    /// layer GPU pipeline on launch instead of stalling 60 ms on the first email open or tab switch.
+    pub(crate) fn warming_gpu(&self) -> bool {
+        self.frames <= 1
+    }
+
     /// Where the person is, as one serialisable value (`mail::Place`): the mailbox, the open
     /// conversation or the cursor's, whether the keys are in it, the list's scroll and a draft
     /// open for writing. The Mac app keeps it with the window and hands it back on relaunch.
@@ -1577,7 +1651,10 @@ impl App {
         // The body's column and type, as the reader sets them for its pane's width.
         thread::set_text_size(self.mail.settings().text_size);
         let (width, body) = thread::body_column(reader, self.reader_width());
-        HtmlLook { dark: look.dark, width, scale: self.html.scale(), style: crate::html::base_style(look, body), whole: false, fold: false }
+        // In dark mode, light mode's style too: a message the dark-mode check sends to light paper
+        // is set as light mode sets it.
+        let light = look.dark.then(|| crate::html::base_style(theme::Look { dark: false, ..look }, body));
+        HtmlLook { dark: look.dark, width, scale: self.html.scale(), style: crate::html::base_style(look, body), light, whole: false, fold: false }
     }
 
     /// Brings the reader's sender HTML up to date; `now` prepares what's missing before the
@@ -1942,6 +2019,11 @@ impl App {
                     f.ways_open = false;
                     s.check_google();
                     s.run(vec![crate::mail::Effect::FocusKey("sign-in".to_owned())], None);
+                    // The first run's "Continue with Google" kept the client and goes straight on
+                    // to its sign-in (one press, not two).
+                    if std::mem::take(&mut s.accounts.form.go_on) {
+                        s.sign_in();
+                    }
                 };
                 match result {
                     Ok(Answer::GoogleClientAdded(c)) => {
@@ -2219,7 +2301,8 @@ impl App {
     /// Each frame: the coach starts once the first account's mail is listed with nothing over the
     /// list, and goes once its closing line has stayed its time.
     fn coach_tick(&mut self, now: f64, tx: &mut Tx) {
-        if self.coach_due && self.coach.is_none() && *self.mail.overlay() == Overlay::None && self.mail.directory().own() && !self.mail.list().is_empty() {
+        // After the first run's hand-off has landed (onboard::Onboard::coach_may).
+        if self.coach_due && self.coach.is_none() && *self.mail.overlay() == Overlay::None && self.mail.directory().own() && !self.mail.list().is_empty() && self.onboard.coach_may(now) {
             self.coach_due = false;
             self.coach = Some(crate::coach::Coach::new());
             // A test profile can say which app opens email links (headless runs don't ask the system).
@@ -2270,6 +2353,19 @@ impl App {
             }
             self.accounts.revision += 1;
             tx.animated();
+        }
+    }
+
+    /// Where the person is, for the coach: writing (a reply or a new message), reading a
+    /// conversation, or in the list.
+    pub(crate) fn coach_place(&self) -> crate::coach::Place {
+        use crate::coach::Place;
+        if *self.mail.reply() != crate::mail::Reply::Closed {
+            Place::Writing
+        } else if self.mail.open_key().is_some() {
+            Place::Reader
+        } else {
+            Place::List
         }
     }
 
@@ -5159,8 +5255,9 @@ impl Host for App {
     }
     fn send(&mut self, event: Event, tx: &mut Tx) {
         // The coach counts the press its lesson asks for; the event goes on as it would.
+        let at = self.coach_place();
         if let Some(c) = self.coach.as_mut()
-            && c.saw(&event, tx.clock())
+            && c.saw(&event, at, tx.clock())
         {
             // A finished lesson stays a moment, all its keys filled, before the next (coach_tick).
             if c.done_at.is_some() {
@@ -5246,6 +5343,11 @@ impl Host for App {
         let appearance = self.mail.settings().appearance;
         let wanted = self.wanted_field();
         let scope = self.mail.route().scope.clone();
+        let tab = matches!(event, Event::SetTab(_) | Event::StepTab(_));
+        let again = match &event {
+            Event::SetTab(t) => self.mail.splits_here() && self.mail.page() == format!("split-{t}"),
+            _ => false,
+        };
         // INBOX_METRICS: how long an action on several picked conversations takes to apply.
         let bulk = (self.metrics.report && self.mail.picking()).then(|| (self.mail.picked().len(), format!("{event:?}"))).filter(|(_, e)| matches!(e.as_str(), "Archive" | "Delete" | "ToggleStar" | "ToggleRead"));
         let started = Instant::now();
@@ -5265,6 +5367,21 @@ impl Host for App {
         if self.mail.route().scope != scope {
             tx.scroll_to_instant(list::KEY, 0.0, 0.0);
             self.top_until = tx.clock() + TOP_HOLD_SECS;
+        }
+        // A split opens at its top (shell/turn.rs tend scrolls it as its list lands), and stays
+        // there while its first rows settle. The chosen pill pressed again goes back to the top
+        // too, the cursor on the first row (shown only if the keys were moving it).
+        if tab {
+            self.top_until = tx.clock() + TOP_HOLD_SECS;
+        }
+        if again {
+            tx.scroll_to_instant(list::KEY, 0.0, 0.0);
+            if let Some(first) = self.mail.list().items().into_iter().next()
+                && self.mail.cursor().as_ref() != Some(&first)
+            {
+                let fx = self.mail.step(Event::Point(first), tx.clock());
+                self.run(fx, Some(tx));
+            }
         }
         if asks_for && matches!(self.mail.notice(), crate::mail::Notice::Shown { text, .. } if text == crate::words::TARGET_GONE) {
             self.swallow_until = tx.clock() + SWALLOW_SECS;
@@ -5309,6 +5426,9 @@ impl Host for App {
             self.report_reader();
         }
         self.pump();
+        if self.mail.open_key().is_some() || was_open.is_some() {
+            self.sync_html(false);
+        }
         if let Some(key) = self.rest_cursor() {
             tx.scroll_into_view(format!("{}/{key}", list::rows_key(&self.mail)));
         }
@@ -5331,6 +5451,9 @@ impl Host for App {
         if let Some(due) = self.mail.signin_tick(wall) {
             tx.wake_at(tx.clock() + (due - wall).max(250) as f64 / 1000.0);
         }
+        // A conversation opened, closed or stepped: its motion goes in this change (shell/turn.rs).
+        crate::shell::turn::tend_reader(self, tx);
+        self.place_reader(tx);
         // The menu bar and window title follow.
         crate::native::tend(self, tx);
     }
@@ -6534,36 +6657,33 @@ fn wake_for_outbox(c: &Composer, tx: &mut Tx) {
     }
 }
 
-/// A lasting problem already said (`tend_troubles`): which it is, when its notice last showed,
-/// and since when it has been over (it may come back: an account flickering between tries).
+/// A lasting problem already seen (`tend_troubles`): which it is, and since when it has been
+/// over (it may come back: an account flickering between tries).
 #[derive(Clone, Debug)]
 struct TroubleSaid {
     what: String,
-    said: f64,
     over: Option<f64>,
 }
 
-/// A problem said once is said again when the person does something that needs its account,
-/// at most this often (seconds).
-const TROUBLE_AGAIN: f64 = 60.0;
 /// One that comes back within this long of being over isn't said again (an account's tries).
 const TROUBLE_BACK: f64 = 30.0;
 /// A Try again ends (the account isn't busy) a moment before the account's state says how it
 /// went: still failing this long after, it's said again.
 const RETRY_SETTLE: f64 = 1.5;
 
-/// Lasting problems with the mail coming in (`places::troubles`): each is a notice once as it
-/// starts (or as the app opens with it); again when the person does something that needs its
-/// account (an archive, a star, a read there: at most once a minute) or a Try again they asked
-/// for ends with it still there; and its notice goes the moment it's over. Its account's own
-/// line (the drawer's foot, the right column's, Settings) says it for as long as it lasts, with
-/// the same action; nothing sits over or above the list for as long as it lasts.
+/// Lasting problems with the mail coming in (`places::troubles`): one the person must act on
+/// (sign in again, a refused password) is a notice once as it starts (or as the app opens with
+/// it), and again only when a Try again they asked for ends with it still there; its notice goes
+/// the moment it's over. One the app works through itself is never a notice. Its account's own
+/// line (the drawer's, Settings) says it for as long as it lasts, with the same action; nothing
+/// sits over or above the list, nor in the band, for as long as it lasts.
 fn tend_troubles(s: &mut App, now: f64, tx: &mut Tx) {
     if !s.mail.ready() {
         return;
     }
     let now_troubles = crate::shell::places::troubles(&s.mail);
-    let used = s.mail.take_used_accounts();
+    // Which accounts the person acted on: no longer a reason to say a problem again (said once).
+    let _used = s.mail.take_used_accounts();
     // When each Try again ended.
     for (id, ended) in &mut s.retried {
         let busy = s.accounts.busy.contains(id);
@@ -6585,7 +6705,6 @@ fn tend_troubles(s: &mut App, now: f64, tx: &mut Tx) {
     s.troubles.retain(|_, said| said.over.is_none_or(|t| now - t < TROUBLE_BACK));
     for t in &now_troubles {
         let retried = t.account.as_ref().is_some_and(|id| s.retried.iter().any(|(a, ended)| a == id && ended.is_some_and(|e| now - e >= RETRY_SETTLE)));
-        let needed = t.account.as_ref().is_some_and(|id| used.contains(id));
         let say = match s.troubles.get_mut(&t.account) {
             None => true,
             // Back soon after it was over (the account's next try): its line says it, quietly.
@@ -6595,14 +6714,20 @@ fn tend_troubles(s: &mut App, now: f64, tx: &mut Tx) {
             }
             // A different problem of the same account (not syncing, then signing in).
             Some(said) if said.what != t.what => true,
-            Some(said) => retried || (needed && now - said.said >= TROUBLE_AGAIN),
+            Some(_) => retried,
         };
+        // Only a problem the person must act on (sign in again, a refused password, a
+        // certificate) is a notice, once as it starts. One the app works through by itself (a
+        // server that doesn't answer, offline, a rate limit) is the drawer's account line's alone
+        // (Ryan, 2026-12-02: "errors should not be shown up here"). A Try again the person asked
+        // for still says how it went.
+        let say = say && (t.needs || retried);
         // The Try again is answered (said again now, or not needed): done with.
         if retried {
             s.retried.retain(|(id, _)| Some(id) != t.account.as_ref());
         }
         if say {
-            s.troubles.insert(t.account.clone(), TroubleSaid { what: t.what.clone(), said: now, over: None });
+            s.troubles.insert(t.account.clone(), TroubleSaid { what: t.what.clone(), over: None });
             fx.extend(s.mail.trouble_notice(t.words.clone(), t.action.clone(), now));
         } else if let Some(said) = s.troubles.get_mut(&t.account) {
             said.what = t.what.clone();
@@ -6767,6 +6892,7 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     }
     crate::shell::turn::tend(&s.mail, tx);
     s.magic_tick(now, tx);
+    s.onboard_tick(now, tx);
     s.coach_tick(now, tx);
     // The preview's picture finished decoding (or another file is shown): ask for the frame
     // that draws it in its place.
@@ -6956,7 +7082,7 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     // Keep the macOS display link running through active list scrolling and momentum so
     // CoreVideo isn't stopped and restarted between consecutive OS scroll events.
     #[cfg(target_os = "macos")]
-    if !s.headless && list::pacing_scroll() {
+    if !s.headless && (list::pacing_scroll() || (s.mail.open_key().is_some() && !crate::shell::zen::reader_visible(s))) {
         tx.wake_after(Duration::ZERO);
     }
     // At the list's top, what arrived above is in sight.
@@ -7063,9 +7189,6 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     if let Some(due) = s.mail.drawer_wake() {
         tx.wake_at(due.max(now));
     }
-    if let Some(wait) = s.html.reveal_wake() {
-        tx.wake_at(tx.clock() + wait.as_secs_f64() + 0.005);
-    }
     // Another conversation in the reader: Quick Look over the last one's files closes.
     if s.quick_look_over.is_some() && s.quick_look_over.as_ref() != s.mail.reader().key.as_ref() {
         s.close_quick_look();
@@ -7122,7 +7245,11 @@ pub(crate) fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
             (m.window, m.longest_poll, m.polls) = (Some(Instant::now()), Duration::ZERO, 0);
         }
     }
-    changed || picture_landed || entered || before != (s.mail.revisions(), s.accounts.revision)
+    // A conversation came on screen in a frame no input caused (its page was read): its motion
+    // goes in this change, which draws it (shell/turn.rs).
+    let reader = crate::shell::turn::tend_reader(s, tx);
+    s.place_reader(tx);
+    changed || picture_landed || entered || reader || before != (s.mail.revisions(), s.accounts.revision)
 }
 
 /// INBOX_FIXTURE_BROWSER: the folder a test's stand-in browser watches. Read only for fixture
@@ -7185,8 +7312,7 @@ pub(crate) fn init() -> App {
 /// Whether the layout shows the reader now: an open conversation, or the cursor's conversation
 /// it previews.
 fn reader_shown(mail: &Mail) -> bool {
-    // The default layout shows the open conversation, or previews the cursor's beside the list.
-    mail.open_key().is_some() || matches!(mail.cursor(), Some(crate::mail::Item::Thread(_)))
+    mail.open_key().is_some()
 }
 
 /// The person's Downloads folder, where a Save dialog for an attachment starts.

@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// The variable that brings Google's own sign-in back to adding an account: `1` offers it again in
-/// the app's Add account, `crypt account add google` and the agents' add_account. Unset (the
+/// the app's Add account, `inboxctl account add google` and the agents' add_account. Unset (the
 /// default), new Gmail and Google Workspace addresses are added with IMAP and an app password, and
 /// Google's sign-in isn't offered for them. Accounts already signed in with Google keep it either
 /// way: their sign-in again, allowing changes and their clients are unchanged.

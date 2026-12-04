@@ -34,25 +34,32 @@ impl Store {
         self.db.execute("INSERT OR IGNORE INTO arrival_base VALUES(?1,?2)", params![a, now_ms])?;
         Ok(())
     }
+    pub fn newest_arrival(&self) -> Result<i64> {
+        Ok(self.db.prepare_cached("SELECT coalesce(max(seq),0) FROM arrival")?.query_row([], |r| r.get(0))?)
+    }
     /// Arrivals after `after` (a seq), oldest first, at most `limit`: in an inbox, unread,
     /// still here. In an inbox as it's to be too: what the screener holds and a rule, a block or
     /// the person took isn't new mail while the provider has yet to confirm it. The caller drops
     /// the person's own messages.
     pub fn arrivals(&self, after: i64, limit: usize) -> Result<(Vec<ArrivalRow>, i64)> {
-        let last: i64 = self.db.query_row("SELECT coalesce(max(seq),0) FROM arrival", [], |r| r.get(0))?;
+        self.inbox_arrivals(after, limit, true)
+    }
+    /// The downloader also prepares inbox messages that were already marked read on delivery.
+    pub fn inbox_arrivals(&self, after: i64, limit: usize, unread_only: bool) -> Result<(Vec<ArrivalRow>, i64)> {
+        let last = self.newest_arrival()?;
         let rows = self
             .db
             .prepare(&format!(
                 "SELECT v.seq,v.a,v.entry,v.conversation,v.at_ms,e.date_ms,e.author,e.endpoint,c.title,e.preview FROM arrival v
                  JOIN entries e ON (e.a,e.id)=(v.a,v.entry) JOIN conversations c ON (c.a,c.id)=(e.a,e.conversation)
-                 WHERE v.seq>?1 AND e.unread
+                 WHERE v.seq>?1 AND (NOT ?3 OR e.unread)
                    AND EXISTS(SELECT 1 FROM memberships m JOIN collections b ON (b.a,b.id)=(m.a,m.box) WHERE (m.a,m.entry)=(e.a,e.id) AND b.role='inbox')
                    AND {}
-                   AND NOT EXISTS(SELECT 1 FROM collections b WHERE b.a=e.a AND b.role IN ('junk','trash') AND (SELECT l.desired FROM write_latest l WHERE (l.a,l.entry,l.field)=(e.a,e.id,'box:'||b.id)))
+                   AND NOT EXISTS(SELECT 1 FROM collections b WHERE b.a=e.a AND b.role IN ('junk','trash') AND (SELECT p.desired FROM write_job j JOIN write_group g ON g.id=j.op JOIN write_patch p ON p.j=j.j WHERE j.entry=e.id AND g.a=e.a AND p.field='box:'||b.id AND j.state IN ('queued','handed','sending','uncertain','waiting','accepted') ORDER BY j.j DESC LIMIT 1))
                  ORDER BY v.seq LIMIT ?2",
                 crate::screener::IN_INBOX
             ))?
-            .query_map(params![after, limit as i64], |r| {
+            .query_map(params![after, limit as i64, unread_only], |r| {
                 Ok(ArrivalRow {
                     seq: r.get(0)?,
                     account: r.get(1)?,

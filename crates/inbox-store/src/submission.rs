@@ -132,6 +132,10 @@ impl Store {
         if !self.db.prepare("SELECT 1 FROM pragma_table_info('submission') WHERE name='copies'")?.exists([])? {
             self.db.execute_batch("ALTER TABLE submission ADD COLUMN copies TEXT")?;
         }
+        if !self.db.prepare("SELECT 1 FROM pragma_table_info('compose_headers') WHERE name='delivered_to'")?.exists([])? {
+            self.db.execute_batch("ALTER TABLE compose_headers ADD COLUMN delivered_to TEXT")?;
+        }
+        self.init_watcher_events()?;
         self.init_schedule()?;
         Ok(())
     }
@@ -432,7 +436,7 @@ pub(super) fn headers(
     e: &str,
     h: &inbox_source::MailHeaders,
 ) -> Result<()> {
-    db.execute("INSERT INTO compose_headers(a,entry,mid,refs,reply_to,subject,delivery_addresses,bcc,unsub,unsub_post) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(a,entry) DO UPDATE SET mid=excluded.mid,refs=excluded.refs,reply_to=excluded.reply_to,subject=excluded.subject,delivery_addresses=excluded.delivery_addresses,bcc=excluded.bcc,unsub=excluded.unsub,unsub_post=excluded.unsub_post",params![a,e,h.mid,json(&h.refs)?,json(&h.reply_to)?,h.subject,json(&h.delivery_addresses)?,json(&h.bcc)?,h.unsubscribe,h.unsubscribe_post])?;
+    db.execute("INSERT INTO compose_headers(a,entry,mid,refs,reply_to,subject,delivery_addresses,bcc,unsub,unsub_post,delivered_to) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT(a,entry) DO UPDATE SET mid=excluded.mid,refs=excluded.refs,reply_to=excluded.reply_to,subject=excluded.subject,delivery_addresses=excluded.delivery_addresses,bcc=excluded.bcc,unsub=excluded.unsub,unsub_post=excluded.unsub_post,delivered_to=excluded.delivered_to",params![a,e,h.mid,json(&h.refs)?,json(&h.reply_to)?,h.subject,json(&h.delivery_addresses.addresses)?,json(&h.bcc)?,h.unsubscribe,h.unsubscribe_post,json(&h.delivery_addresses.delivered_to)?])?;
     if let Some(d) = &h.authenticated {
         db.execute("INSERT INTO mail_auth VALUES(?1,?2,?3) ON CONFLICT(a,entry) DO UPDATE SET domain=excluded.domain", params![a, e, d])?;
     }
@@ -595,7 +599,7 @@ impl Store {
                 unsubscribe: None,
                 unsubscribe_post: false,
                 bcc: p.draft.fields.bcc.clone(),
-                delivery_addresses: p.draft.fields.bcc.clone(),
+                delivery_addresses: inbox_source::DeliveryHeaders { addresses: p.draft.fields.bcc.clone(), ..Default::default() },
                 mid: p.status.mid.clone(),
                 refs: p.draft.refs,
                 reply_to: vec![],

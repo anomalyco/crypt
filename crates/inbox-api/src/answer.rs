@@ -16,14 +16,29 @@ pub struct Delta {
     #[serde(skip)]
     pub last_commit: Option<(std::time::Instant, Duration)>,
 }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum MailBatchOutcome {
+    Done(i64),
+    Unchanged,
+    NotFound,
+    NoInbox,
+    Failed(Fault),
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Answer {
+    SplitCounts(Vec<SplitCount>),
+    SplitMembers(Vec<SplitMember>),
+    SplitPage { rows: Vec<Summary>, members: Vec<SplitMember>, total: usize, more: bool, next: Option<String> },
     QuotaProbed(crate::provider::ProbeReport),
     /// A whole-mailbox action: its op (undo with UndoMail) and how many conversations it covers.
     Bulk {
         op: i64,
         conversations: usize,
     },
+    /// Per-conversation outcomes of `Command::SubmitMailBatch`, in input order.
+    MailBatch(Vec<MailBatchOutcome>),
+    MailBatchPreview { count: usize, rows: Vec<Summary> },
     Discovered(Discovery),
     DiscoveredAccount {
         discovery: Discovery,
@@ -53,6 +68,7 @@ pub enum Answer {
     /// Round 13: SignInClients's answer: Google's clients, then Microsoft's registrations.
     SignInClients(Vec<SignInClient>),
     Summaries(Vec<Summary>),
+    ConversationTriage(Vec<ConversationTriage>),
     /// (year, month 1-12, conversations), newest first.
     MonthCounts(Vec<(i32, u8, usize)>),
     /// FindInConversation's answer: the matching messages, oldest first.
@@ -113,6 +129,8 @@ pub enum Answer {
     SearchPage(SearchPage),
     /// Round 13: SearchServer's answer.
     ServerSearch(ServerSearch),
+    MessageHits { messages: Vec<MessageHit>, indexing: usize, total: usize, rows: Vec<Summary> },
+    WatchEvents { events: Vec<WatchEvent>, cursor: i64, has_more: bool },
     Located(Key),
     Reader(ReaderPage),
     Opened {

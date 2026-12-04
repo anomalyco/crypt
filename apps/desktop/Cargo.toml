@@ -62,7 +62,6 @@ rustix = { version = "=1.1.6", features = ["fs", "process"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }
 x11rb = "0.13"
-sctk-adwaita = { version = "=0.10.1", default-features = false }
 
 [features]
 # Test mode: test profiles and what they relax, loopback servers, file credentials, INBOX_TEST_*

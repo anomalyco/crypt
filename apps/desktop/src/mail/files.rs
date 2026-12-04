@@ -113,6 +113,8 @@ pub struct Files {
     thumbs: RefCell<HashMap<PathBuf, rune::Image>>,
     /// Photos decoded at the reading column's size (try/conversation-flow's grid and carousel).
     photos: RefCell<HashMap<PathBuf, rune::Image>>,
+    /// Inline `cid:` images decoded from memory for the prose reader.
+    inline_imgs: RefCell<HashMap<String, rune::Image>>,
 }
 
 /// A message with more files than this shows the first `FEW` and a row for the rest.
@@ -281,9 +283,32 @@ impl Files {
         let [w, h] = img.size()?;
         (w > 0 && h > 0).then(|| (img.pixels().clone(), [w as f32, h as f32]))
     }
-    /// How many large photos are decoded: the reader draws again when one lands.
+    /// An inline `cid:` image decoded from in-memory bytes, and its natural size in pixels.
+    pub fn inline_image(&self, key: &str, mime: &str, bytes: &[u8]) -> Option<(rune::Pixels, [f32; 2])> {
+        if bytes.is_empty() || bytes.len() as u64 > THUMB_MAX {
+            return None;
+        }
+        let m = mime.to_ascii_lowercase();
+        let svg = m.starts_with("image/svg");
+        if !svg && !matches!(m.as_str(), "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp" | "image/bmp") {
+            return None;
+        }
+        let images = self.images.as_ref()?;
+        let mut cache = self.inline_imgs.borrow_mut();
+        if cache.len() >= THUMBS_KEPT && !cache.contains_key(key) {
+            cache.clear();
+        }
+        let img = cache.entry(key.to_owned()).or_insert_with(|| if svg { images.svg(bytes.to_vec(), 240.0, 2.0) } else { images.load(bytes.to_vec()) });
+        if !img.is_ready() {
+            return None;
+        }
+        let [w, h] = img.size()?;
+        (w > 0 && h > 0).then(|| (img.pixels().clone(), [w as f32, h as f32]))
+    }
+    /// How many large photos and inline prose images are decoded: the reader draws again when one lands.
     pub fn photos_ready(&self) -> usize {
         self.photos.borrow().values().filter(|i| i.is_ready()).count()
+            + self.inline_imgs.borrow().values().filter(|i| i.is_ready()).count()
     }
     /// The picture of a fetched image, once decoded (at `PREVIEW_PT`, large enough to recognise
     /// in a file's preview), and its size in pixels. At most `THUMBS_KEPT` are kept decoded.

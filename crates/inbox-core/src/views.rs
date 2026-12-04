@@ -139,9 +139,13 @@ impl Query {
 
     /// [`Query::matches`], given whether the conversation counts as fresh.
     pub fn matches_fresh(&self, t: &Thread, fresh: bool) -> bool {
-        self.categories.is_none_or(|c| c.contains(&t.category))
-            && self.team.is_none_or(|team| t.team == team)
-            && self.invite.is_none_or(|invite| t.has_invite == invite)
+        self.matches_facets(t.category, t.team, t.has_invite, fresh)
+    }
+
+    pub fn matches_facets(&self, category: Category, team: bool, invite: bool, fresh: bool) -> bool {
+        self.categories.is_none_or(|c| c.contains(&category))
+            && self.team.is_none_or(|v| v == team)
+            && self.invite.is_none_or(|v| v == invite)
             && self.fresh.is_none_or(|f| fresh == f)
     }
 }

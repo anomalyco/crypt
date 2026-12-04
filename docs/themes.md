@@ -45,7 +45,7 @@ ending in `.json`, and not `slate` or `opencode`. Crypt reads at most 64 files o
 ```
 
 Every key but `name` is optional. A token you don't set keeps the built-in's colour, so a theme
-can change one thing. Unknown keys and tokens are errors, so a typo is caught. If an installed file uses a token Crypt has since retired, the rest of the theme loads and Settings notes which token was ignored.
+can change one thing. Unknown keys and tokens are errors, so a typo is caught rather than ignored.
 
 ### Colours
 
@@ -95,6 +95,7 @@ The names are the ones in Crypt's source (`apps/desktop/src/theme.rs`, `Ink`).
 | `tray` | An open bundle's tray. |
 | `avatar` | Initials avatars and bundle marks. In conversation turns, the fill follows the sender’s hue unless you set this token. |
 | `avatar_text` | The letters on those avatars. In turns their default also follows the sender’s hue. |
+| `turn_tint` | The fill behind your own conversation turns. By default it’s a translucent shade of your hue; set it to a colour such as `#789ac014` to use the same tint throughout that mode. |
 | `track` | A segmented control's track. |
 | `chosen` | Its chosen segment. |
 | `chosen_edge` | The chosen segment's edge. |
@@ -127,7 +128,7 @@ broken, Crypt draws OpenCode meanwhile and goes back to your theme once the file
 
 ## For agents and the command line
 
-The same controls are on MCP and `crypt` (group Appearance):
+The same controls are on MCP and `inboxctl` (group Appearance):
 
 - `list_themes`: the built-ins and your themes (id, name, what each extends, its accent), the
   files left out and why, the folder, and the chosen theme.
@@ -137,9 +138,9 @@ The same controls are on MCP and `crypt` (group Appearance):
   an existing file only with `"replace": true`. It doesn't pick the theme; `set_theme` does.
 
 ```sh
-crypt control install_theme - <<'EOF'
+inboxctl control install_theme - <<'EOF'
 {"id": "harbor", "theme": {"name": "Harbor", "extends": "slate",
   "light": {"page": "#f6f8f9", "sidebar": "oklch(0.93 0.03 215)", "accent": "#0b6a80"}}}
 EOF
-crypt control set_theme - <<< '{"value": "harbor"}'
+inboxctl control set_theme - <<< '{"value": "harbor"}'
 ```

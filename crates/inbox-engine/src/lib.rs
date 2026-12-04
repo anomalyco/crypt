@@ -11,6 +11,7 @@ mod impostor;
 pub use api::*;
 /// The test-only environment readers (inbox-source), for the app.
 pub use inbox_source::{lab_var, lab_var_os};
+pub use inbox_store::image_cache;
 pub use inbox_store::private_folder;
 pub use source_gmail::oauth::client_callback;
 #[cfg(target_os = "linux")]
@@ -40,10 +41,12 @@ pub type SignInSubscription = broadcast::Receiver<SignInProgress>;
 pub type DraftSubscription = broadcast::Receiver<DraftChange>;
 pub type RepairSubscription = broadcast::Receiver<RepairProgress>;
 pub use tokio::sync::broadcast::error::TryRecvError as SubscriptionError;
-pub const NOTICE_CAPACITY: usize = 32;
+pub const NOTICE_CAPACITY: usize = 128;
 pub struct Engine {
     tx: tm::Sender<(u64, Command, Asker, Option<RequestKey>)>,
-    reads: mpsc::SyncSender<read::Request>,
+    reads_ui: mpsc::SyncSender<read::Request>,
+    reads_bg: mpsc::SyncSender<read::Request>,
+    read_flags: Arc<read::ReadFlags>,
     rx: mpsc::Receiver<Event>,
     notices: broadcast::Receiver<Notice>,
     checks: broadcast::Sender<CheckProgress>,
@@ -68,8 +71,9 @@ impl Engine {
     pub fn start(options: Options, wake: impl Fn() + Send + Sync + 'static) -> Result<Self, Fault> {
         let (tx, commands) = tm::channel(MAX_REQUESTS);
         let (ev, rx) = mpsc::channel();
-        let (reads, read_rx) = mpsc::sync_channel(MAX_REQUESTS);
-        let read_pipe = (reads.clone(), read_rx);
+        let (reads_ui, read_ui_rx) = mpsc::sync_channel(MAX_REQUESTS);
+        let (reads_bg, read_bg_rx) = mpsc::sync_channel(MAX_REQUESTS);
+        let read_pipe = ((reads_ui.clone(), read_ui_rx), (reads_bg.clone(), read_bg_rx));
         let (notes, notices) = broadcast::channel(NOTICE_CAPACITY);
         let (checks, _) = broadcast::channel(NOTICE_CAPACITY);
         let ck = checks.clone();
@@ -89,6 +93,8 @@ impl Engine {
         // With no peers nothing asks, and the worker listens to nobody.
         let (asking, asks) = tm::channel(mesh::ASKS);
         let told = Arc::new(mesh::Told::default());
+        let read_flags = Arc::new(read::ReadFlags::default());
+        let worker_flags = read_flags.clone();
         let handle = mesh::MeshHandle::new(options.peers.is_some().then_some(asking), told.clone());
         let edge = wake_pending.clone();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
@@ -115,6 +121,7 @@ impl Engine {
                     rp_tx,
                     asks,
                     told,
+                    worker_flags,
                 )
                     && ev.send(Event::StartupFailed(f)).is_ok() {
                         wake();
@@ -126,7 +133,9 @@ impl Engine {
             .map_err(|_| Fault::Closed)?;
         Ok(Self {
             tx,
-            reads,
+            reads_ui,
+            reads_bg,
+            read_flags,
             rx,
             notices,
             outgoing,
@@ -199,8 +208,20 @@ impl Engine {
         }
         self.serial += 1;
         let id = self.serial;
-        if c.is_read() {
-            self.reads.try_send(Some((id, c))).map_err(|e| match e {
+        let ui_read = c.is_ui_read();
+        let bg_read = !ui_read
+            && (c.is_read()
+                || (matches!(c, Command::FollowUps(_))
+                    && !self.read_flags.has_followups.load(std::sync::atomic::Ordering::Acquire))
+                || (matches!(c, Command::NewMail { for_notification: true, .. })
+                    && !self.read_flags.has_arrival_gates.load(std::sync::atomic::Ordering::Acquire)));
+        if ui_read {
+            self.reads_ui.try_send(Some((id, c))).map_err(|e| match e {
+                mpsc::TrySendError::Full(_) => Fault::Full,
+                _ => Fault::Closed,
+            })?;
+        } else if bg_read {
+            self.reads_bg.try_send(Some((id, c))).map_err(|e| match e {
                 mpsc::TrySendError::Full(_) => Fault::Full,
                 _ => Fault::Closed,
             })?;

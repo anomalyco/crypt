@@ -29,6 +29,7 @@ pub(super) enum Action {
     AgentList,
     Views,
     AttachmentBytes,
+    Compose(super::compose::Tool),
     Message(super::messages::MailTool),
     MoveGoogleAccount,
     /// The person's own themes: list them with the built-ins, or install one file (`theme_controls`).
@@ -64,6 +65,7 @@ pub(super) fn commands() -> &'static [Spec] {
         all.extend(setup_controls::commands());
         all.extend(account_controls::commands());
         all.extend(mail_controls::commands());
+        all.extend(super::compose::commands());
         all.extend(super::native_controls::commands());
         all.extend(super::messages::commands());
         all.extend(additional());
@@ -381,7 +383,8 @@ pub(super) async fn call(served: &Served, agents: &Agents, caller: &Caller, spec
             let client = arguments["client"].as_str().unwrap_or_default().to_owned();
             super::signin::begin(served, Command::MoveGoogleAccount { account: account.clone(), client, paste: false }, "google", account).await
         }
-        Action::Message(tool) => Ok(tool.run(served, arguments).await.unwrap_or_else(|failure| failure)),
+        Action::Compose(tool) => Ok(tool.run(served, agents, caller, arguments).await.unwrap_or_else(|failure| failure)),
+        Action::Message(tool) => Ok(tool.run(served, &agents.profile, arguments).await.unwrap_or_else(|failure| failure)),
         Action::AttachmentBytes => read_attachment(served, arguments).await,
         Action::Views => Ok(match agents.preferences.snapshot().await {
             Ok(snapshot) => ok(

@@ -41,12 +41,13 @@ impl Store {
         }
         let mut inline_images = vec![];
         if images {
-            let refs = inbox_mail::html_body::references(&html);
             let mut size = html.len();
-            let mut stmt=self.db.prepare("SELECT d.cid,p.mime,p.original FROM mime_descriptor d JOIN parts p ON(d.a,d.entry,d.part)=(p.a,p.entry,p.id) WHERE d.a=?1 AND d.entry=?2 AND d.cid IS NOT NULL AND p.original IS NOT NULL LIMIT 32")?;
+            let mut stmt=self.db.prepare_cached("SELECT d.cid,p.mime,p.original FROM mime_descriptor d JOIN parts p ON(d.a,d.entry,d.part)=(p.a,p.entry,p.id) WHERE d.a=?1 AND d.entry=?2 AND d.cid IS NOT NULL AND p.original IS NOT NULL LIMIT 32")?;
             let mut rows = stmt.query(params![a, m])?;
+            let mut refs: Option<std::collections::BTreeSet<String>> = None;
             while let Some(r) = rows.next()? {
                 let id: String = r.get(0)?;
+                let refs = refs.get_or_insert_with(|| inbox_mail::html_body::references(&html));
                 if !refs.contains(&id) {
                     continue;
                 }
@@ -70,6 +71,29 @@ impl Store {
             inline_images,
             legacy_metadata,
         }))
+    }
+    /// A successful bounded hydrate can still contain a clipped text part or omit a referenced
+    /// inline part. Such a delivery must take the notification timeout, not the ready path.
+    pub fn arrival_body_complete(&self, a: &str, thread: &str, m: &str) -> Result<bool> {
+        let incomplete: bool = self.db.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM part_cut WHERE a=?1 AND entry=?2)
+                 OR EXISTS(SELECT 1 FROM entry_problem WHERE a=?1 AND entry=?2)
+                 OR EXISTS(SELECT 1 FROM parts WHERE a=?1 AND entry=?2 AND downloadable AND filename IS NULL AND original IS NULL)"
+        )?.query_row([a, m], |r| r.get(0))?;
+        if incomplete {
+            return Ok(false);
+        }
+        let mut stmt = self.db.prepare_cached(
+            "SELECT d.cid FROM mime_descriptor d JOIN parts p ON (p.a,p.entry,p.id)=(d.a,d.entry,d.part)
+             WHERE d.a=?1 AND d.entry=?2 AND d.cid IS NOT NULL AND p.original IS NULL"
+        )?;
+        let missing = stmt.query_map([a, m], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        if missing.is_empty() {
+            return Ok(true);
+        }
+        let Some(body) = self.html_bundle(a, thread, m, false)? else { return Ok(true) };
+        let references = inbox_mail::html_body::references(&body.html);
+        Ok(!missing.iter().any(|cid| references.contains(cid)))
     }
     pub fn cache_message_parts(
         &mut self,
