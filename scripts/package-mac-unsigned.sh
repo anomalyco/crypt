@@ -54,7 +54,6 @@ ditto -c -k --keepParent "$app" "$out/$zip"
 mkdir "$work/disk"
 ditto "$app" "$work/disk/Crypt.app"
 ln -s /Applications "$work/disk/Applications"
-cp "$(dirname "$0")/../.github/release/macos-dmg-layout.dsstore" "$work/disk/.DS_Store"
 hdiutil create -quiet -fs APFS -format UDZO -volname Crypt -srcfolder "$work/disk" "$out/$dmg"
 
 # SHA256SUMS keeps the other files' lines (the other architecture, other platforms).
