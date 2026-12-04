@@ -21,5 +21,7 @@ case "$channel" in
     release_notes "$GITHUB_SHA" "$version" >/dev/null ;;
   *) die "Unknown channel: $channel." ;;
 esac
+cli=$(bash "$(dirname "$0")/cli-name.sh")
+printf 'cli=%s\n' "$cli" >> "$GITHUB_OUTPUT"
 printf 'channel=%s\nfeed=%s\nversion=%s\n' "$channel" "$feed" "$version" >> "$GITHUB_OUTPUT"
 printf 'Crypt **%s**, build **%s**, from %s (%s).\n' "$version" "$CRYPT_BUILD_NUMBER" "$GITHUB_SHA" "$channel" >> "$GITHUB_STEP_SUMMARY"
