@@ -1,21 +1,18 @@
-//! How to add an address: which provider, how to sign in, and the IMAP and SMTP servers. The
-//! provider table (`inbox_api::providers`) answers first: the address's domain, or the first MX
-//! host that names a provider. A record answers at once where the table trusts its servers (or it
-//! has none); where it doesn't, they are looked up first (the provider's autoconfig and
-//! Thunderbird's database, https only; SRV per RFC 6186/8314), and its own are the fallback. A
-//! domain it doesn't know: autoconfig, SRV, then guesses. All of it within two seconds; what
-//! isn't known by then is left out and `complete` is false. Tests call `discover_with` with
-//! recorded answers: no live lookups at all.
+//! Discover the incoming and outgoing servers for an address. Trusted address domains answer
+//! locally. Else explicit SRV endpoints take precedence over inferred provider settings; the
+//! provider table, MX and autoconfig retain their usual fallback order. Only guess as a last resort.
+mod dns;
 use std::collections::BTreeMap;
 use std::time::Duration;
 use inbox_api::providers::{self, Host, Kind, MxPick, Password, Provider, Trust, Username};
 pub use inbox_api::provider::{AppPassword, Discovery, DiscoverySource, ProviderKind, Security, ServerSetting, SignIn, UsernameForm};
 
 /// A host name: 253 characters at most, two labels or more of lower-case letters, digits and
-/// hyphens (no label empty, over 63 characters, or leading or trailing a hyphen).
+/// hyphens (no label empty, over 63 characters, or leading or trailing a hyphen). The
+/// reserved loopback name is also a complete host, without an address-domain suffix.
 fn valid_host(host: &str) -> bool {
     let label = |l: &str| !l.is_empty() && l.len() <= 63 && !l.starts_with('-') && !l.ends_with('-') && l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-    host.len() <= 253 && host.split('.').count() >= 2 && host.split('.').all(label)
+    host == "localhost" || host.len() <= 253 && host.contains('.') && host.split('.').all(label)
 }
 /// The record's host on this address's domain, in ASCII; a fixed name as it is; None for the
 /// account's own (never filled in, guessed or shown), or a name that isn't one.
@@ -84,6 +81,7 @@ fn answer(address: &str, domain: &str, p: &Provider, source: DiscoverySource, na
         imap,
         smtp,
         source,
+        smtp_source: None,
         complete,
         reason,
     }
@@ -101,6 +99,8 @@ struct Recorded {
     delay_ms: u64,
     #[serde(default)]
     offline: bool,
+    #[serde(default)]
+    http_delay_ms: Option<u64>,
 }
 fn recorded() -> Option<Recorded> {
     let p = inbox_source::lab_var_os!("INBOX_TEST_DISCOVERY")?;
@@ -111,7 +111,7 @@ enum Fail {
     Network,
     Missing,
 }
-async fn lookup_mx(rec: &Option<Recorded>, domain: &str) -> Result<Vec<String>, Fail> {
+async fn lookup_mx(resolver: &dns::Resolver, rec: &Option<Recorded>, domain: &str) -> Result<Vec<String>, Fail> {
     if let Some(r) = rec {
         tokio::time::sleep(Duration::from_millis(r.delay_ms)).await;
         if r.offline {
@@ -119,7 +119,7 @@ async fn lookup_mx(rec: &Option<Recorded>, domain: &str) -> Result<Vec<String>, 
         }
         return r.dns.get(&format!("MX {domain}")).map(|v| v.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect()).ok_or(Fail::Missing);
     }
-    let rr = dns::query(domain, 15).await?;
+    let rr = resolver.query(domain, 15).await?;
     let mut v: Vec<(u16, String)> = rr.into_iter().filter_map(|r| match r {
         dns::Record::Mx(p, h) => Some((p, h)),
         _ => None,
@@ -130,31 +130,70 @@ async fn lookup_mx(rec: &Option<Recorded>, domain: &str) -> Result<Vec<String>, 
     }
     Ok(v.into_iter().map(|(_, h)| h).collect())
 }
-async fn lookup_srv(rec: &Option<Recorded>, name: &str) -> Result<Vec<(u16, u16, String)>, Fail> {
-    if let Some(r) = rec {
+async fn lookup_srv(resolver: &dns::Resolver, rec: &Option<Recorded>, name: &str, security: Security) -> Result<Vec<ServerSetting>, Fail> {
+    let records = if let Some(r) = rec {
         tokio::time::sleep(Duration::from_millis(r.delay_ms)).await;
         if r.offline {
             return Err(Fail::Network);
         }
-        let v = r.dns.get(&format!("SRV {name}")).ok_or(Fail::Missing)?;
-        return Ok(v.iter().filter_map(|x| Some((x[0].as_u64()? as u16, x[2].as_u64()? as u16, x[3].as_str()?.to_owned()))).collect());
+        let rows = r.dns.get(&format!("SRV {name}")).ok_or(Fail::Missing)?;
+        rows.iter().filter_map(|row| {
+            let (priority, weight, port, host): (u16, u16, u16, String) = serde_json::from_value(row.clone()).ok()?;
+            Some(dns::Record::Srv(priority, weight, port, host))
+        }).collect()
+    } else {
+        resolver.query(name, 33).await?
+    };
+    let mut candidates = Vec::new();
+    for record in records {
+        if let dns::Record::Srv(priority, weight, port, target) = record {
+            let host = target.strip_suffix('.').unwrap_or(&target).to_ascii_lowercase();
+            if port != 0 && valid_host(&host) {
+                candidates.push(Candidate { priority, weight, host, port });
+            }
+        }
     }
-    let rr = dns::query(name, 33).await?;
-    let mut v: Vec<(u16, std::cmp::Reverse<u16>, u16, String)> = rr.into_iter().filter_map(|r| match r {
-        // RFC 2782: a target of "." means the service isn't offered.
-        dns::Record::Srv(p, w, port, t) if t != "." && !t.is_empty() && port != 0 => Some((p, std::cmp::Reverse(w), port, t)),
-        _ => None,
-    }).collect();
-    // Lowest priority first, then the heaviest weight.
-    v.sort();
-    if v.is_empty() {
-        return Err(Fail::Missing);
+    candidates.sort_by_key(|c| (c.priority, std::cmp::Reverse(c.weight)));
+    let mut ordered = Vec::with_capacity(candidates.len());
+    for group in candidates.chunk_by_mut(|a, b| a.priority == b.priority) {
+        // RFC 2782: within one priority each remaining server gets a chance proportional
+        // to its weight. Start from the same canonical order for DNS and recorded answers.
+        for at in 0..group.len() {
+            let rest = &mut group[at..];
+            let idx = if rest.len() == 1 { 0 } else {
+                weighted_index(rest, uuid::Uuid::new_v4().as_u128() as u64)
+            };
+            rest.swap(0, idx);
+            let selected = &mut rest[0];
+            ordered.push(ServerSetting { host: std::mem::take(&mut selected.host), port: selected.port, security, username: UsernameForm::Address });
+        }
     }
-    Ok(v.into_iter().map(|(p, _, port, t)| (p, port, t)).collect())
+    Ok(ordered)
 }
+struct Candidate {
+    priority: u16,
+    weight: u16,
+    host: String,
+    port: u16,
+}
+
+fn weighted_index(group: &[Candidate], random: u64) -> usize {
+    let total: u64 = group.iter().map(|c| u64::from(c.weight)).sum();
+    if total == 0 {
+        return (random % group.len() as u64) as usize;
+    }
+    // Zero-weight records go first for the inclusive draw of zero (RFC 2782).
+    let draw = random % (total + 1);
+    if draw == 0 && let Some(i) = group.iter().position(|c| c.weight == 0) {
+        return i;
+    }
+    let mut sum = 0;
+    group.iter().position(|c| { sum += u64::from(c.weight); sum >= draw }).unwrap_or(0)
+}
+
 async fn fetch(rec: &Option<Recorded>, url: &str, public: bool) -> Result<String, Fail> {
     if let Some(r) = rec {
-        tokio::time::sleep(Duration::from_millis(r.delay_ms)).await;
+        tokio::time::sleep(Duration::from_millis(r.http_delay_ms.unwrap_or(r.delay_ms))).await;
         if r.offline {
             return Err(Fail::Network);
         }
@@ -240,57 +279,27 @@ fn parse_autoconfig(xml: &str) -> Option<(Option<String>, Vec<ServerSetting>, Ve
     (!imap.is_empty()).then_some((name, imap, smtp))
 }
 
-/// What the lookups found, in today's order: the first autoconfig that reads (its display name
-/// and servers), else SRV's servers (implicit TLS first).
-#[allow(clippy::type_complexity, reason = "a lookup's answer under its timeout, as tokio::join! hands it over")]
-fn found(
-    http: [&Result<Result<String, Fail>, tokio::time::error::Elapsed>; 3],
-    srv: [&Result<Result<Vec<(u16, u16, String)>, Fail>, tokio::time::error::Elapsed>; 4],
-) -> Option<(Option<String>, Vec<ServerSetting>, Vec<ServerSetting>, DiscoverySource)> {
-    for answer in http {
-        if let Ok(Ok(xml)) = answer
-            && let Some((name, imap, smtp)) = parse_autoconfig(xml)
-        {
-            return Some((name, imap, smtp, DiscoverySource::Autoconfig));
-        }
-    }
-    let settings = |answer: &Result<Result<Vec<(u16, u16, String)>, Fail>, tokio::time::error::Elapsed>, security: Security| -> Vec<ServerSetting> {
-        match answer {
-            Ok(Ok(v)) => v.iter().map(|(_, port, host)| ServerSetting { host: host.trim_end_matches('.').to_ascii_lowercase(), port: *port, security, username: UsernameForm::Address }).collect(),
-            _ => vec![],
-        }
-    };
-    let mut imap = settings(srv[0], Security::Implicit);
-    imap.extend(settings(srv[1], Security::Starttls));
-    let mut smtp = settings(srv[2], Security::Implicit);
-    smtp.extend(settings(srv[3], Security::Starttls));
-    (!imap.is_empty()).then_some((None, imap, smtp, DiscoverySource::Srv))
-}
-
 /// What can be said with no network: the provider table's answer by domain, else Unknown.
 pub fn offline(address: &str) -> Discovery {
     let address = address.trim().to_owned();
     let domain = address.rsplit_once('@').map(|(_, d)| d.trim_end_matches('.').to_ascii_lowercase()).unwrap_or_default();
     match providers::by_domain(&domain) {
         Some(p) => answer(&address, &domain, p, if needs_lookup(p) { DiscoverySource::Autoconfig } else { DiscoverySource::KnownProvider }, true),
-        None => Discovery { address, provider: ProviderKind::Unknown, provider_name: None, provider_id: None, sign_in: SignIn::Password { app_password: None }, imap: vec![], smtp: vec![], source: DiscoverySource::Guess, complete: false, reason: Some("offline") },
+        None => Discovery { address, provider: ProviderKind::Unknown, provider_name: None, provider_id: None, sign_in: SignIn::Password { app_password: None }, imap: vec![], smtp: vec![], source: DiscoverySource::Guess, smtp_source: None, complete: false, reason: Some("offline") },
     }
 }
-/// Discover an address's provider and settings, within two seconds: the provider table's answer
-/// (by domain, then by MX; an unchecked record has its servers looked up first), else the
-/// lookups' own answer, else a guess. `public`: another device asks, and only public addresses
+/// Discover an address's provider and settings within two seconds. `public`: another device asks, and only public addresses
 /// are asked for its autoconfig.
 pub async fn discover(address: &str, public: bool) -> Discovery {
     discover_with(address, public, recorded()).await
 }
 /// discover, with the answers its lookups get: `rec` (the tests'), or None for live lookups.
-#[allow(clippy::type_complexity, reason = "a DNS lookup's result under a timeout, read in one closure")]
 async fn discover_with(address: &str, public: bool, rec: Option<Recorded>) -> Discovery {
     let address = address.trim().to_owned();
     let domain = match address.rsplit_once('@') {
-        Some((l, d)) if !l.is_empty() && d.contains('.') && !d.contains(['/', ' ', ':']) => d.trim_end_matches('.').to_ascii_lowercase(),
+        Some((l, d)) if !l.is_empty() && !l.contains('@') && d.contains('.') && d.chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '-')) => d.trim_end_matches('.').to_ascii_lowercase(),
         _ => {
-            return Discovery { address, provider: ProviderKind::Unknown, provider_name: None, provider_id: None, sign_in: SignIn::Password { app_password: None }, imap: vec![], smtp: vec![], source: DiscoverySource::Guess, complete: true, reason: Some("invalidAddress") };
+            return Discovery { address, provider: ProviderKind::Unknown, provider_name: None, provider_id: None, sign_in: SignIn::Password { app_password: None }, imap: vec![], smtp: vec![], source: DiscoverySource::Guess, smtp_source: None, complete: true, reason: Some("invalidAddress") };
         }
     };
     let named = providers::by_domain(&domain);
@@ -308,17 +317,25 @@ async fn discover_with(address: &str, public: bool, rec: Option<Recorded>) -> Di
         format!("https://autoconfig.thunderbird.net/v1.1/{enc}"),
     ];
     let names = [format!("_imaps._tcp.{domain}"), format!("_imap._tcp.{domain}"), format!("_submissions._tcp.{domain}"), format!("_submission._tcp.{domain}")];
-    let (own, wellknown, ispdb, mx, imaps, imap, subs, sub) = tokio::join!(
-        tokio::time::timeout(budget, fetch(&rec, &urls[0], public)),
-        tokio::time::timeout(budget, fetch(&rec, &urls[1], public)),
-        tokio::time::timeout(budget, fetch(&rec, &urls[2], public)),
-        tokio::time::timeout(budget, lookup_mx(&rec, &domain)),
-        tokio::time::timeout(budget, lookup_srv(&rec, &names[0])),
-        tokio::time::timeout(budget, lookup_srv(&rec, &names[1])),
-        tokio::time::timeout(budget, lookup_srv(&rec, &names[2])),
-        tokio::time::timeout(budget, lookup_srv(&rec, &names[3])),
-    );
-    // How the lookups ended: any answer, network trouble, or out of time.
+    let resolver = dns::Resolver::default();
+    let lookup = |i: usize, security| tokio::time::timeout(budget, lookup_srv(&resolver, &rec, &names[i], security));
+    let srv = async {
+        tokio::join!(lookup(0, Security::Implicit), lookup(1, Security::Starttls), lookup(2, Security::Implicit), lookup(3, Security::Starttls))
+    };
+    let fallback = async {
+        tokio::join!(
+            tokio::time::timeout(budget, fetch(&rec, &urls[0], public)),
+            tokio::time::timeout(budget, fetch(&rec, &urls[1], public)),
+            tokio::time::timeout(budget, fetch(&rec, &urls[2], public)),
+            tokio::time::timeout(budget, lookup_mx(&resolver, &rec, &domain)),
+        )
+    };
+    tokio::pin!(srv, fallback);
+    // Poll both immediately, but a complete SRV pair doesn't wait for HTTPS or MX.
+    let (srv, fallback_done) = tokio::select! {
+        srv = &mut srv => (srv, None),
+        result = &mut fallback => (srv.await, Some(result)),
+    };
     fn ended<T>(r: &Result<Result<T, Fail>, tokio::time::error::Elapsed>) -> u8 {
         match r {
             Err(_) => 2,
@@ -326,54 +343,77 @@ async fn discover_with(address: &str, public: bool, rec: Option<Recorded>) -> Di
             _ => 0,
         }
     }
-    let states = [ended(&own), ended(&wellknown), ended(&ispdb), ended(&mx), ended(&imaps), ended(&imap), ended(&subs), ended(&sub)];
-    let timed_out = states.contains(&2);
-    let network = states.iter().filter(|s| **s == 1).count();
-    let tried = states.len();
-    let offline = network == tried;
-    let live = found([&own, &wellknown, &ispdb], [&imaps, &imap, &subs, &sub]);
-    // The record's answer with the lookups' servers where they found any (its account-issued
-    // server, or a pattern that made no host name, is then not needed; nothing is guessed).
-    let with_live = |p: &Provider, named: bool, (_, imap, smtp, source): (Option<String>, Vec<ServerSetting>, Vec<ServerSetting>, DiscoverySource)| {
-        let mut out = answer(&address, &domain, p, source, named);
-        out.imap = imap;
-        out.smtp = smtp;
-        if matches!(out.reason, Some("accountServer" | "notFound")) {
-            out.reason = None;
-            out.complete = true;
-        }
-        out
+    let (imaps, imap, subs, sub) = srv;
+    let srv_states = [ended(&imaps), ended(&imap), ended(&subs), ended(&sub)];
+    let settings = |a: Result<Result<Vec<ServerSetting>, Fail>, _>| a.ok().and_then(Result::ok).unwrap_or_default();
+    let mut incoming = settings(imaps);
+    incoming.extend(settings(imap));
+    let mut outgoing = settings(subs);
+    outgoing.extend(settings(sub));
+    let mut d = match named {
+        Some(p) => answer(&address, &domain, p, DiscoverySource::Autoconfig, true),
+        None => Discovery { address: address.clone(), provider: ProviderKind::Imap, provider_name: None, provider_id: None, sign_in: SignIn::Password { app_password: None }, imap: vec![], smtp: vec![], source: DiscoverySource::Guess, smtp_source: None, complete: true, reason: None },
     };
-    // A domain the table knows but doesn't trust: the lookups answer, else its own servers.
-    if let Some(p) = named {
-        if let Some(live) = live {
-            return with_live(p, true, live);
-        }
-        return answer(&address, &domain, p, DiscoverySource::Autoconfig, true);
-    }
-    // MX at a known provider decides who it is (Google Workspace, Microsoft 365, iCloud custom domains, ...).
-    if let Ok(Ok(hosts)) = &mx
-        && let Some((p, named)) = hosts.iter().find_map(|h| providers::by_mx(h).map(|pick| match pick {
-            MxPick::Provider(p) => (p, true),
-            MxPick::Servers(p) => (p, false),
-        }))
-    {
-        if !needs_lookup(p) {
-            return answer(&address, &domain, p, DiscoverySource::Mx, named);
-        }
-        if let Some(live) = live {
-            return with_live(p, named, live);
-        }
-        return answer(&address, &domain, p, DiscoverySource::Mx, named);
-    }
-    let mut d = Discovery { address: address.clone(), provider: ProviderKind::Imap, provider_name: None, provider_id: None, sign_in: SignIn::Password { app_password: None }, imap: vec![], smtp: vec![], source: DiscoverySource::Guess, complete: !timed_out && !offline, reason: if offline { Some("offline") } else if timed_out { Some("timeout") } else { None } };
-    if let Some((name, imap, smtp, source)) = live {
-        d.provider_name = name;
-        d.imap = imap;
-        d.smtp = smtp;
-        d.source = source;
+    if !incoming.is_empty() && !outgoing.is_empty() {
+        d.imap = incoming;
+        d.smtp = outgoing;
+        d.source = DiscoverySource::Srv;
+        d.complete = true;
+        d.reason = None;
         return d;
     }
+    let (own, wellknown, ispdb, mx) = match fallback_done {
+        Some(done) => done,
+        None => fallback.await,
+    };
+    let states = [ended(&own), ended(&wellknown), ended(&ispdb), ended(&mx)];
+    let offline = states.iter().chain(&srv_states).all(|s| *s == 1);
+    let timed_out = states.contains(&2) || srv_states.contains(&2);
+    let mx_provider = mx.ok().and_then(Result::ok).and_then(|hosts| hosts.iter().find_map(|h| providers::by_mx(h)));
+    let mx_provider = mx_provider.map(|pick| match pick {
+        MxPick::Provider(p) => (p, true),
+        MxPick::Servers(p) => (p, false),
+    });
+    // An MX describes delivery, not the service the user signs in to. In particular, don't
+    // select a Google/Microsoft OAuth flow for a custom domain that publishes its own IMAP.
+    let provider = named.map(|p| (p, true)).or(mx_provider);
+    if named.is_none() && incoming.is_empty() && let Some((p, named)) = mx_provider {
+        d = answer(&address, &domain, p, DiscoverySource::Mx, named);
+    }
+    let xml = [own, wellknown, ispdb].into_iter().filter_map(|r| r.ok()?.ok()).find_map(|xml| parse_autoconfig(&xml));
+    if let Some((name, imap, smtp)) = xml
+        && (provider.is_none_or(|(p, _)| needs_lookup(p)) || !incoming.is_empty())
+    {
+        if d.provider_id.is_none() {
+            d.provider_name = name;
+        }
+        d.imap = imap;
+        d.smtp = smtp;
+        d.source = DiscoverySource::Autoconfig;
+        d.reason = None;
+        d.complete = true;
+    }
+    if !incoming.is_empty() {
+        if d.smtp.is_empty() && let Some((p, named)) = mx_provider {
+            d.smtp = answer(&address, &domain, p, DiscoverySource::Mx, named).smtp;
+            d.smtp_source = Some(DiscoverySource::Mx);
+        } else if !d.smtp.is_empty() {
+            d.smtp_source = Some(d.source);
+        }
+        d.imap = incoming;
+        d.source = DiscoverySource::Srv;
+        d.reason = None;
+        d.complete = true;
+    }
+    if !outgoing.is_empty() {
+        d.smtp = outgoing;
+        d.smtp_source = (d.source != DiscoverySource::Srv).then_some(DiscoverySource::Srv);
+    }
+    if d.source != DiscoverySource::Guess {
+        return d;
+    }
+    d.complete = !offline && !timed_out;
+    d.reason = if offline { Some("offline") } else if timed_out { Some("timeout") } else { None };
     if offline {
         d.provider = ProviderKind::Unknown;
         return d;
@@ -382,108 +422,15 @@ async fn discover_with(address: &str, public: bool, rec: Option<Recorded>) -> Di
     for h in [format!("imap.{domain}"), format!("mail.{domain}")] {
         d.imap.push(ServerSetting { host: h, port: 993, security: Security::Implicit, username: UsernameForm::Address });
     }
-    for (h, p, s) in [(format!("smtp.{domain}"), 465, Security::Implicit), (format!("smtp.{domain}"), 587, Security::Starttls), (format!("mail.{domain}"), 465, Security::Implicit)] {
-        d.smtp.push(ServerSetting { host: h, port: p, security: s, username: UsernameForm::Address });
+    if d.smtp.is_empty() {
+        for (h, p, s) in [(format!("smtp.{domain}"), 465, Security::Implicit), (format!("smtp.{domain}"), 587, Security::Starttls), (format!("mail.{domain}"), 465, Security::Implicit)] {
+            d.smtp.push(ServerSetting { host: h, port: p, security: s, username: UsernameForm::Address });
+        }
     }
     if d.reason.is_none() {
         d.reason = Some("notFound");
     }
     d
-}
-
-/// A small DNS client: one question over UDP to the system's resolver, MX and SRV answers.
-mod dns {
-    use super::Fail;
-    use std::time::Duration;
-    pub enum Record {
-        Mx(u16, String),
-        Srv(u16, u16, u16, String),
-        Other,
-    }
-    fn resolver() -> Option<std::net::SocketAddr> {
-        let conf = std::fs::read_to_string("/etc/resolv.conf").ok()?;
-        conf.lines().filter_map(|l| l.trim().strip_prefix("nameserver")).filter_map(|v| v.trim().parse::<std::net::IpAddr>().ok()).map(|ip| std::net::SocketAddr::new(ip, 53)).next()
-    }
-    fn name(buf: &[u8], mut at: usize) -> Option<(String, usize)> {
-        let mut out = String::new();
-        let mut end = None;
-        for _ in 0..64 {
-            let len = *buf.get(at)? as usize;
-            if len == 0 {
-                return Some((if out.is_empty() { ".".into() } else { out }, end.unwrap_or(at + 1)));
-            }
-            if len & 0xC0 == 0xC0 {
-                let ptr = ((len & 0x3F) << 8) | *buf.get(at + 1)? as usize;
-                end.get_or_insert(at + 2);
-                at = ptr;
-                continue;
-            }
-            let label = buf.get(at + 1..at + 1 + len)?;
-            if !out.is_empty() {
-                out.push('.');
-            }
-            out.push_str(&String::from_utf8_lossy(label).to_ascii_lowercase());
-            at += 1 + len;
-        }
-        None
-    }
-    pub async fn query(domain: &str, qtype: u16) -> Result<Vec<Record>, Fail> {
-        let server = resolver().ok_or(Fail::Network)?;
-        let id: u16 = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos()) & 0xFFFF) as u16;
-        let mut q = vec![(id >> 8) as u8, id as u8, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
-        for label in domain.trim_end_matches('.').split('.') {
-            if label.is_empty() || label.len() > 63 {
-                return Err(Fail::Missing);
-            }
-            q.push(label.len() as u8);
-            q.extend_from_slice(label.as_bytes());
-        }
-        q.extend_from_slice(&[0, (qtype >> 8) as u8, qtype as u8, 0, 1]);
-        let bind: std::net::SocketAddr = if server.is_ipv6() { "[::]:0".parse().map_err(|_| Fail::Network)? } else { "0.0.0.0:0".parse().map_err(|_| Fail::Network)? };
-        let sock = tokio::net::UdpSocket::bind(bind).await.map_err(|_| Fail::Network)?;
-        sock.connect(server).await.map_err(|_| Fail::Network)?;
-        sock.send(&q).await.map_err(|_| Fail::Network)?;
-        let mut buf = vec![0u8; 4096];
-        let n = tokio::time::timeout(Duration::from_millis(1500), sock.recv(&mut buf)).await.map_err(|_| Fail::Network)?.map_err(|_| Fail::Network)?;
-        let buf = &buf[..n];
-        if buf.len() < 12 || buf[0..2] != q[0..2] {
-            return Err(Fail::Network);
-        }
-        let rcode = buf[3] & 0x0F;
-        if rcode == 3 {
-            return Err(Fail::Missing); // NXDOMAIN
-        }
-        if rcode != 0 {
-            return Err(Fail::Network);
-        }
-        let qd = u16::from_be_bytes([buf[4], buf[5]]) as usize;
-        let an = u16::from_be_bytes([buf[6], buf[7]]) as usize;
-        let mut at = 12;
-        for _ in 0..qd {
-            at = name(buf, at).ok_or(Fail::Network)?.1 + 4;
-        }
-        let mut out = vec![];
-        for _ in 0..an.min(64) {
-            let (_, next) = name(buf, at).ok_or(Fail::Network)?;
-            let h = buf.get(next..next + 10).ok_or(Fail::Network)?;
-            let ty = u16::from_be_bytes([h[0], h[1]]);
-            let len = u16::from_be_bytes([h[8], h[9]]) as usize;
-            let rdata = next + 10;
-            buf.get(rdata..rdata + len).ok_or(Fail::Network)?;
-            out.push(match ty {
-                15 if len >= 3 => Record::Mx(u16::from_be_bytes([buf[rdata], buf[rdata + 1]]), name(buf, rdata + 2).ok_or(Fail::Network)?.0),
-                33 if len >= 7 => Record::Srv(
-                    u16::from_be_bytes([buf[rdata], buf[rdata + 1]]),
-                    u16::from_be_bytes([buf[rdata + 2], buf[rdata + 3]]),
-                    u16::from_be_bytes([buf[rdata + 4], buf[rdata + 5]]),
-                    name(buf, rdata + 6).ok_or(Fail::Network)?.0,
-                ),
-                _ => Record::Other,
-            });
-            at = rdata + len;
-        }
-        Ok(out)
-    }
 }
 
 #[cfg(test)]
@@ -502,6 +449,74 @@ mod tests {
     /// What the table says an MX suffix names.
     fn mx_pick(suffix: &str) -> Option<Mx> {
         MX.binary_search_by(|(s, _)| (*s).cmp(suffix)).ok().and_then(|at| MX.get(at)).map(|(_, pick)| *pick)
+    }
+
+    fn srv_fixture(rows: &[(&str, serde_json::Value)]) -> Recorded {
+        Recorded {
+            dns: rows.iter().map(|(service, records)| (format!("SRV _{service}._tcp.custom.example"), records.as_array().cloned().unwrap_or_default())).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn srv_beats_mx_and_slow_autoconfig_and_keeps_alternatives() {
+        use serde_json::json;
+        let mut rec = srv_fixture(&[
+            ("imaps", json!([[20, 15, 993, "backup.example"], [5, 0, 9993, "IN.EXAMPLE."], [0,0,993,"bad_host.example"]])),
+            ("imap", json!([[0, 0, 143, "upgrade.example"]])),
+            ("submissions", json!([[10, 0, 2465, "submit.example"]])),
+            ("submission", json!([[0, 1, 587, "submit-upgrade.example"]])),
+        ]);
+        rec.http_delay_ms = Some(5000);
+        rec.dns.insert("MX custom.example".into(), vec![json!("aspmx.l.google.com")]);
+        let d = tokio::time::timeout(Duration::from_secs(1), discover_with("me@custom.example", false, Some(rec))).await;
+        let Ok(d) = d else { panic!("usable SRV pair waited for HTTP") };
+        assert_eq!((d.provider, d.source, d.complete, d.reason), (ProviderKind::Imap, DiscoverySource::Srv, true, None));
+        let endpoints = |s: Vec<ServerSetting>| s.into_iter().map(|s| (s.host, s.port, s.security)).collect::<Vec<_>>();
+        assert_eq!(endpoints(d.imap), [("in.example".into(), 9993, Security::Implicit), ("backup.example".into(), 993, Security::Implicit), ("upgrade.example".into(), 143, Security::Starttls)]);
+        assert_eq!(endpoints(d.smtp), [("submit.example".into(), 2465, Security::Implicit), ("submit-upgrade.example".into(), 587, Security::Starttls)]);
+    }
+
+    #[test]
+    fn weights_select_proportionally_within_one_priority() {
+        let group = [8, 2, 0].map(|weight| Candidate { priority: 10, weight, host: String::new(), port: 993 });
+        let mut picked = [0; 3];
+        for draw in 0..11 { picked[weighted_index(&group, draw)] += 1; }
+        assert_eq!(picked, [8, 2, 1]);
+    }
+
+    #[tokio::test]
+    async fn unavailable_or_invalid_targets_fall_through() {
+        use serde_json::json;
+        let rec = srv_fixture(&[
+            ("imaps", json!([[0,1,993,"."], [0,1,0,"imap.example"], [0,1,993,""], [0,1,993,"bad..example"], [0,1,993,"bad.example.."]])),
+            ("imap", json!([[5,1,1143,"alt.example."]])),
+            ("submissions", json!([[0,1,465,"."], [1,1,0,"bad.example"]])),
+            ("submission", json!([[0,1,1587,"out.example."]])),
+        ]);
+        let d = discover_with("me@custom.example", false, Some(rec)).await;
+        assert_eq!((d.imap.len(), d.smtp.len()), (1,1));
+        assert_eq!((&*d.imap[0].host, d.imap[0].port, d.imap[0].security), ("alt.example", 1143, Security::Starttls));
+        assert_eq!((&*d.smtp[0].host, d.smtp[0].port, d.smtp[0].security), ("out.example", 1587, Security::Starttls));
+    }
+
+    #[tokio::test]
+    async fn imap_survives_actual_http_timeout_without_an_outgoing_server() {
+        let mut rec = srv_fixture(&[("imaps", serde_json::json!([[0,0,993,"imap.example"]]))]);
+        rec.http_delay_ms = Some(5000);
+        let d = discover_with("me@custom.example", false, Some(rec)).await;
+        assert_eq!((d.source, d.complete, d.reason), (DiscoverySource::Srv, true, None));
+        assert!(d.smtp.is_empty());
+    }
+
+    #[tokio::test]
+    async fn smtp_srv_completes_autoconfig_when_it_only_names_imap() {
+        let mut rec = srv_fixture(&[("submissions", serde_json::json!([[0,0,8465,"send.example."]]))]);
+        rec.http.insert("https://custom.example/.well-known/autoconfig/mail/config-v1.1.xml".into(),
+            r#"<clientConfig><incomingServer type="imap"><hostname>read.example</hostname><port>993</port><socketType>SSL</socketType></incomingServer></clientConfig>"#.into());
+        let d = discover_with("me@custom.example", false, Some(rec)).await;
+        assert_eq!((d.source, d.smtp_source), (DiscoverySource::Autoconfig, Some(DiscoverySource::Srv)));
+        assert_eq!((&*d.imap[0].host, &*d.smtp[0].host, d.smtp[0].port), ("read.example", "send.example", 8465));
     }
 
     /// Every address domain the table gives out answers with that record: its id, kind, sign-in,

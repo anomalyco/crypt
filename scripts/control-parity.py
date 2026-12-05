@@ -143,6 +143,7 @@ roles = re.findall(r'"([^"]+)"', array_body(accounts, r"const ROLES:\s*\[&str;\s
 compare("set_account_role", "role", tools["set_account_role"]["inputSchema"]["properties"]["role"], roles)
 tls_wire = dict(re.findall(r"Security::(\w+)\s*=>\s*Tls::(\w+)", accounts))
 tls = [tls_wire[v] for v in variants(accounts, "Security")]
+assert set(tools["add_imap_account"]["inputSchema"]["required"]) == {"name", "user", "password"}
 imap = tools["add_imap_account"]["inputSchema"]["properties"]
 compare("add_imap_account", "tls", imap["tls"], tls)
 compare("add_imap_account", "smtp.tls", imap["smtp"]["properties"]["tls"], tls)

@@ -3,6 +3,7 @@
 //! with. Each is one existing engine command (or the directory read behind one), so dispatch's
 //! schema, tier and explicit confirm checks are all that stand between an agent and the engine.
 
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::Tier;
@@ -117,7 +118,7 @@ pub(super) fn commands() -> Vec<Spec> {
         Spec {
             group: "Accounts",
             name: "add_imap_account",
-            description: "Adds an IMAP account, checking its incoming server before keeping it; nothing is added if the sign-in fails. The password is kept in Crypt's own credential store. New Gmail and Google Workspace accounts come here too, with an app password (imap.gmail.com, port 993, Implicit); Microsoft accounts are added with add_account.",
+            description: "Adds an IMAP account after checking its sign-in. Omit server settings to discover them from the email address (including DNS SRV), or override individual incoming settings and the outgoing server. Gmail requires an app password; use add_account for Microsoft.",
             tier: Tier::Manage,
             confirm: false,
             schema: object(json!({
@@ -149,8 +150,8 @@ pub(super) fn commands() -> Vec<Spec> {
                     "additionalProperties": false,
                     "description": "The From name and address new mail starts from, when they differ from the account's sign-in."
                 }
-            }), &["name", "host", "port", "tls", "user", "password"]),
-            action: Action::Engine(add_imap),
+            }), &["name", "user", "password"]),
+            action: Action::AddImap,
         },
         Spec {
             group: "Google clients",
@@ -210,33 +211,89 @@ pub(super) fn commands() -> Vec<Spec> {
     ]
 }
 
-/// An IMAP account as the engine's Add takes it: only the parts a caller may name, never a
-/// certificate path or the fixture's files.
-fn add_imap(arguments: &Value) -> Value {
-    let smtp = match arguments.get("smtp") {
-        Some(smtp) => json!({
-            "host": smtp["host"],
-            "port": smtp["port"],
-            "tls": smtp["tls"],
-            "chosen": true
-        }),
-        None => Value::Null,
+#[derive(Deserialize)]
+struct ImapRequest {
+    name: String,
+    user: String,
+    password: zeroize::Zeroizing<String>,
+    host: Option<String>,
+    port: Option<u16>,
+    tls: Option<inbox_api::Tls>,
+    identity: Option<inbox_api::MailIdentity>,
+    smtp: Option<inbox_api::SmtpServer>,
+    #[serde(default)]
+    receive_only: bool,
+}
+
+impl ImapRequest {
+    fn needs_lookup(&self) -> bool {
+        self.host.is_none() || self.port.is_none() || self.tls.is_none() || self.smtp.is_none() && !self.receive_only
+    }
+
+    fn address(&self) -> Option<&str> {
+        std::iter::once(self.user.as_str()).chain(self.identity.as_ref().map(|i| i.address.as_str())).find(|a| {
+            !a.contains(char::is_whitespace) && a.split_once('@').is_some_and(|(user, domain)|
+                !user.is_empty() && domain.contains('.') && domain.chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '-')))
+        })
+    }
+
+    fn resolve(self, discovery: Option<inbox_api::Discovery>) -> Result<(inbox_api::AccountInput, Value), &'static str> {
+        use inbox_api::{AccountInput, DiscoverySource, ImapInput, Security, SmtpServer, Tls};
+        let tls_mode = |s: Security| match s { Security::Implicit => Tls::Implicit, Security::Starttls => Tls::Starttls };
+        let found = discovery.as_ref();
+        let incoming = found.filter(|d| d.source != DiscoverySource::Guess).and_then(|d| d.imap.first());
+        let imap_discovered = self.host.is_none() || self.port.is_none() || self.tls.is_none();
+        let outgoing_source = found.map(|d| d.smtp_source.unwrap_or(d.source)).filter(|s| *s != DiscoverySource::Guess);
+        let mut discovery_source = found.filter(|_| imap_discovered).map(|d| d.source);
+        let missing = "Couldn't discover IMAP settings. Supply host, port and tls.";
+        let host = self.host.or_else(|| incoming.map(|s| s.host.clone())).ok_or(missing)?;
+        let port = self.port.or_else(|| incoming.map(|s| s.port)).ok_or(missing)?;
+        let tls = self.tls.or_else(|| incoming.map(|s| tls_mode(s.security))).ok_or(missing)?;
+        let smtp = if self.receive_only {
+            None
+        } else if let Some(smtp) = self.smtp {
+            Some(SmtpServer { chosen: true, ..smtp })
+        } else {
+            found.and_then(|d| d.smtp.first()).filter(|_| outgoing_source.is_some()).map(|s| {
+                discovery_source = discovery_source.or(outgoing_source);
+                SmtpServer { host: s.host.clone(), port: s.port, tls: tls_mode(s.security), chosen: true }
+            })
+        };
+        let used = json!({
+            "answer": "Connected",
+            "imap": { "host": host, "port": port, "tls": tls },
+            "smtp": smtp.as_ref().map(|s| json!({"host": s.host, "port": s.port, "tls": s.tls})),
+            "discovery_source": discovery_source
+        });
+        let connection = ImapInput { name: self.name, user: self.user, password: self.password, host, port, tls,
+            test_ca: None, fixture_secret_file: false, smtp, receive_only: self.receive_only };
+        let account = match self.identity {
+            Some(identity) => AccountInput::ImapWithIdentity { connection, identity },
+            None => AccountInput::Imap(connection),
+        };
+        Ok((account, used))
+    }
+}
+
+pub(super) async fn add_imap(served: &crate::http::Served, args: &Value) -> Value {
+    use super::tools::{fault_words, ok, refusal};
+    use inbox_api::{Answer, Command};
+    let Ok(request) = ImapRequest::deserialize(args) else { return refusal("Invalid IMAP settings.") };
+    let found = if request.needs_lookup() && let Some(address) = request.address() {
+        match super::ask(served, Command::Discover { address: address.to_owned() }).await {
+            Ok(Answer::Discovered(d)) => Some(d),
+            Err(fault) => return refusal(fault_words(&fault)),
+            _ => return refusal("Crypt couldn't read the discovered settings."),
+        }
+    } else { None };
+    let (account, used) = match request.resolve(found) {
+        Ok(resolved) => resolved,
+        Err(why) => return refusal(why),
     };
-    let connection = json!({
-        "name": arguments["name"],
-        "host": arguments["host"],
-        "user": arguments["user"],
-        "port": arguments["port"],
-        "tls": arguments["tls"],
-        "password": arguments["password"],
-        "test_ca": Value::Null,
-        "fixture_secret_file": false,
-        "smtp": smtp,
-        "receive_only": arguments["receive_only"].as_bool().unwrap_or(false)
-    });
-    match arguments.get("identity") {
-        Some(identity) => json!({ "Add": { "ImapWithIdentity": { "connection": connection, "identity": identity } } }),
-        None => json!({ "Add": { "Imap": connection } }),
+    match super::ask(served, Command::Add(account)).await {
+        Ok(Answer::Connected) => ok(used),
+        Err(fault) => refusal(fault_words(&fault)),
+        _ => refusal("Crypt couldn't confirm the account was added."),
     }
 }
 
@@ -255,5 +312,33 @@ fn optional(arguments: &Value, key: &str) -> Value {
     match arguments.get(key) {
         Some(value) => value.clone(),
         None => Value::Null,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use inbox_api::{Discovery, DiscoverySource, ProviderKind, Security, ServerSetting, SignIn, UsernameForm};
+
+    #[test]
+    fn a_published_smtp_record_does_not_turn_an_imap_guess_into_a_server() -> Result<(), Box<dyn std::error::Error>> {
+        let server = |host: &str, port| ServerSetting { host: host.into(), port, security: Security::Implicit, username: UsernameForm::Address };
+        let found = Discovery {
+            address: "me@custom.example".into(), provider: ProviderKind::Imap, provider_id: None, provider_name: None,
+            sign_in: SignIn::Password { app_password: None }, imap: vec![server("imap.custom.example",993)],
+            smtp: vec![server("out.example",8465)], source: DiscoverySource::Guess, smtp_source: Some(DiscoverySource::Srv),
+            complete: true, reason: Some("notFound"),
+        };
+        let mut args = json!({"name":"Test","user":"me@custom.example","password":"fixture"});
+        assert!(ImapRequest::deserialize(&args)?.resolve(Some(found.clone())).is_err());
+        args["host"] = json!("manual.example");
+        args["port"] = json!(143);
+        args["tls"] = json!("Starttls");
+        let (_, used) = ImapRequest::deserialize(&args)?.resolve(Some(found))?;
+        assert_eq!(used["imap"], json!({"host":"manual.example","port":143,"tls":"Starttls"}));
+        assert_eq!(used["smtp"], json!({"host":"out.example","port":8465,"tls":"Implicit"}));
+        assert_eq!(used["discovery_source"], "Srv");
+        assert!(used.get("password").is_none());
+        Ok(())
     }
 }

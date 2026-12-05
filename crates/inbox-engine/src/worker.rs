@@ -2875,7 +2875,7 @@ impl Worker {
     fn dial(
         &mut self,
         id: u64,
-        input: ImapInput,
+        mut input: ImapInput,
         mode: DialMode,
         identity: Option<MailIdentity>,
         public: bool,
@@ -2904,6 +2904,11 @@ impl Worker {
             && (!self.fixture || !source_imap::loopback(&input.host))
         {
             return Err(Fault::Invalid);
+        }
+        // A local tool cannot supply a CA path. In a loopback fixture it uses the same
+        // test root as the desktop form; the TLS hostname check still runs.
+        if self.fixture && !public && input.test_ca.is_none() {
+            input.test_ca = inbox_source::lab_var_os!("INBOX_FIXTURE_CA").map(PathBuf::from);
         }
         if add
             && (self.google_config(&input.name)?.is_some()

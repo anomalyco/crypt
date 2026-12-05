@@ -81,6 +81,9 @@ pub struct Discovery {
     pub imap: Vec<ServerSetting>,
     pub smtp: Vec<ServerSetting>,
     pub source: DiscoverySource,
+    /// When SMTP came from a different lookup than IMAP. Absent in older answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smtp_source: Option<DiscoverySource>,
     pub complete: bool,
     /// Why not complete: "offline" | "timeout"; or "notFound", "bridgeRequired", "invalidAddress".
     #[serde(default, with = "inbox_domain::statics::opt")]

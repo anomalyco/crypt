@@ -29,6 +29,9 @@ tokio = { version = "=1.54.1", features = ["net", "time", "sync", "io-util", "ma
 uuid = { version = "=1.29.3", features = ["v4"] }
 zeroize = "=1.9.2"
 
+[target.'cfg(windows)'.dependencies]
+inbox-platform.workspace = true
+
 [dev-dependencies]
 # The catalog's recorded-answer checks (discover.rs) run discovery on a runtime of their own.
 tokio = { version = "=1.54.1", features = ["rt", "net", "time", "sync", "io-util", "macros"] }

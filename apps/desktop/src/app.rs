@@ -4677,6 +4677,7 @@ impl App {
                     imap: Vec::new(),
                     smtp: Vec::new(),
                     source: inbox_api::DiscoverySource::Guess,
+                    smtp_source: None,
                     complete: false,
                     reason: Some("timeout"),
                 },
