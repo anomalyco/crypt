@@ -19,6 +19,10 @@ pub use win_fs::roaming_app_data;
 mod win_proc;
 #[cfg(target_os = "windows")]
 mod win_sys;
+#[cfg(windows)]
+mod win_dns;
+#[cfg(windows)]
+pub use win_dns::{MailDnsRecord, mail_dns};
 
 #[cfg(target_os = "linux")]
 mod linux_desktop;

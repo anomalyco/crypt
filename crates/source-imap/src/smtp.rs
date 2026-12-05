@@ -160,6 +160,19 @@ fn classify(e: lettre::transport::smtp::Error) -> Error {
     if std::env::var_os("INBOX_LOG").is_some() {
         eprintln!("source-imap: SMTP error without a status: transient={} permanent={} client={}", e.is_transient(), e.is_permanent(), e.is_client());
     }
+    // Lettre wraps a rustls handshake failure in a connection io::Error. A bad
+    // certificate is not an unreachable SMTP server (including after STARTTLS).
+    use std::error::Error as _;
+    let mut source = e.source();
+    while let Some(err) = source {
+        let cause = err.downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::get_ref)
+            .and_then(|tls| tls.downcast_ref::<rustls::Error>());
+        if matches!(cause, Some(rustls::Error::InvalidCertificate(_) | rustls::Error::NoCertificatesPresented)) {
+            return Error::Tls;
+        }
+        source = err.source();
+    }
     if e.is_tls() {
         Error::Tls
     } else if e.to_string().starts_with("Connection error") {

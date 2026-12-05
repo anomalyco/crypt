@@ -5632,6 +5632,7 @@ dependencies = [
  "inbox-api",
  "inbox-domain",
  "inbox-mail",
+ "inbox-platform",
  "inbox-source",
  "mail-parser",
  "oauth2",

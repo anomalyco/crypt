@@ -32,6 +32,7 @@ pub(super) enum Action {
     Compose(super::compose::Tool),
     Message(super::messages::MailTool),
     MoveGoogleAccount,
+    AddImap,
     /// The person's own themes: list them with the built-ins, or install one file (`theme_controls`).
     Themes {
         install: bool,
@@ -378,6 +379,7 @@ pub(super) async fn call(served: &Served, agents: &Agents, caller: &Caller, spec
             Ok(value) => Ok(ok(value)),
             Err(why) => Ok(refusal(why)),
         },
+        Action::AddImap => Ok(account_controls::add_imap(served, arguments).await),
         Action::MoveGoogleAccount => {
             let account = arguments["account"].as_str().unwrap_or_default().to_owned();
             let client = arguments["client"].as_str().unwrap_or_default().to_owned();

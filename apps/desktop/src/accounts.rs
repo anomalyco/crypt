@@ -131,7 +131,7 @@ pub struct Discovery {
     /// What the form says about it before the password ("Couldn't find the mail server for
     /// example.com. Fill it in below."), when there's something to say.
     pub note: Option<String>,
-    /// The server settings open: the engine couldn't tell (and only then).
+    /// Show the editable server settings when discovery needs help or DNS named the servers.
     pub open_server: bool,
     /// Its outgoing server as found (host, port, STARTTLS), set up with the account (IMAP).
     pub smtp: Option<(String, u16, bool)>,
@@ -177,11 +177,12 @@ pub fn from_engine(d: inbox_api::Discovery) -> Discovery {
         }
     };
     let smtp = d.smtp.first().map(|s| (s.host.clone(), s.port, s.security == inbox_api::Security::Starttls));
+    let srv = d.source == DiscoverySource::Srv || d.smtp_source == Some(DiscoverySource::Srv);
     let mut by_password = None;
     let provider = match d.provider {
         ProviderKind::Google => {
             let app = AppPassword { words: crate::words::APP_PASSWORD_GMAIL, url: GOOGLE_APP_PASSWORDS.to_owned() };
-            by_password = (!d.imap.is_empty()).then(|| Box::new(Discovery { provider: imap(Some(app)), source, note: None, open_server: false, smtp: smtp.clone(), by_password: None, id: d.provider_id.clone(), no_imap: false }));
+            by_password = (!d.imap.is_empty()).then(|| Box::new(Discovery { provider: imap(Some(app)), source, note: None, open_server: srv, smtp: smtp.clone(), by_password: None, id: d.provider_id.clone(), no_imap: false }));
             Provider::Google
         }
         ProviderKind::Microsoft => Provider::Microsoft,
@@ -206,7 +207,7 @@ pub fn from_engine(d: inbox_api::Discovery) -> Discovery {
         _ if unsure => Some(crate::words::fill(crate::words::NO_SERVER_FOUND, &[("domain", &domain)])),
         _ => None,
     };
-    Discovery { provider, source, note, open_server: unsure || own_server || own_username, smtp, by_password, id: d.provider_id, no_imap: d.reason == Some("noImap") }
+    Discovery { provider, source, note, open_server: srv || unsure || own_server || own_username, smtp, by_password, id: d.provider_id, no_imap: d.reason == Some("noImap") }
 }
 
 /// A test profile's Gmail servers are its stand-in's (INBOX_GMAIL_IMAP and INBOX_GMAIL_SMTP,
@@ -1196,6 +1197,41 @@ mod catalog {
     use super::{Provider, from_engine};
     use inbox_api::providers::{Kind, PROVIDERS};
 
+    #[test]
+    fn srv_settings_are_editable_in_the_shared_password_form() {
+        use super::{Field, Form, Security};
+        let server = |host: &str, port, security| inbox_api::ServerSetting {
+            host: host.into(), port, security, username: inbox_api::UsernameForm::Address,
+        };
+        let address = "me@custom.example";
+        let mut form = Form::default();
+        form.address.replace_text(address.to_owned());
+        form.discovery = Some(from_engine(inbox_api::Discovery {
+            address: address.into(), provider: inbox_api::ProviderKind::Imap, provider_name: None, provider_id: None,
+            sign_in: inbox_api::SignIn::Password { app_password: None }, source: inbox_api::DiscoverySource::Srv,
+            smtp_source: None, complete: true, reason: None,
+            imap: vec![server("read.custom.example", 1993, inbox_api::Security::Implicit)],
+            smtp: vec![server("send.custom.example", 1587, inbox_api::Security::Starttls)],
+        }));
+        form.use_password();
+        assert!(form.show_server && !form.known());
+        assert_eq!(crate::onboard::route(&form, false), crate::onboard::Stage::Other);
+        assert_eq!((&*form.server.text, &*form.port.text, form.security), ("read.custom.example", "1993", Security::Tls));
+        assert_eq!((&*form.out_server.text, &*form.out_port.text, form.out_security), ("send.custom.example", "1587", Security::Starttls));
+        for (field, text) in [(Field::Server, "my.example"), (Field::Port, "143"), (Field::OutServer, "out.example"), (Field::OutPort, "465"), (Field::Password, "fixture")] {
+            form.edit(field).replace_text(text.to_owned());
+            form.edited(field);
+        }
+        form.security = Security::Starttls;
+        form.out_security = Security::Tls;
+        let Ok(input) = form.input(false, None) else { panic!("edited form should submit") };
+        let Some(smtp) = input.smtp else { panic!("missing SMTP") };
+        assert_eq!((input.host.as_str(), input.port), ("my.example", 143));
+        assert!(matches!(input.tls, inbox_api::Tls::Starttls));
+        assert_eq!((smtp.host.as_str(), smtp.port), ("out.example", 465));
+        assert!(matches!(smtp.tls, inbox_api::Tls::Implicit));
+    }
+
     /// Every provider with no IMAP, or only through a bridge, as discovery answers it: its one
     /// sentence, and no server to try.
     #[test]
@@ -1212,6 +1248,7 @@ mod catalog {
                 imap: vec![],
                 smtp: vec![],
                 source: inbox_api::DiscoverySource::KnownProvider,
+                smtp_source: None,
                 complete: true,
                 reason: Some(if bridge { "bridgeRequired" } else { "noImap" }),
             });
