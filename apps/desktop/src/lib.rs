@@ -54,6 +54,7 @@ pub mod html;
 pub mod host;
 pub mod icons;
 pub mod logos;
+pub mod keybindings;
 pub mod keys;
 pub mod layout;
 pub mod mailer;

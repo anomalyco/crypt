@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use inbox_core::scope::Scope;
+
 use super::Tier;
 
 /// The list in a profile, and the file written beside it before it is renamed in.
@@ -33,6 +35,9 @@ pub struct Client {
     /// May change the setup.
     #[serde(default)]
     pub manage: bool,
+    /// What of the mail it may see and change: all of it when nothing is named.
+    #[serde(default)]
+    pub scope: Scope,
     /// When it first and last connected, Unix ms.
     pub first_ms: i64,
     pub seen_ms: i64,
@@ -83,7 +88,7 @@ impl Clients {
                     let Some((at, _)) = state.rows.iter().enumerate().min_by_key(|(_, c)| c.seen_ms) else { break };
                     state.rows.remove(at);
                 }
-                let row = Client { id, name, send: false, manage: false, first_ms: now, seen_ms: now };
+                let row = Client { id, name, send: false, manage: false, scope: Scope::default(), first_ms: now, seen_ms: now };
                 state.rows.push(row.clone());
                 row
             }
@@ -131,6 +136,21 @@ impl Clients {
                 // Best effort: what is in force here stands whether or not it could be written.
                 let _ignored = self.save(&state.rows);
             }
+        }
+        state.rows.get(at).cloned()
+    }
+
+    /// Sets what of the mail a known client may see and change; its row, None when it is unknown
+    /// or the change couldn't be written (it is not in force then: a limit that would be gone
+    /// after a restart is not one to rely on).
+    pub fn set_scope(&self, id: &str, scope: Scope) -> Option<Client> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let at = state.rows.iter().position(|c| c.id == id)?;
+        let before = std::mem::replace(&mut state.rows[at].scope, scope);
+        state.saved_at = Some(Instant::now());
+        if self.save(&state.rows).is_err() {
+            state.rows[at].scope = before;
+            return None;
         }
         state.rows.get(at).cloned()
     }

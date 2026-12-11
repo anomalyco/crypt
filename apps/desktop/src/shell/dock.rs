@@ -18,10 +18,12 @@ use crate::parts::keycap;
 use crate::theme::{self, frame as f, ty};
 
 /// The bar's height, and how far it floats over the window's foot.
-const HEIGHT: f32 = 44.0;
-const FOOT: f32 = 18.0;
-/// Its inset round what's in it.
-const INSET: f32 = 5.0;
+const HEIGHT: f32 = 32.0 + 2.0 * INSET;
+/// From the window's foot: the canvas's gutter and the bar's own corner over the tray's edge.
+const FOOT: f32 = theme::depth::GUTTER + RADIUS;
+/// Its inset round what's in it, and its corners: its keys' and that inset (theme::depth).
+const INSET: f32 = theme::depth::FLOAT_INSET;
+const RADIUS: f32 = theme::depth::FLOAT;
 
 /// How the bar and what's in it come and go: the calm curve of Rune's default fade (Kit's
 /// SETTLE: critically damped, no bounce, the exit a fifth shorter), quicker. SETTLE's 0.3 s
@@ -42,7 +44,8 @@ pub fn fade() -> rune::Transition {
 /// Whether the bar is out: over the list (not a conversation, which ends in its reply, nor a new
 /// message), with nothing over the window.
 pub fn shown(mail: &Mail) -> bool {
-    *mail.overlay() == Overlay::None && !super::zen::reading(mail) && !mail.directory().none() && !mail.browsing()
+    // (Split view keeps the list, and the bar at its foot, beside a conversation.)
+    *mail.overlay() == Overlay::None && (mail.split_on() || !super::zen::reading(mail)) && !mail.directory().none() && !mail.browsing()
 }
 
 /// How far the bar and the room round it reach up from the window's foot, for what else stands
@@ -62,10 +65,12 @@ pub fn layer(s: &App, region: (f32, f32)) -> Option<El> {
     }
     // Under an open conversation it goes with the list, faded and sunk behind it, and comes
     // back with the list's last rows (turn::dock_fade).
-    let covered = super::zen::reader_visible(s);
-    let dark = crate::parts::commands::dark_kit();
-    let k = &dark;
-    let i = theme::ink(true);
+    // (Never in Split view, whose list keeps its place beside the conversation.)
+    let covered = super::list_covered(s);
+    // In the window's own look: the same tier-2 surface in light and dark (theme::depth), never
+    // the dark look's in a light window.
+    let kit = crate::parts::commands::look_kit();
+    let k = &kit;
     let content = match super::places::selection_bar(s, k) {
         Some(picks) => picks,
         None => {
@@ -80,16 +85,13 @@ pub fn layer(s: &App, region: (f32, f32)) -> Option<El> {
         .h(HEIGHT)
         .padding(INSET)
         .center_y()
-        .radius(HEIGHT / 2.0)
-        .fill(i.raised)
-        .border(1.0, i.edge)
         .animated_changes()
         // Its width follows what's in it (the agents' commands, Restart to update) on the fade's
         // curve, inside the motion budget.
         .motion(FADE)
         .transition(rune::Transition::none())
         .child(content);
-    let bar = k.elevate(bar, &k.elevation.floating).transition(fade());
+    let bar = theme::depth::float(bar, k.dark, RADIUS).transition(fade());
     let (x, w) = region;
     // The layer itself takes no presses: only the bar in it does.
     let layer = col().key("dock-layer").w_full().h_full().justify_end().items_center().pb(FOOT + f::safe()[2]).transition(rune::Transition::none()).instant_changes().child(bar);
@@ -117,22 +119,21 @@ fn ask(k: &Kit) -> El {
         .shortcut_hint(crate::keys::label(&hotkey))
         .h(HEIGHT - 2.0 * INSET)
         .w(if f::phone() { 220.0 } else { 300.0 })
-        .pl(12.0)
-        .pr(8.0)
-        .gap(10.0)
+        .pl(11.0)
+        .pr(6.0)
+        .gap(9.0)
         .center_y()
-        .radius((HEIGHT - 2.0 * INSET) / 2.0)
+        .radius(RADIUS - INSET)
         .focusable(true)
         .focus_ring(2.0, 1.0, i.accent)
-        .hover(i.hover)
-        .press(i.pressed)
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
         .cursor(rune::Cursor::Pointer)
         .child(icon(&glyphs::SEARCH, 14.0).color(i.muted).a11y_hidden())
         .child(text(words).font(ty::UI).color(i.muted).truncate().grow(1.0).shrink().min_w(0.0).a11y_hidden())
         .child(caps)
         .on_press_tx(|s: &mut App, tx: &mut Tx| s.send(Event::ToggleCommands, tx));
-    k.interactive(b)
+    // The bar's field is a well in it: what's typed goes in, as search's and the reply's.
+    k.interactive(theme::craft::well(b, k.dark))
 }
 
 /// "Restart to update" at the bar's end once a new version is ready: out of the way but still
@@ -149,7 +150,7 @@ fn restart(k: &Kit) -> El {
         .h(HEIGHT - 2.0 * INSET)
         .px(12.0)
         .center_y()
-        .radius((HEIGHT - 2.0 * INSET) / 2.0)
+        .radius(RADIUS - INSET)
         .focusable(true)
         .focus_ring(2.0, 1.0, i.accent)
         .hover(i.hover)

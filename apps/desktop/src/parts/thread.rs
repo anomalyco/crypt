@@ -3313,7 +3313,7 @@ fn reply_box<S: Host>(k: &Kit, to: &str, draft: Option<&str>, has_draft: bool, n
         .px(INSET)
         .gap(10.0)
         .center_y()
-        .radius(8.0)
+        .radius(theme::craft::KEY)
         .focusable(true)
         .focus_ring(2.0, 1.0, i.accent)
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
@@ -3322,7 +3322,8 @@ fn reply_box<S: Host>(k: &Kit, to: &str, draft: Option<&str>, has_draft: bool, n
         .children((no_reply && draft_words_none).then(|| text("No-reply address").font(ty::META).color(i.faint).a11y_hidden()))
         .child(keycap::words(k, "R"))
         .on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::OpenReply, tx));
-    k.interactive(field)
+    // A well: where the reply will be typed (theme::craft).
+    k.interactive(theme::craft::well(field, k.dark))
 }
 
 /// A subject as a title: without the "Re:" and "Fwd:" a reply piles on it.
@@ -3377,10 +3378,39 @@ fn page<S: Host>(k: &Kit, mail: &Mail, html: &Html, key: &Key, summary: Option<&
     // Remind me if no reply: when it comes back, or that no one has.
     meta.extend(crate::parts::followup::byline(mail, key));
     meta.extend(crate::parts::quiet::byline(mail, key));
+    let watched = mail.is_watched(key);
     let mut byline = row().key("byline").gap(8.0).center_y();
-    let has_byline = !meta.is_empty();
-    // Read as words, without the dots between them.
-    byline = byline.label(meta.join(", ")).child(text(meta.join("  ·  ")).font(ty::UI).color(i.muted).a11y_hidden());
+    let has_byline = !meta.is_empty() || watched;
+    let mut spoken = meta.clone();
+    if watched {
+        spoken.push("Watching".to_owned());
+    }
+    byline = byline.label(spoken.join(", "));
+    if !meta.is_empty() {
+        byline = byline.child(text(meta.join("  ·  ")).font(ty::UI).color(i.muted).a11y_hidden());
+    }
+    if watched {
+        let pill = theme::craft::key(
+            row()
+                .key("thread-watching")
+                .role("button")
+                .label("Watching thread — stop watching")
+                .h(22.0)
+                .px(8.0)
+                .gap(4.0)
+                .center_y()
+                .radius(theme::craft::KEY)
+                .focusable(true)
+                .focus_ring(2.0, 1.0, i.accent)
+                .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+                .cursor(rune::Cursor::Pointer)
+                .child(icon(&icons::BELL, 11.0).color(i.accent).a11y_hidden())
+                .child(text("Watching").font(ty::META).color(i.text).a11y_hidden())
+                .on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::ToggleWatch, tx)),
+            k.dark,
+        );
+        byline = byline.child(k.interactive(pill));
+    }
     // A short window has room for two lines of it.
     let short = pane_height() < 560.0;
     // A subject that runs past two lines steps down, so it heads the page without shouting.

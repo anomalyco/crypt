@@ -12,16 +12,19 @@ pub enum Notify {
     /// Mail from people (the bundles' "People"): the default.
     #[default]
     People,
+    /// Only threads explicitly marked as watched.
+    Watched,
     Off,
 }
 
 impl Notify {
-    pub const ALL: [Notify; 3] = [Notify::All, Notify::People, Notify::Off];
+    pub const ALL: [Notify; 4] = [Notify::All, Notify::People, Notify::Watched, Notify::Off];
 
     pub fn name(self) -> &'static str {
         match self {
             Notify::All => "All mail",
             Notify::People => "People",
+            Notify::Watched => "Watched only",
             Notify::Off => "Off",
         }
     }

@@ -46,8 +46,8 @@ fn answer(address: &str, domain: &str, p: &Provider, source: DiscoverySource, na
         vec![ServerSetting { host, port: s.port, security: s.security, username: username(p.username) }]
     };
     let (imap, smtp) = match p.kind {
-        Kind::Imap | Kind::Google => (p.imap.map(setting).unwrap_or_default(), p.smtp.map(setting).unwrap_or_default()),
-        Kind::Microsoft | Kind::Bridge | Kind::Unsupported => (vec![], vec![]),
+        Kind::Imap | Kind::Google | Kind::Bridge => (p.imap.map(setting).unwrap_or_default(), p.smtp.map(setting).unwrap_or_default()),
+        Kind::Microsoft | Kind::Unsupported => (vec![], vec![]),
     };
     let sign_in = match p.kind {
         Kind::Google => SignIn::Google,
@@ -73,6 +73,7 @@ fn answer(address: &str, domain: &str, p: &Provider, source: DiscoverySource, na
             Kind::Google => ProviderKind::Google,
             Kind::Microsoft => ProviderKind::Microsoft,
             Kind::Imap => ProviderKind::Imap,
+            Kind::Bridge if !imap.is_empty() => ProviderKind::Imap,
             Kind::Bridge | Kind::Unsupported => ProviderKind::Unknown,
         },
         provider_name: named.then(|| p.name.into()),
@@ -542,6 +543,7 @@ mod tests {
                     Kind::Google => ProviderKind::Google,
                     Kind::Microsoft => ProviderKind::Microsoft,
                     Kind::Imap => ProviderKind::Imap,
+                    Kind::Bridge if p.imap.is_some() => ProviderKind::Imap,
                     Kind::Bridge | Kind::Unsupported => ProviderKind::Unknown,
                 };
                 assert_eq!(found.provider, kind, "{d}");
@@ -575,8 +577,14 @@ mod tests {
                         assert!(!s.host.contains(['<', '>', '*', '%']), "{d}: {}", s.host);
                     }
                 }
-                if matches!(p.kind, Kind::Bridge | Kind::Unsupported | Kind::Microsoft) {
+                if matches!(p.kind, Kind::Unsupported | Kind::Microsoft) {
                     assert!(found.imap.is_empty() && found.smtp.is_empty(), "{d}: a server guess");
+                }
+                if p.kind == Kind::Bridge && p.imap.is_some() {
+                    assert_eq!(found.imap.len(), 1, "{d}");
+                    assert_eq!(found.smtp.len(), 1, "{d}");
+                    assert_eq!(found.imap[0].host, "127.0.0.1", "{d}");
+                    assert_eq!(found.smtp[0].host, "127.0.0.1", "{d}");
                 }
                 // Nothing is recorded here: a record whose servers are looked up first answers
                 // with its own (as Autoconfig), every other at once.
@@ -739,14 +747,14 @@ mod tests {
             ("someone@gmx.net", None, Want { id: "gmx-net", name: "GMX", kind: ProviderKind::Imap, imap: Some(("imap.gmx.net", 993, Security::Implicit)), smtp: Some(("mail.gmx.net", 587, Security::Starttls)), app: Some(("https://www.gmx.net/mail/settings/", true)), reason: None }),
             ("someone@yandex.com", None, Want { id: "yandex", name: "Yandex Mail", kind: ProviderKind::Imap, imap: Some(("imap.yandex.com", 993, Security::Implicit)), smtp: Some(("smtp.yandex.com", 465, Security::Implicit)), app: Some(("https://id.yandex.com/security/app-passwords", false)), reason: None }),
             ("someone@mail.ru", None, Want { id: "mail-ru", name: "Mail.ru", kind: ProviderKind::Imap, imap: Some(("imap.mail.ru", 993, Security::Implicit)), smtp: Some(("smtp.mail.ru", 465, Security::Implicit)), app: Some(("https://id.mail.ru/security", false)), reason: None }),
-            ("someone@proton.me", None, Want { id: "proton", name: "Proton Mail", kind: ProviderKind::Unknown, imap: None, smtp: None, app: None, reason: Some("bridgeRequired") }),
+            ("someone@proton.me", None, Want { id: "proton", name: "Proton Mail", kind: ProviderKind::Imap, imap: Some(("127.0.0.1", 1143, Security::Starttls)), smtp: Some(("127.0.0.1", 1025, Security::Starttls)), app: None, reason: Some("bridgeRequired") }),
             ("someone@mx-check.example", Some("aspmx.l.google.com"), Want { id: "google-workspace", name: "Google Workspace", kind: ProviderKind::Google, imap: Some(("imap.gmail.com", 993, Security::Implicit)), smtp: Some(("smtp.gmail.com", 465, Security::Implicit)), app: None, reason: None }),
             ("someone@mx-check.example", Some("x.mail.protection.outlook.com"), Want { id: "microsoft-365", name: "Microsoft 365", kind: ProviderKind::Microsoft, imap: None, smtp: None, app: None, reason: None }),
             ("someone@mx-check.example", Some("mx01.mail.icloud.com"), Want { id: "icloud", name: "iCloud Mail", kind: ProviderKind::Imap, imap: Some(("imap.mail.me.com", 993, Security::Implicit)), smtp: Some(("smtp.mail.me.com", 587, Security::Starttls)), app: Some(("https://account.apple.com/account/manage/section/security", false)), reason: None }),
             ("someone@mx-check.example", Some("in1-smtp.messagingengine.com"), Want { id: "fastmail", name: "Fastmail", kind: ProviderKind::Imap, imap: Some(("imap.fastmail.com", 993, Security::Implicit)), smtp: Some(("smtp.fastmail.com", 465, Security::Implicit)), app: Some(("https://app.fastmail.com/settings/security/apps", false)), reason: None }),
             ("someone@mx-check.example", Some("mx.zoho.com"), Want { id: "zoho-com", name: "Zoho Mail", kind: ProviderKind::Imap, imap: Some(("imap.zoho.com", 993, Security::Implicit)), smtp: Some(("smtp.zoho.com", 465, Security::Implicit)), app: Some(("https://accounts.zoho.com/home#security/app_password", true)), reason: None }),
             ("someone@mx-check.example", Some("mta5.am0.yahoodns.net"), Want { id: "yahoo", name: "Yahoo Mail", kind: ProviderKind::Imap, imap: Some(("imap.mail.yahoo.com", 993, Security::Implicit)), smtp: Some(("smtp.mail.yahoo.com", 465, Security::Implicit)), app: Some(("https://login.yahoo.com/account/security", false)), reason: None }),
-            ("someone@mx-check.example", Some("mail.protonmail.ch"), Want { id: "proton-business", name: "Proton Mail for Business", kind: ProviderKind::Unknown, imap: None, smtp: None, app: None, reason: Some("bridgeRequired") }),
+            ("someone@mx-check.example", Some("mail.protonmail.ch"), Want { id: "proton-business", name: "Proton Mail for Business", kind: ProviderKind::Imap, imap: Some(("127.0.0.1", 1143, Security::Starttls)), smtp: Some(("127.0.0.1", 1025, Security::Starttls)), app: None, reason: Some("bridgeRequired") }),
             ("someone@mx-check.example", Some("mx.zoho.eu"), Want { id: "zoho-eu", name: "Zoho Mail (Europe)", kind: ProviderKind::Imap, imap: Some(("imap.zoho.eu", 993, Security::Implicit)), smtp: Some(("smtp.zoho.eu", 465, Security::Implicit)), app: Some(("", true)), reason: None }),
         ];
         let count = cases.len();

@@ -3,6 +3,7 @@
 
 pub mod dock;
 pub mod places;
+pub mod split;
 pub mod splits;
 pub mod turn;
 pub mod zen;
@@ -28,7 +29,21 @@ pub struct Chrome {
 
 /// Where the notice centres, as (left edge, width): the list, or what took its place.
 pub fn notice_region(s: &App, width: f32) -> (f32, f32) {
-    (0.0, zen::arrange(s, width).main)
+    // Split view: over the list's column, the tray's leading part (shell/split.rs).
+    if split::active(s) {
+        return split::foot_region(s, width);
+    }
+    (theme::depth::gutter(), zen::arrange(s, width).main)
+}
+
+/// The reader is drawn this frame: in the list's place (Zen), or beside it (Split view).
+pub fn reader_drawn(s: &App) -> bool {
+    if split::active(s) { s.mail.composing_new() || s.mail.split_key().is_some() } else { zen::reader_visible(s) }
+}
+
+/// The reader covers the list: Zen's open conversation, never Split view's.
+pub fn list_covered(s: &App) -> bool {
+    !split::active(s) && zen::reader_visible(s)
 }
 
 pub fn view(s: &App, cx: &mut Cx<App>) -> El {
@@ -57,6 +72,9 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     theme::frame::set_caret(if cx.touch_controls() { cx.caret(crate::parts::compose::AREA_KEY).map(|r| r.map(|n| n / zoom)) } else { None });
     let width = width - safe[1] - safe[3];
     theme::frame::set_touch(cx.hover_none());
+    // Split view where it's chosen and the window has its room; narrower, Zen (shell/split.rs).
+    mail.set_split_wide(split::fits(width) && !cx.hover_none());
+    theme::frame::set_split(split::active(s));
     theme::frame::set_width(zen::arrange(s, width).main);
     // Full screen leaves no traffic lights over the content (Rune's inset is 0 then); a debug
     // build can draw it headless (INBOX_TEST_FULL_SCREEN).
@@ -64,7 +82,8 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     // The traffic lights have a strip of their own over the band's row of controls; a short
     // window's band is one row with them in its middle.
     let (head, top) = zen::head(height);
-    theme::frame::set_body(height - head);
+    // The tray's height: under the band, over the canvas's gutter at the foot.
+    theme::frame::set_body(height - head - theme::depth::gutter());
     // Where a first click into the window, which only brings it forward, may still drag it.
     inbox_mac::set_first_click_strip(head * zoom);
     // Windows caption buttons keep their 46 × 32 window points, independent of text zoom.
@@ -75,14 +94,14 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let chrome = Chrome { lights: if test_full_screen() { 0.0 } else { cx.titlebar_inset() }, trailing: cx.chrome_insets().trailing, width, height };
     s.window_width.set(width);
     // The reader's height, for the opened message's first tiles (App::sync_html).
-    s.window_height.set((height - head).max(1.0));
+    s.window_height.set((height - head - theme::depth::gutter()).max(1.0));
     // How a conversation opens and closes this frame: the person's choice, a cut under Reduce
     // Motion (turn.rs).
     turn::begin(cx, settings.open_motion);
     let body = zen::view(s, &k, chrome);
     let mut layer = Vec::new();
     let update = crate::native::update_state(s) == crate::native::Update::Ready;
-    crate::parts::sidebar::mount::<App>(&k, mail, &s.accounts, zen::drawer_band(&k, mail, chrome), update, &mut layer);
+    crate::parts::sidebar::mount::<App>(&k, mail, &s.accounts, zen::drawer_top(chrome), update, &mut layer);
     // With no account the add steps are the first run's page itself (onboard/), not a sheet over it.
     if !(matches!(mail.overlay(), crate::mail::Overlay::AddAccount { .. }) && mail.directory().none()) {
         settings::settings_dialog::<App>(&k, mail, &s.accounts, &crate::host::Host::mac(s), &s.composer, &s.remote, &s.servers, chrome.width, chrome.height, &mut layer, &s.agents);
@@ -129,7 +148,8 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         .key(ROOT)
         .w_full()
         .h_full()
-        .fill(theme::ink(dark).page)
+        // Tier 0: the canvas. The tray, the band's controls and every sheet stand on it.
+        .fill(theme::ink(dark).canvas)
         .pl(safe[3])
         .pr(safe[1])
         .on_window_focus(|s: &mut App, focused: bool, _: &mut Tx| {
@@ -138,6 +158,8 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
             // written is kept now (native/).
             crate::native::window_focus(s, focused);
         })
+        // The window crossing Split view's width lands its other arrangement in one frame.
+        .on_layout_tx(|s: &mut App, r: [f32; 4], tx: &mut Tx| split::resized(s, r[2], tx))
         .on_drop_files(crate::app::dropped_files)
         .on_key_up(crate::app::on_key_up)
         .children(s.warming_gpu().then(|| {

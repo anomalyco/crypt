@@ -232,11 +232,18 @@ fn owners(tx: &Transaction<'_>) -> Result<HashMap<String, BTreeSet<String>>> {
     }
     Ok(out)
 }
-/// File recent dirty provider conversations newest first, inside the publishing transaction.
+/// File recent dirty provider conversations (and any conversations with explicit split overrides)
+/// newest first, inside the publishing transaction.
 pub(crate) fn file_dirty(tx: &Transaction<'_>) -> Result<()> {
+    let has_choice = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='sender_choice')", [], |r| r.get::<_, bool>(0))?;
+    let query = if has_choice {
+        "SELECT k.a,k.id,c.category,c.title,ac.kind FROM projection_dirty k CROSS JOIN conversations c ON (c.a,c.id)=(k.a,k.id) JOIN accounts ac ON ac.id=k.a WHERE (ac.kind IN ('google','imap') AND (c.last_ms>=?1 OR EXISTS(SELECT 1 FROM sender_choice sc WHERE sc.a=k.a AND sc.choice IN ('important','feed','other')))) OR (ac.kind NOT IN ('google','imap') AND (EXISTS(SELECT 1 FROM sender_choice sc WHERE sc.a=k.a AND sc.choice IN ('important','feed','other')) OR EXISTS(SELECT 1 FROM filing f WHERE (f.a,f.id)=(k.a,k.id)))) ORDER BY c.last_ms DESC,k.a,k.id"
+    } else {
+        "SELECT k.a,k.id,c.category,c.title,ac.kind FROM projection_dirty k CROSS JOIN conversations c ON (c.a,c.id)=(k.a,k.id) JOIN accounts ac ON ac.id=k.a WHERE ac.kind IN ('google','imap') AND c.last_ms>=?1 ORDER BY c.last_ms DESC,k.a,k.id"
+    };
     let keys = tx
-        .prepare("SELECT k.a,k.id,c.category,c.title FROM projection_dirty k CROSS JOIN conversations c ON (c.a,c.id)=(k.a,k.id) JOIN accounts ac ON ac.id=k.a WHERE ac.kind IN ('google','imap') AND c.last_ms>=?1 ORDER BY c.last_ms DESC,k.a,k.id")?
-        .query_map([crate::projection::inbox_cutoff(inbox_api::LocalClock::now().now_ms)], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))?
+        .prepare(query)?
+        .query_map([crate::projection::inbox_cutoff(inbox_api::LocalClock::now().now_ms)], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     if keys.is_empty() {
         return Ok(());
@@ -247,7 +254,8 @@ pub(crate) fn file_dirty(tx: &Transaction<'_>) -> Result<()> {
     let mut entries = tx.prepare("SELECT id,author,endpoint FROM entries WHERE a=?1 AND conversation=?2 ORDER BY date_ms DESC,id DESC LIMIT 256")?;
     let mut labels = tx.prepare("SELECT box FROM memberships WHERE a=?1 AND entry=?2 AND box LIKE '%:g:l:CATEGORY_%'")?;
     let mut write = tx.prepare("INSERT INTO filing VALUES(?1,?2,?3,?4) ON CONFLICT(a,id) DO UPDATE SET bundle=excluded.bundle,basis=excluded.basis WHERE bundle!=excluded.bundle OR basis!=excluded.basis")?;
-    for (a, id, hint, subject) in keys {
+    let mut clear = tx.prepare("DELETE FROM filing WHERE a=?1 AND id=?2")?;
+    for (a, id, hint, subject, kind) in keys {
         let mine = own.get(&a);
         let is_mine = |e: &Option<String>| e.as_deref().is_some_and(|x| mine.is_some_and(|m| m.contains(&x.trim().to_lowercase())));
         let rows = entries
@@ -286,6 +294,36 @@ pub(crate) fn file_dirty(tx: &Transaction<'_>) -> Result<()> {
                     .unwrap_or(false);
             }
         }
+        let choice: Option<String> = if has_choice
+            && let Some(addr) = ev.sender.as_deref()
+        {
+            tx.query_row(
+                "SELECT choice FROM sender_choice WHERE a=?1 AND sender=?2 AND choice IN ('important','feed','other')",
+                params![&a, addr.trim().to_ascii_lowercase()],
+                |r| r.get(0),
+            )
+            .optional()?
+        } else {
+            None
+        };
+        let provider = matches!(kind.as_str(), "google" | "imap");
+        if !provider {
+            match choice.as_deref() {
+                Some("important") => {
+                    write.execute(params![a, id, "People", "you moved this sender to Important"])?;
+                }
+                Some("feed") if !ev.yours => {
+                    write.execute(params![a, id, "Newsletters", "you moved this sender to Feed"])?;
+                }
+                Some("other") if !ev.yours => {
+                    write.execute(params![a, id, "Notifications", "you moved this sender to Other"])?;
+                }
+                _ => {
+                    clear.execute(params![a, id])?;
+                }
+            }
+            continue;
+        }
         let (bundle, why) = classify(&ev);
         // OpenCode's reading of a message is one more evidence, and may only move a conversation
         // between Important (People) and Other. Mail the person wrote in, or from someone they
@@ -293,6 +331,17 @@ pub(crate) fn file_dirty(tx: &Transaction<'_>) -> Result<()> {
         let (bundle, why) = match crate::verdict::bundle(tx, &a, &id)? {
             Some((bundle, said)) if !ev.yours && !ev.known => (bundle, vec![said]),
             _ => (bundle, why.into_iter().map(str::to_owned).collect()),
+        };
+        // An explicit split choice from the person (or an accepted adaptive recommendation)
+        // overrides automatic filing for that sender's mail.
+        let (bundle, why) = match choice.as_deref() {
+            Some("important") => ("People", vec!["you moved this sender to Important".to_owned()]),
+            Some("feed") if !ev.yours => ("Newsletters", vec!["you moved this sender to Feed".to_owned()]),
+            Some("other") if !ev.yours => {
+                let target = if matches!(bundle, "People" | "Newsletters") { "Notifications" } else { bundle };
+                (target, vec!["you moved this sender to Other".to_owned()])
+            }
+            _ => (bundle, why),
         };
         write.execute(params![a, id, bundle, why.join("; ")])?;
     }

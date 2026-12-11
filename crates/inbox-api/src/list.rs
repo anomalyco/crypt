@@ -170,6 +170,12 @@ pub struct Summary {
     /// start says sign in (inbox_core::signin); None otherwise, and for nearly all mail.
     #[serde(default)]
     pub signin: Option<SignInFacts>,
+    /// Pinned to the top of its inbox/split by the user.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
+    /// Watched by the user: new replies always notify even when general notifications are muted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub watched: bool,
 }
 /// What the engine read of a fresh sign-in message beyond the row's own words: its link (https,
 /// on the sender's own domain) and when it says it stops working.
@@ -426,6 +432,9 @@ pub struct Arrival {
     /// When it arrived here, and the message's own date (UTC ms).
     pub arrived_ms: i64,
     pub date_ms: i64,
+    /// The conversation is watched by the user: always post a notification.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub watched: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ArrivalPage {

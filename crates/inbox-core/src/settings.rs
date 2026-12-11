@@ -264,6 +264,61 @@ pub struct Settings {
     /// How a conversation opens and closes: a cut (the default) or a cross-fade.
     #[serde(default)]
     pub open_motion: OpenMotion,
+    /// Automatically archive untouched sign-in / 2FA code emails once they are older than 15 min.
+    #[serde(default)]
+    pub auto_archive_signin_codes: bool,
+    /// How the window lays out the list and a conversation: Zen (the default) or Split.
+    #[serde(default)]
+    pub view_layout: ViewLayout,
+    /// Split view's list column, in points (`SPLIT_WIDTH_MIN..=SPLIT_WIDTH_MAX`).
+    #[serde(default = "split_width", deserialize_with = "clamped_split_width")]
+    pub split_width: u16,
+}
+
+/// How the window lays out the list and a conversation (Settings › Appearance › View).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ViewLayout {
+    /// The list takes the whole window, and an open conversation takes the list's place.
+    #[default]
+    Zen,
+    /// The list keeps a column at the window's start and the conversation reads beside it. A
+    /// window narrower than `SPLIT_FROM` lays out as Zen until it's wide again.
+    Split,
+}
+
+impl ViewLayout {
+    pub const ALL: [ViewLayout; 2] = [ViewLayout::Zen, ViewLayout::Split];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ViewLayout::Zen => "Zen",
+            ViewLayout::Split => "Split",
+        }
+    }
+
+    /// The other one, for the key and the band's button that switch between them.
+    pub fn other(self) -> ViewLayout {
+        match self {
+            ViewLayout::Zen => ViewLayout::Split,
+            ViewLayout::Split => ViewLayout::Zen,
+        }
+    }
+}
+
+/// Split view's list column: its width as it comes, and the least and most a drag gives it.
+pub const SPLIT_WIDTH: u16 = 360;
+pub const SPLIT_WIDTH_MIN: u16 = 300;
+pub const SPLIT_WIDTH_MAX: u16 = 480;
+/// The window width Split view starts at: narrower, the window lays out as Zen.
+pub const SPLIT_FROM: f32 = 960.0;
+
+fn split_width() -> u16 {
+    SPLIT_WIDTH
+}
+
+fn clamped_split_width<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u16, D::Error> {
+    Ok(u16::deserialize(d)?.clamp(SPLIT_WIDTH_MIN, SPLIT_WIDTH_MAX))
 }
 
 /// How a conversation opens and closes (Settings › Appearance › Opening a conversation). Reduce
@@ -372,6 +427,9 @@ impl Default for Settings {
             contact_pictures: false,
             gravatar: false,
             open_motion: OpenMotion::Instant,
+            auto_archive_signin_codes: false,
+            view_layout: ViewLayout::Zen,
+            split_width: SPLIT_WIDTH,
         }
     }
 }
@@ -390,6 +448,11 @@ impl Settings {
         } else {
             self.signatures.insert(key, s);
         }
+    }
+
+    /// Sets Split view's list column, held to what a drag may give it.
+    pub fn set_split_width(&mut self, points: u16) {
+        self.split_width = points.clamp(SPLIT_WIDTH_MIN, SPLIT_WIDTH_MAX);
     }
 
     pub fn view(&self) -> View {

@@ -13,6 +13,7 @@ use crate::mail::dir::Rights;
 use crate::mail::{Event, Glyph, Mail, SwitchEntry};
 use crate::parts::keycap;
 use crate::theme::{self, ty, weight};
+use crate::theme::Craft as _;
 use crate::{icons, keys};
 
 /// The drawer's width.
@@ -92,7 +93,8 @@ fn nav_row(k: &Kit, key: String, lead: El, label: &str, current: bool, trailing:
         .pr(12.0)
         .gap((theme::frame::text_x() - theme::frame::dot_x() - 9.0).max(6.0))
         .center_y()
-        .radius(8.0)
+        // Concentric with the sheet it's in (theme::depth).
+        .radius(theme::depth::row())
         .hover(i.hover)
         .press(i.pressed)
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
@@ -358,9 +360,9 @@ pub fn can_compose(mail: &Mail) -> bool {
     dir.accounts.iter().any(|a| crate::compose::can_account(a) != crate::compose::Can::No)
 }
 
-/// The drawer: the places, over the list from the left, as tall as the window; `head` is the
-/// band's height (its glyph closes it).
-pub fn drawer<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts, band: El, update: bool) -> El {
+/// The drawer: the places, over the list from the left, as tall as the tray; `top` is where the
+/// tray starts under the band. Esc, ← or a press outside closes it.
+pub fn drawer<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts, top: f32, update: bool) -> El {
     let i = theme::ink(k.dark);
     let mut body = col().key("nav-body").w_full().px(theme::frame::inset()).pb(16.0);
     let entries = mail.switcher_entries();
@@ -404,25 +406,38 @@ pub fn drawer<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Account
         .scroll_edge_fade(16.0)
         .scroll_margin(20.0)
         .child(body);
-    col()
-        .key("nav")
-        .w(WIDTH + theme::frame::safe()[3])
+    // A sheet (tier 3) floating over the tray it came out across, on the tray's own top edge and
+    // a gutter in from the window's side and foot: the tray's corners, so the two register, and
+    // the sheet's edge, light and shadow (theme::depth). Its first row keeps a row's inset from
+    // its top, as its rows do from its sides.
+    let g = theme::depth::gutter();
+    let sheet = col()
+        .key("nav-sheet")
+        .w(WIDTH)
         .h_full()
         .min_h(0.0)
-        .pl(theme::frame::safe()[3])
-        .pb(theme::frame::safe()[2])
-        .fill(i.page)
-        .child(band)
-        .child(k.scroll_bar(scroll))
-        .child(foot::<S>(k, mail, accounts, WIDTH, update))
-        .child(el().w(1.0).pin(None, Some(0.0), Some(0.0), Some(0.0)).fill(i.rule).a11y_hidden())
+        .radius(theme::depth::TRAY)
+        .fill(i.raised)
+        .border(1.0, i.edge)
+        .child(col().key("nav-held").w_full().h_full().min_h(0.0).pt(theme::frame::inset()).clip_rounded(theme::depth::TRAY).child(k.scroll_bar(scroll)).child(foot::<S>(k, mail, accounts, WIDTH, update)));
+    let sheet = k.elevate(sheet, &k.elevation.overlay);
+    col()
+        .key("nav")
+        .w(WIDTH + 2.0 * g + theme::frame::safe()[3])
+        .h_full()
+        .min_h(0.0)
+        .pr(g)
+        .pt(top)
+        .pl(g + theme::frame::safe()[3])
+        .pb(g + theme::frame::safe()[2])
+        .child(sheet)
         .transition(rune::Transition::none())
 }
 
 /// The drawer in `layer` while it's open: the arrows or J and K move, Return goes, Escape or a
 /// press outside closes. Rows being dragged open it too, to drop on (not modal then: the drag
 /// keeps the pointer).
-pub fn mount<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts, band: El, update: bool, layer: &mut Vec<El>) {
+pub fn mount<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts, top: f32, update: bool, layer: &mut Vec<El>) {
     let dragging = mail.row_drag().is_some();
     if !dragging && !matches!(mail.overlay(), crate::mail::Overlay::Switcher { .. }) {
         return;
@@ -430,12 +445,12 @@ pub fn mount<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts
     shown_this_frame();
     // Out of the window's leading edge, where its glyph is, and back into it; what it holds
     // comes whole with it.
-    let panel = drawer::<S>(k, mail, accounts, band, update).transition(crate::shell::turn::drawer()).instant_changes();
+    let panel = drawer::<S>(k, mail, accounts, top, update).transition(crate::shell::turn::drawer()).instant_changes();
     if dragging {
         layer.push(panel.absolute(0.0, 0.0));
         return;
     }
-    layer.push(el().key("drawer-scrim").absolute(0.0, 0.0).w_full().h_full().fill(k.c.scrim).transition(crate::shell::turn::drawer_scrim()).a11y_hidden());
+    layer.push(el().key("drawer-scrim").absolute(0.0, 0.0).w_full().h_full().fill(theme::depth::scrim(k.dark)).transition(crate::shell::turn::drawer_scrim()).a11y_hidden());
     let close = |s: &mut S| s.send_quiet(Event::CloseOverlay);
     layer.push(panel.absolute(0.0, 0.0).role("dialog").label("Folders").modal(true, close).modal_click_outside(true));
 }
@@ -477,7 +492,7 @@ fn foot<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts, wid
                 .px(10.0)
                 .center()
                 .radius(7.0)
-                .fill(i.chip)
+                .craft_key(k.dark)
                 .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
                 .cursor(rune::Cursor::Pointer)
                 .child(text(words.to_owned()).font(weight(ty::META, 520.0)).color(i.text).a11y_hidden())
@@ -503,7 +518,7 @@ fn foot<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts, wid
                 .px(12.0)
                 .center()
                 .radius(7.0)
-                .fill(i.chip)
+                .craft_key(k.dark)
                 .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
                 .cursor(rune::Cursor::Pointer)
                 .child(text("OK").font(weight(ty::NAV, 520.0)).color(i.text).a11y_hidden())
@@ -570,7 +585,7 @@ fn foot_body<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts
             .px(12.0)
             .center_y()
             .radius(8.0)
-            .fill(i.chip)
+            .craft_key(k.dark)
             .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
             .child(text("Add account").font(weight(ty::NAV, 520.0)).color(i.text).a11y_hidden())
             .on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::AddAccount, tx));
@@ -781,7 +796,7 @@ fn foot_body<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts
                     .px(12.0)
                     .center_y()
                     .radius(8.0)
-                    .fill(i.chip)
+                    .craft_key(k.dark)
                     .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
                     .cursor(rune::Cursor::Pointer)
                     .child(text("Sign in again").font(weight(ty::UI, 560.0)).color(i.text).a11y_hidden())
@@ -834,7 +849,7 @@ fn foot_body<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts
                         .px(10.0)
                         .center_y()
                         .radius(7.0)
-                        .fill(i.chip)
+                        .craft_key(k.dark)
                         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
                         .cursor(rune::Cursor::Pointer)
                         .child(text("Sign in again").font(weight(ty::META, 560.0)).color(i.text).a11y_hidden())
@@ -849,7 +864,7 @@ fn foot_body<S: Host>(k: &Kit, mail: &Mail, accounts: &crate::accounts::Accounts
                         .px(10.0)
                         .center_y()
                         .radius(7.0)
-                        .fill(i.chip)
+                        .craft_key(k.dark)
                         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
                         .cursor(rune::Cursor::Pointer)
                         .child(text("Settings").font(weight(ty::META, 560.0)).color(i.text).a11y_hidden())

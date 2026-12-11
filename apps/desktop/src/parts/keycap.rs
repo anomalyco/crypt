@@ -11,15 +11,8 @@ use crate::theme::{self, ty, weight};
 /// A keycap chip: "E", "⌘K", "Esc".
 pub fn chip(k: &Kit, label: &str) -> El {
     let i = theme::ink(k.dark);
-    row()
-        .min_w(18.0)
-        .h(18.0)
-        .px(5.0)
-        .center()
-        .radius(5.0)
-        .fill(i.chip)
-        .child(text(label.to_owned()).font(ty::KEY).color(i.muted))
-        .a11y_hidden()
+    // A key at the size of a letter (theme::craft).
+    theme::craft::keycap(row().min_w(19.0).h(19.0).px(5.0).center().radius(theme::craft::KEYCAP), k.dark).child(text(label.to_owned()).font(ty::KEY).color(i.muted)).a11y_hidden()
 }
 
 /// Keys as quiet words at a row's end: "E", "⌘K", "G I".

@@ -9,13 +9,18 @@ use inbox_api::mail::Person;
 use inbox_api::{Answer, Arrival, BoxInfo, Command, Fault, Key, MailScope, MailboxId, PresetId, ReaderMessage, ReaderPage, Row, Summary, TextState, ViewQuery};
 use serde_json::{Value, json};
 
-use super::{Agents, actions, ask, hooks, setup, signin, writes};
+use super::{Agents, actions, ask, hooks, scope, setup, signin, writes};
 use crate::http::Served;
 
 /// Who is calling: the client's id (`clients::id_of`) and its name for messages.
 pub(crate) struct Caller {
+    /// The id its tiers are looked up by; empty for a client its launch didn't bind to one.
     pub client: String,
+    /// Its row in agent-clients.json ("unbound" for one not bound): what it wrote and did is kept by it.
+    pub row: String,
     pub name: String,
+    /// What of the mail it may see and change (`scope`): all of it when nothing is named.
+    pub scope: inbox_core::scope::Scope,
 }
 
 /// What the server says about itself to a model (initialize's and server/discover's
@@ -116,6 +121,7 @@ pub(crate) fn list() -> Vec<Value> {
     tools.extend(setup::definitions());
     tools.extend(signin::definitions());
     tools.extend(hooks::definitions());
+    tools.extend(scope::definitions());
     tools.extend(actions::definitions());
     for tool in &mut tools {
         let (group, tier) = match tool["name"].as_str().unwrap_or_default() {
@@ -124,8 +130,8 @@ pub(crate) fn list() -> Vec<Value> {
             "add_account" => ("Accounts", "manage"),
             "sign_in_status" => ("Accounts", "read"),
             "run_command" | "service" => ("Advanced", "per-operation"),
-            "set_actions" | "set_hooks" => ("Agents", "manage"),
-            "list_actions" | "list_hooks" => ("Agents", "read"),
+            "set_actions" | "set_hooks" | "upsert_hook" | "remove_hook" | "test_hook" | "set_agent_scope" => ("Agents", "manage"),
+            "list_actions" | "list_hooks" | "hook_runs" | "get_agent_scope" => ("Agents", "read"),
             "status" => ("General", "read"),
             _ => ("Mail", "read"),
         };
@@ -134,7 +140,8 @@ pub(crate) fn list() -> Vec<Value> {
         }
         if matches!(tool["name"].as_str(), Some("set_actions" | "set_hooks")) {
             let field = if tool["name"] == "set_hooks" { "hooks" } else { "actions" };
-            tool["description"] = json!(format!("Clear the configured {field} on this Mac. Installing executable automation requires the owner's local configuration."));
+            let instead = if field == "hooks" { "Add or change one hook with upsert_hook." } else { "Installing actions requires the owner's local configuration." };
+            tool["description"] = json!(format!("Clear the configured {field} on this Mac. {instead}"));
             tool["inputSchema"]["properties"][field] = json!({"type":"array","maxItems":0,"description":"An empty collection."});
             tool["inputSchema"]["properties"]["confirm"] = json!({"type":"boolean","const":true,"description":"Replace the complete collection."});
             if let Some(required) = tool["inputSchema"]["required"].as_array_mut() {
@@ -178,6 +185,26 @@ fn reading(name: &str, title: &str, description: &str, schema: Value) -> Value {
 /// Runs one tool: a CallToolResult (`content`, `structuredContent`, `isError`) without its
 /// `resultType`, which the protocol adds.
 pub(crate) async fn call(served: &Served, agents: &Agents, caller: &Caller, name: &str, arguments: Value) -> Result<Value, CallError> {
+    // A client the person limited to some of the mail is held to that before and after its tool
+    // runs (`scope`); every other client's tools run as they are.
+    if caller.scope.is_open() {
+        return dispatch(served, agents, caller, name, arguments).await;
+    }
+    if !names().contains(name) {
+        return Err(CallError::Unknown);
+    }
+    scope::call(served, agents, caller, name, arguments).await
+}
+
+/// Every tool's name.
+fn names() -> &'static std::collections::HashSet<String> {
+    static NAMES: std::sync::OnceLock<std::collections::HashSet<String>> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| list().iter().filter_map(|tool| tool["name"].as_str().map(str::to_owned)).collect())
+}
+
+/// Runs one tool as it is, whoever asks: its tier is its own to check, and a data scope is
+/// `call`'s.
+pub(crate) async fn dispatch(served: &Served, agents: &Agents, caller: &Caller, name: &str, arguments: Value) -> Result<Value, CallError> {
     if let Some(spec) = super::catalog::commands().iter().find(|spec| spec.name == name) {
         return super::catalog::call(served, agents, caller, spec, &arguments).await;
     }
@@ -188,11 +215,12 @@ pub(crate) async fn call(served: &Served, agents: &Agents, caller: &Caller, name
         if arguments["confirm"] != true {
             return Ok(refusal("Set confirm to true to replace the collection."));
         }
-        // These targets run as the signed-in person, outside this agent's grants.
-        // Removing a collection is safe; installing executable automation is owner-only.
+        // These replace a whole collection of what runs as the signed-in person: here they only
+        // clear it. One hook is added or changed with upsert_hook, for a client the person
+        // allowed to change the setup; actions stay the person's own to write.
         let field = if name == "set_hooks" { "hooks" } else { "actions" };
         if arguments[field].as_array().is_none_or(|items| !items.is_empty()) {
-            return Ok(refusal("Installing executable hooks and actions requires the person's local configuration."));
+            return Ok(refusal(if name == "set_hooks" { "set_hooks only clears every hook (hooks: []). Add or change one with upsert_hook." } else { "Installing actions requires the person's local configuration." }));
         }
     }
     if let Some(result) = writes::call(served, agents, caller, name, &arguments).await {
@@ -205,6 +233,9 @@ pub(crate) async fn call(served: &Served, agents: &Agents, caller: &Caller, name
         return result;
     }
     if let Some(result) = hooks::call(served, agents, caller, name, &arguments).await {
+        return result;
+    }
+    if let Some(result) = scope::tool(served, agents, caller, name, &arguments).await {
         return result;
     }
     if let Some(result) = actions::call(served, agents, caller, name, &arguments).await {

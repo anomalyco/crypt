@@ -211,7 +211,8 @@ fn colour(c: Colour) -> Color {
 }
 
 /// The pairs a theme's palette has under WCAG AA (4.5:1 for words, 3:1 for the accent as the
-/// unread dot), as one line: words on the page, the side column, raised sheets and the list's
+/// unread dot), as one line: words on each tier (the canvas, the page, floats and raised sheets:
+/// theme::depth), on a key and in a well (theme::craft), on the side column and on the list's
 /// cursor row; the accent as text on the page and as the dot on the cursor row; the solid
 /// button's words. Fills blend in sRGB, as the app draws them.
 fn warning(t: &UserTheme) -> Option<String> {
@@ -219,7 +220,7 @@ fn warning(t: &UserTheme) -> Option<String> {
     for dark in [false, true] {
         let i = theme::file_ink(t.extends, t.tokens(dark), t.accent, dark);
         let cursor = blend(i.list_cursor, i.page);
-        let grounds = [("page", i.page), ("sidebar", i.sidebar), ("raised", i.raised), ("list_cursor", cursor)];
+        let grounds = [("canvas", i.canvas), ("page", i.page), ("sidebar", i.sidebar), ("float", i.float), ("raised", i.raised), ("key", blend(i.chosen, i.page)), ("well", blend(i.well, i.page)), ("list_cursor", cursor)];
         let mut check = |what: &str, fg: Color, on: &str, bg: Color, need: f32| {
             let r = ratio(blend(fg, bg), bg);
             if r < need {

@@ -11,6 +11,7 @@ use crate::host::Host;
 use crate::mail::{Event, Mail};
 use crate::parts::keycap;
 use crate::theme::{self, ty};
+use crate::theme::Craft as _;
 use crate::words as w;
 
 /// What the person did with a snippet: put one in the message (Tab, a press, ⌘K), moved the
@@ -115,7 +116,7 @@ fn button<S: Host>(k: &Kit, key: String, label: &'static str, strong: bool, act:
         .child(text(label).font(if strong { ty::UI_MEDIUM } else { ty::UI }).color(i.text).a11y_hidden())
         .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(Event::Snippet(act), tx));
     if strong {
-        b = b.fill(i.chip);
+        b = b.craft_key(k.dark);
     }
     k.interactive(b)
 }

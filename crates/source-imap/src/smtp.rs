@@ -41,11 +41,19 @@ impl Smtp {
             return Err(Error::Unsupported);
         }
         let mut params = TlsParameters::builder(host.to_owned());
+        let at_addrs: Vec<std::net::SocketAddr> = at
+            .into_iter()
+            .map(|ip| std::net::SocketAddr::new(ip, port))
+            .collect();
         if let Some(ca) = ca {
             let bytes = std::fs::read(ca).map_err(|_| Error::Tls)?;
             params = params
                 .certificate_store(CertificateStore::None)
                 .add_root_certificate(Certificate::from_pem(&bytes).map_err(|_| Error::Tls)?);
+        } else if crate::allow_loopback_self_signed(host, &at_addrs, fixture) {
+            params = params
+                .dangerous_accept_invalid_certs(true)
+                .dangerous_accept_invalid_hostnames(true);
         }
         let tls = params.build_rustls().map_err(|_| Error::Tls)?;
         // The certificate is checked against the host either way.

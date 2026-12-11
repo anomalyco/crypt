@@ -25,6 +25,8 @@ pub fn title(k: &Kit, mail: &Mail) -> Option<El> {
         TITLE
     } else if mail.screening() {
         SCREENER
+    } else if mail.suggesting() {
+        crate::parts::suggest::TITLE
     } else {
         return None;
     };
@@ -107,6 +109,9 @@ fn sender_row(k: &Kit, mail: &Mail, n: usize, g: &SenderGroup, screener: bool, a
 
 /// The layer over the list while Cleanup or the screener is on screen.
 pub fn layer(s: &App, k: &Kit) -> El {
+    if s.mail.suggesting() {
+        return crate::parts::suggest::layer(s, k);
+    }
     let mail = &s.mail;
     let i = theme::ink(k.dark);
     let base = col().key("senders-layer").transition(rune::Transition::none()).instant_changes().absolute(0.0, 0.0).w_full().h_full().fill(i.page);
@@ -156,7 +161,9 @@ const LINE_MAX: f32 = 340.0;
 /// it, so they keep theirs, and it sits in the band's own height, before Search, so it comes and
 /// goes without moving the list.
 pub fn new_senders(s: &App, k: &Kit, room: impl Fn() -> f32) -> Option<El> {
-    let (named, counted) = s.mail.new_senders_line().filter(|_| !f::phone())?;
+    let Some((named, counted)) = s.mail.new_senders_line().filter(|_| !f::phone()) else {
+        return crate::parts::suggest::band_line(s, k, room);
+    };
     let i = theme::ink(k.dark);
     let font = weight(ty::CONTROL, 520.0);
     let (pad, gap, end) = (10.0, 6.0, 10.0);

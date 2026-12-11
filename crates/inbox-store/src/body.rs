@@ -101,7 +101,22 @@ impl Store {
         m: &str,
         metadata: Option<Vec<Part>>,
         parts: Vec<CachedPart>,
-    ) -> Result<bool> {
+        keep: Option<(&str, &str)>,
+        speculative: bool,
+    ) -> Result<Option<Vec<(String, String)>>> {
+        self.cache_message_parts_with(a, m, metadata, parts, keep, speculative, CacheLimits::DEFAULT)
+    }
+    #[allow(clippy::too_many_arguments, reason = "internal test seam for small cache budgets")]
+    fn cache_message_parts_with(
+        &mut self,
+        a: &str,
+        m: &str,
+        metadata: Option<Vec<Part>>,
+        parts: Vec<CachedPart>,
+        keep: Option<(&str, &str)>,
+        speculative: bool,
+        limits: CacheLimits,
+    ) -> Result<Option<Vec<(String, String)>>> {
         let tx = self.db.transaction()?;
         if let Some(meta) = metadata {
             tx.execute("DELETE FROM parts WHERE a=?1 AND entry=?2", params![a, m])?;
@@ -125,10 +140,12 @@ impl Store {
             .iter()
             .map(|(_, b, t)| b.len() + t.as_ref().map_or(0, String::len))
             .sum();
-        let cached:usize=tx.query_row("SELECT bytes FROM body_cache_bytes WHERE singleton=1",[],|r|r.get(0))?;
-        if used > 16 * 1024 * 1024 || cached.saturating_add(used) > 512 * 1024 * 1024 {
-            return Ok(false);
+        if used > MESSAGE_BODY_LIMIT {
+            return Err(Error::Invalid("body exceeds message limit"));
         }
+        let Some(evicted) = make_body_cache_room(&tx, used, a, m, keep, speculative, limits)? else {
+            return Ok(None);
+        };
         for (p, b, t) in parts {
             if b.len() > 8 * 1024 * 1024 {
                 return Err(Error::Invalid("body too large"));
@@ -150,11 +167,168 @@ impl Store {
             crate::markup::scan(&tx, a, m)?;
         }
         if self.indexed {
-            Self::publish(&tx, true)?
+            // Defer FTS drain to the idle indexer when eviction dirtied many old rows.
+            Self::publish_inner(&tx, true, evicted.is_empty())?;
         }
         tx.commit()?;
-        Ok(true)
+        Ok(Some(evicted))
     }
+}
+/// Maximum decoded bytes (original + readable + inline CID parts) stored for one message.
+pub const MESSAGE_BODY_LIMIT: usize = 16 * 1024 * 1024;
+/// Profile-wide cap on cached message bodies in `parts` (mirrors `attach::CACHE_BUDGET`).
+pub const BODY_CACHE_BUDGET: usize = 512 * 1024 * 1024;
+/// Low-water mark after eviction (64 MiB headroom) so subsequent writes stay on the O(1)
+/// `body_cache_bytes` fast path without rescanning `parts` on every message.
+pub const BODY_CACHE_TARGET: usize = 448 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+pub(crate) struct CacheLimits {
+    pub budget: usize,
+    pub target: usize,
+}
+impl CacheLimits {
+    pub const DEFAULT: Self = Self {
+        budget: BODY_CACHE_BUDGET,
+        target: BODY_CACHE_TARGET,
+    };
+}
+
+/// Ensure `body_cache_bytes + needed <= limits.budget` by clearing cached `original`/`readable`
+/// bytes on the lowest-priority recoverable entries down to `limits.target`, keeping `parts`
+/// metadata rows, attachment filenames, and `mime_descriptor` rows intact so evicted entries
+/// re-hydrate cleanly on open. Returns `Ok(None)` without mutating anything if `needed` still
+/// cannot fit.
+#[allow(clippy::too_many_arguments, reason = "internal helper taking explicit account/entry/pin keys")]
+pub(crate) fn make_body_cache_room(
+    tx: &Transaction<'_>,
+    needed: usize,
+    account: &str,
+    entry: &str,
+    keep_conversation: Option<(&str, &str)>,
+    speculative: bool,
+    limits: CacheLimits,
+) -> Result<Option<Vec<(String, String)>>> {
+    if needed > limits.budget {
+        return Ok(None);
+    }
+    let cached: usize = tx.query_row(
+        "SELECT bytes FROM body_cache_bytes WHERE singleton=1",
+        [],
+        |r| r.get(0),
+    )?;
+    if cached.saturating_add(needed) <= limits.budget {
+        return Ok(Some(Vec::new()));
+    }
+    let goal = limits.target.min(limits.budget.saturating_sub(needed));
+    let has_scope = tx.table_exists(Some(c"main"), c"scope_slot")?;
+    let has_sub = tx.table_exists(Some(c"main"), c"submission")?;
+    let has_google = tx.table_exists(Some(c"main"), c"google_accounts")?;
+    let has_warm = tx.table_exists(Some(c"main"), c"google_warm")?;
+    let has_cut = tx.table_exists(Some(c"main"), c"part_cut")?;
+    let entry_date: i64 = tx
+        .query_row(
+            "SELECT date_ms FROM entries WHERE a=?1 AND id=?2",
+            params![account, entry],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(i64::MAX);
+    let (pin_a, pin_c) = keep_conversation.unwrap_or(("", ""));
+    let scope_expr = if has_scope {
+        "EXISTS(SELECT 1 FROM scope_slot s WHERE (s.a,s.id)=(e.a,e.conversation) AND s.scope IN ('@inboxes','@starred'))"
+    } else {
+        "0"
+    };
+    let sub_guard = if has_sub {
+        "AND NOT EXISTS(SELECT 1 FROM submission s WHERE (s.a,s.local_entry)=(e.a,e.id))"
+    } else {
+        ""
+    };
+    let google_guard = if has_google {
+        "AND (NOT EXISTS(SELECT 1 FROM google_accounts ga WHERE ga.a=p.a) OR substr(pd.id,1,6)='gpart:')"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT p.a, p.entry, e.conversation, e.date_ms,
+                (e.a=?3 AND e.conversation=?4) AS pinned,
+                {scope_expr} AS kept_scope,
+                sum(length(p.original)+coalesce(length(cast(p.readable AS blob)),0)) AS bytes
+         FROM parts p
+         JOIN entries e ON (e.a,e.id)=(p.a,p.entry)
+         WHERE p.original IS NOT NULL
+           AND NOT (p.a=?1 AND p.entry=?2)
+           AND instr(e.id,':out:')=0
+           {sub_guard}
+           AND NOT EXISTS(SELECT 1 FROM parts ps WHERE (ps.a,ps.entry)=(p.a,p.entry) AND ps.id='sent-text')
+           AND EXISTS(SELECT 1 FROM parts pd WHERE (pd.a,pd.entry)=(p.a,p.entry) AND pd.filename IS NULL AND pd.downloadable=1 {google_guard})
+         GROUP BY p.a, p.entry
+         HAVING bytes > 0
+         ORDER BY pinned ASC, kept_scope ASC, e.unread ASC, e.date_ms ASC, p.a ASC, p.entry ASC"
+    );
+    let mut remaining = cached;
+    let mut victims: Vec<(String, String, String)> = Vec::new();
+    {
+        let mut stmt = tx.prepare(&sql)?;
+        let mut rows = stmt.query(params![account, entry, pin_a, pin_c])?;
+        while let Some(r) = rows.next()? {
+            let pinned: bool = r.get(4)?;
+            let kept_scope: bool = r.get(5)?;
+            let date_ms: i64 = r.get(3)?;
+            if pinned {
+                // Keep the currently open conversation unless strictly required for a demand write.
+                if speculative || remaining.saturating_add(needed) <= limits.budget {
+                    break;
+                }
+            } else if remaining <= goal {
+                break;
+            }
+            if speculative && kept_scope && date_ms >= entry_date {
+                // Speculative prefetch never displaces a newer or same-age inbox/starred message.
+                continue;
+            }
+            let bytes = r.get::<_, i64>(6)?.max(0) as usize;
+            victims.push((r.get(0)?, r.get(1)?, r.get(2)?));
+            remaining = remaining.saturating_sub(bytes);
+        }
+    }
+    if remaining.saturating_add(needed) > limits.budget {
+        return Ok(None);
+    }
+    let mut clear_parts = tx.prepare_cached(
+        "UPDATE parts SET original=NULL, readable=NULL WHERE a=?1 AND entry=?2 AND (original IS NOT NULL OR readable IS NOT NULL)",
+    )?;
+    let mut clear_cut = if has_cut {
+        Some(tx.prepare_cached("DELETE FROM part_cut WHERE a=?1 AND entry=?2")?)
+    } else {
+        None
+    };
+    let mut clear_warm = if has_warm {
+        Some(tx.prepare_cached("DELETE FROM google_warm WHERE a=?1 AND entry=?2")?)
+    } else {
+        None
+    };
+    let mut convs = std::collections::BTreeSet::new();
+    for (va, ve, vc) in victims {
+        clear_parts.execute(params![va, ve])?;
+        if let Some(st) = clear_cut.as_mut() {
+            st.execute(params![va, ve])?;
+        }
+        if let Some(st) = clear_warm.as_mut() {
+            st.execute(params![va, ve])?;
+        }
+        convs.insert((va, vc));
+    }
+    let after: usize = tx.query_row(
+        "SELECT bytes FROM body_cache_bytes WHERE singleton=1",
+        [],
+        |r| r.get(0),
+    )?;
+    if after.saturating_add(needed) > limits.budget {
+        return Ok(None);
+    }
+    Ok(Some(convs.into_iter().collect()))
 }
 pub(super) fn descriptor(tx: &Transaction, a: &str, m: &str, p: &Part) -> Result<()> {
     if p.charset.is_some() || p.cid.is_some() || p.media_type == "text/html" {
@@ -164,4 +338,516 @@ pub(super) fn descriptor(tx: &Transaction, a: &str, m: &str, p: &Part) -> Result
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use inbox_api::{FailureKind, Fault};
+    use inbox_source::{self as s, FetchedPart};
+
+    static NEXT_DIR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    struct TempProfile(std::path::PathBuf);
+    impl TempProfile {
+        fn new(label: &str) -> Self {
+            let n = NEXT_DIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("inbox-body-test-{label}-{}-{n}", std::process::id()));
+            let _gone = std::fs::remove_dir_all(&dir);
+            Self(dir)
+        }
+        fn open(&self) -> Result<Store> {
+            std::fs::create_dir_all(&self.0)?;
+            let mut store = Store::create(&self.0, None, true)?;
+            store.init_credentials()?;
+            store.init_google()?;
+            store.init_outbox()?;
+            store.init_submissions()?;
+            store.init_attachments()?;
+            store.init_search()?;
+            store.enable_projection(0)?;
+            Ok(store)
+        }
+    }
+    impl Drop for TempProfile {
+        fn drop(&mut self) {
+            let _gone = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn tracked_and_actual(store: &Store) -> Result<(usize, usize)> {
+        let tracked: usize = store
+            .db
+            .query_row("SELECT bytes FROM body_cache_bytes WHERE singleton=1", [], |r| r.get(0))?;
+        let actual: usize = store
+            .db
+            .query_row(
+                "SELECT coalesce(sum(length(original)+coalesce(length(cast(readable AS blob)),0)),0) FROM parts WHERE original IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )?;
+        Ok((tracked, actual))
+    }
+
+    fn add_google_account(store: &Store, a: &str) -> Result<()> {
+        store.db.execute(
+            "INSERT INTO accounts VALUES(?1,?1,'google',?1,'me@example.com',220,'labels',0)",
+            params![a],
+        )?;
+        store.db.execute(
+            "INSERT INTO google_accounts VALUES(?1,'client:test',NULL,?2,0)",
+            params![a, format!("cred-{a}")],
+        )?;
+        store.db.execute(
+            "INSERT INTO collections VALUES(?1,?2,'Inbox','inbox')",
+            params![a, format!("{a}:inbox")],
+        )?;
+        store.db.execute(
+            "INSERT INTO collections VALUES(?1,?2,'All','all')",
+            params![a, format!("{a}:all")],
+        )?;
+        Ok(())
+    }
+
+    fn add_gmail_entry(
+        store: &mut Store,
+        a: &str,
+        conv: &str,
+        entry: &str,
+        date_ms: i64,
+        unread: bool,
+        in_inbox: bool,
+    ) -> Result<()> {
+        let box_id = if in_inbox { format!("{a}:inbox") } else { format!("{a}:all") };
+        store.ingest(
+            a,
+            "seed",
+            s::ChangePage {
+                changes: vec![
+                    s::Change::Conversation(s::Conversation {
+                        key: conv.into(),
+                        title: format!("Title {conv}"),
+                        last_ms: date_ms,
+                        category: "People".into(),
+                        team: false,
+                    }),
+                    s::Change::Entry(s::Entry {
+                        key: entry.into(),
+                        conversation: conv.into(),
+                        author: s::Actor { name: "Ann".into(), endpoint: Some("ann@example.com".into()) },
+                        to: vec![],
+                        cc: vec![],
+                        date_ms,
+                        preview: "preview".into(),
+                        unread,
+                        starred: false,
+                        size_estimate: Some(100),
+                        collections: vec![box_id],
+                        parts: vec![Part {
+                            key: "gmail-complex".into(),
+                            media_type: "message/rfc822".into(),
+                            filename: None,
+                            bytes: 0,
+                            size_estimated: false,
+                            downloadable: true,
+                            charset: None,
+                            cid: None,
+                        }],
+                        quoted: None,
+                        invite: None,
+                    }),
+                ],
+                end: s::PageEnd::Complete("done".into()),
+            },
+        )?;
+        Ok(())
+    }
+
+    fn gmail_text_part(key: &str, body: &str) -> FetchedPart {
+        FetchedPart {
+            part: Part {
+                key: key.into(),
+                media_type: "text/plain".into(),
+                filename: None,
+                bytes: body.len() as u64,
+                size_estimated: false,
+                downloadable: true,
+                charset: Some("UTF-8".into()),
+                cid: None,
+            },
+            text: Some((body.as_bytes().to_vec(), body.to_owned())),
+            binary: None,
+        }
+    }
+
+    fn is_cached(store: &Store, a: &str, entry: &str) -> Result<bool> {
+        Ok(store.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM parts WHERE a=?1 AND entry=?2 AND original IS NOT NULL)",
+            params![a, entry],
+            |r| r.get(0),
+        )?)
+    }
+
+    #[test]
+    fn gmail_manifest_evicts_oldest_non_inbox_and_rehydrates() -> Result<()> {
+        let p = TempProfile::new("gmail-evict");
+        let mut store = p.open()?;
+        add_google_account(&store, "g")?;
+
+        // Each text part stores raw + readable = 2 * len bytes.
+        // old_read: 50*2 + 60 (inline CID image) = 160 bytes, plus an uncached PDF attachment.
+        add_gmail_entry(&mut store, "g", "c-old-read", "e-old-read", 1_000, false, false)?;
+        add_gmail_entry(&mut store, "g", "c-old-unread", "e-old-unread", 2_000, true, false)?;
+        add_gmail_entry(&mut store, "g", "c-inbox", "e-inbox", 3_000, false, true)?;
+        add_gmail_entry(&mut store, "g", "c-new", "e-new", 4_000, true, true)?;
+
+        let limits = CacheLimits { budget: 400, target: 220 };
+        let old_html = format!("<img src=\"cid:img1\">{}", "a".repeat(30)); // 50 bytes -> 100 tracked
+        store.google_manifest_with(
+            "g",
+            "e-old-read",
+            vec![
+                FetchedPart {
+                    part: Part {
+                        key: "gpart:0.1".into(),
+                        media_type: "text/html".into(),
+                        filename: None,
+                        bytes: old_html.len() as u64,
+                        size_estimated: false,
+                        downloadable: true,
+                        charset: Some("UTF-8".into()),
+                        cid: None,
+                    },
+                    text: Some((old_html.as_bytes().to_vec(), "x".repeat(50))),
+                    binary: None,
+                },
+                FetchedPart {
+                    part: Part {
+                        key: "gpart:1".into(),
+                        media_type: "image/jpeg".into(),
+                        filename: Some("sig.jpg".into()),
+                        bytes: 60,
+                        size_estimated: false,
+                        downloadable: false,
+                        charset: None,
+                        cid: Some("img1".into()),
+                    },
+                    text: None,
+                    binary: Some(vec![7u8; 60]),
+                },
+                FetchedPart {
+                    part: Part {
+                        key: "gpart:2".into(),
+                        media_type: "application/pdf".into(),
+                        filename: Some("doc.pdf".into()),
+                        bytes: 999,
+                        size_estimated: false,
+                        downloadable: false,
+                        charset: None,
+                        cid: None,
+                    },
+                    text: None,
+                    binary: None,
+                },
+            ],
+            None,
+            None,
+            limits,
+        )?;
+        // 120 bytes each -> total 160 + 120 + 120 = 400 bytes (exact ceiling).
+        store.google_manifest_with("g", "e-old-unread", vec![gmail_text_part("gpart:0", &"b".repeat(60))], None, None, limits)?;
+        store.google_manifest_with("g", "e-inbox", vec![gmail_text_part("gpart:0", &"c".repeat(60))], None, None, limits)?;
+        assert_eq!(tracked_and_actual(&store)?, (400, 400));
+
+        // Hydrating a brand-new arrival (120 bytes) would previously return Err(Invalid("body cache budget exceeded")).
+        let evicted = store.google_manifest_with(
+            "g",
+            "e-new",
+            vec![gmail_text_part("gpart:0", &"d".repeat(60))],
+            None,
+            Some(("g", "c-new")),
+            limits,
+        )?;
+        // Evicts e-old-read (160 -> remaining 240 > target 220), then e-old-unread (120 -> remaining 120 <= target 220).
+        assert_eq!(evicted, vec![("g".into(), "c-old-read".into()), ("g".into(), "c-old-unread".into())]);
+        assert!(!is_cached(&store, "g", "e-old-read")?);
+        assert!(!is_cached(&store, "g", "e-old-unread")?);
+        assert!(is_cached(&store, "g", "e-inbox")?);
+        assert!(is_cached(&store, "g", "e-new")?);
+        // 120 (e-inbox) + 120 (e-new) = 240 bytes.
+        assert_eq!(tracked_and_actual(&store)?, (240, 240));
+
+        // Structure rows, attachment filename, and mime_descriptor stayed intact on the evicted entry.
+        let part_count: i64 = store.db.query_row("SELECT count(*) FROM parts WHERE a='g' AND entry='e-old-read'", [], |r| r.get(0))?;
+        assert_eq!(part_count, 3);
+        let has_pdf: bool = store.db.query_row("SELECT EXISTS(SELECT 1 FROM parts WHERE a='g' AND entry='e-old-read' AND filename='doc.pdf')", [], |r| r.get(0))?;
+        assert!(has_pdf);
+        let has_cid: bool = store.db.query_row("SELECT EXISTS(SELECT 1 FROM mime_descriptor WHERE a='g' AND entry='e-old-read' AND part='gpart:1' AND cid='img1')", [], |r| r.get(0))?;
+        assert!(has_cid);
+        assert_eq!(store.missing_parts("g", "c-old-read", "e-old-read")?, vec!["gpart:0.1"]);
+
+        // Re-hydrating the evicted Gmail entry works cleanly and restores FTS indexing via search_dirty.
+        store.index_some()?;
+        store.google_manifest_with(
+            "g",
+            "e-old-read",
+            vec![gmail_text_part("gpart:0.1", "restored_unique_token_xyz")],
+            None,
+            Some(("g", "c-old-read")),
+            limits,
+        )?;
+        assert!(is_cached(&store, "g", "e-old-read")?);
+        store.index_some()?;
+        let fts_hits: i64 = store.db.query_row(
+            "SELECT count(*) FROM mail_fts WHERE mail_fts MATCH 'restored_unique_token_xyz'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(fts_hits, 1);
+
+        // Duplicate google_manifest on an already-cached Gmail entry is still refused.
+        let dup = store.google_manifest_with(
+            "g",
+            "e-old-read",
+            vec![gmail_text_part("gpart:0.1", "again")],
+            None,
+            None,
+            limits,
+        );
+        assert!(matches!(dup, Err(Error::Invalid("manifest already resolved or entry gone"))));
+        let (t, a) = tracked_and_actual(&store)?;
+        assert_eq!(t, a);
+        Ok(())
+    }
+
+    #[test]
+    fn gmail_speculative_warm_normalizes_hint_and_avoids_thrashing() -> Result<()> {
+        let p = TempProfile::new("gmail-warm");
+        let mut store = p.open()?;
+        add_google_account(&store, "g")?;
+
+        add_gmail_entry(&mut store, "g", "c-arch", "e-arch", 1_000, false, false)?;
+        add_gmail_entry(&mut store, "g", "c-in-old", "e-in-old", 2_000, true, true)?;
+        add_gmail_entry(&mut store, "g", "c-in-new", "e-in-new", 3_000, true, true)?;
+
+        let limits = CacheLimits { budget: 250, target: 150 };
+        store.google_manifest_with("g", "e-arch", vec![gmail_text_part("gpart:0", &"a".repeat(60))], None, None, limits)?;
+        store.google_manifest_with("g", "e-in-new", vec![gmail_text_part("gpart:0", &"n".repeat(60))], None, None, limits)?;
+        assert_eq!(tracked_and_actual(&store)?, (240, 240));
+
+        // Exceeding the per-account speculative cap must fail without evicting profile cache rows.
+        let too_much_warm = store.google_manifest_with(
+            "g",
+            "e-in-old",
+            vec![gmail_text_part("gpart:0", &"o".repeat(60))],
+            Some(("c-in-old", "gpart:0", 100)),
+            None,
+            limits,
+        );
+        assert!(matches!(too_much_warm, Err(Error::Invalid("speculative byte cap"))));
+        assert!(is_cached(&store, "g", "e-arch")?);
+
+        // With room in the warm cap, speculative write evicts archived e-arch and normalizes hint.
+        let evicted = store.google_manifest_with(
+            "g",
+            "e-in-old",
+            vec![gmail_text_part("gpart:0", &"o".repeat(60))],
+            Some(("c-in-old", "gpart:0", 500)),
+            None,
+            limits,
+        )?;
+        assert_eq!(evicted, vec![("g".into(), "c-arch".into())]);
+        let hint: String = store.db.query_row("SELECT hint FROM google_warm WHERE a='g' AND entry='e-in-old'", [], |r| r.get(0))?;
+        assert_eq!(hint, "gmail-complex");
+        store.trim_google_warm("g", &[])?;
+        let trimmed_id: String = store.db.query_row("SELECT id FROM parts WHERE a='g' AND entry='e-in-old'", [], |r| r.get(0))?;
+        assert_eq!(trimmed_id, "gmail-complex");
+
+        // Now fill cache purely with newer inbox mail: speculative warm of an older inbox entry must refuse rather than evict newer inbox mail.
+        add_gmail_entry(&mut store, "g", "c-in-newer", "e-in-newer", 4_000, true, true)?;
+        store.google_manifest_with("g", "e-in-newer", vec![gmail_text_part("gpart:0", &"m".repeat(60))], None, None, limits)?;
+        assert_eq!(tracked_and_actual(&store)?, (240, 240));
+        let thrash = store.google_manifest_with(
+            "g",
+            "e-in-old",
+            vec![gmail_text_part("gpart:0", &"o".repeat(60))],
+            Some(("c-in-old", "gmail-complex", 500)),
+            None,
+            limits,
+        );
+        assert!(matches!(thrash, Err(Error::Invalid("body cache budget exceeded"))));
+        assert!(is_cached(&store, "g", "e-in-new")?);
+        assert!(is_cached(&store, "g", "e-in-newer")?);
+        Ok(())
+    }
+
+    #[test]
+    fn imap_cache_message_parts_evicts_and_rehydrates() -> Result<()> {
+        let p = TempProfile::new("imap-evict");
+        let mut store = p.open()?;
+        store.db.execute("INSERT INTO accounts VALUES('im','im','imap','im','im@example.com',180,'folders',1)", [])?;
+        store.db.execute(
+            "INSERT INTO imap_accounts(a,host,port,tls,username,credential,fixture_file,server_caps) VALUES('im','imap.example.com',993,'implicit','im','cred-im',0,'')",
+            [],
+        )?;
+        store.db.execute("INSERT INTO collections VALUES('im','im:inbox','Inbox','inbox')", [])?;
+        store.db.execute("INSERT INTO collections VALUES('im','im:arch','Archive','archive')", [])?;
+        for (conv, entry, date_ms, box_id) in [
+            ("ic1", "ie1", 1_000i64, "im:arch"),
+            ("ic2", "ie2", 2_000i64, "im:inbox"),
+        ] {
+            store.ingest(
+                "im",
+                "seed",
+                s::ChangePage {
+                    changes: vec![
+                        s::Change::Conversation(s::Conversation { key: conv.into(), title: conv.into(), last_ms: date_ms, category: "People".into(), team: false }),
+                        s::Change::Entry(s::Entry {
+                            key: entry.into(),
+                            conversation: conv.into(),
+                            author: s::Actor { name: "Bo".into(), endpoint: Some("bo@example.com".into()) },
+                            to: vec![],
+                            cc: vec![],
+                            date_ms,
+                            preview: "p".into(),
+                            unread: false,
+                            starred: false,
+                            size_estimate: Some(60),
+                            collections: vec![box_id.into()],
+                            parts: vec![
+                                Part { key: "1:text/html::UTF-8".into(), media_type: "text/html".into(), filename: None, bytes: 50, size_estimated: false, downloadable: true, charset: Some("UTF-8".into()), cid: None },
+                                Part { key: "2:image/png".into(), media_type: "image/png".into(), filename: Some("pic.png".into()), bytes: 40, size_estimated: false, downloadable: false, charset: None, cid: Some("pic".into()) },
+                            ],
+                            quoted: None,
+                            invite: None,
+                        }),
+                    ],
+                    end: s::PageEnd::Complete("done".into()),
+                },
+            )?;
+        }
+        let limits = CacheLimits { budget: 200, target: 100 };
+        let body1 = "h".repeat(50);
+        assert!(store.cache_message_parts_with(
+            "im",
+            "ie1",
+            None,
+            vec![
+                ("1:text/html::UTF-8".into(), body1.as_bytes().to_vec(), Some(body1.clone())),
+                ("2:image/png".into(), vec![9u8; 40], None),
+            ],
+            None,
+            false,
+            limits,
+        )?.is_some());
+        store.mark_cut("im", "ie1", &["1:text/html::UTF-8".into()])?;
+        assert_eq!(tracked_and_actual(&store)?, (140, 140));
+
+        // Caching ie2 (100 bytes) exceeds 200 -> evicts ie1, clears part_cut, preserves mime_descriptor.
+        let evicted = store.cache_message_parts_with(
+            "im",
+            "ie2",
+            None,
+            vec![("1:text/html::UTF-8".into(), body1.as_bytes().to_vec(), Some(body1.clone()))],
+            Some(("im", "ic2")),
+            false,
+            limits,
+        )?.ok_or(Error::Invalid("expected eviction of ie1"))?;
+        assert_eq!(evicted, vec![("im".into(), "ic1".into())]);
+        assert!(!is_cached(&store, "im", "ie1")?);
+        assert!(is_cached(&store, "im", "ie2")?);
+        let cut_left: i64 = store.db.query_row("SELECT count(*) FROM part_cut WHERE a='im' AND entry='ie1'", [], |r| r.get(0))?;
+        assert_eq!(cut_left, 0);
+        assert_eq!(store.inline_candidates("im", "ie1")?.len(), 1);
+        assert_eq!(tracked_and_actual(&store)?, (100, 100));
+
+        // Re-hydrating ie1 works cleanly.
+        let evicted2 = store.cache_message_parts_with(
+            "im",
+            "ie1",
+            None,
+            vec![
+                ("1:text/html::UTF-8".into(), body1.as_bytes().to_vec(), Some(body1)),
+                ("2:image/png".into(), vec![9u8; 40], None),
+            ],
+            Some(("im", "ic1")),
+            false,
+            limits,
+        )?.ok_or(Error::Invalid("expected eviction of ie2"))?;
+        assert_eq!(evicted2, vec![("im".into(), "ic2".into())]);
+        assert!(is_cached(&store, "im", "ie1")?);
+        assert_eq!(tracked_and_actual(&store)?, (140, 140));
+        Ok(())
+    }
+
+    #[test]
+    fn protects_pinned_and_local_sent_and_maps_faults() -> Result<()> {
+        let p = TempProfile::new("pin-fault");
+        let mut store = p.open()?;
+        add_google_account(&store, "g")?;
+
+        add_gmail_entry(&mut store, "g", "c-pin", "e-pin", 1_000, false, false)?;
+        add_gmail_entry(&mut store, "g", "c-other", "e-other", 2_000, false, false)?;
+        add_gmail_entry(&mut store, "g", "c-new", "e-new", 3_000, false, true)?;
+        let limits = CacheLimits { budget: 260, target: 120 };
+        store.google_manifest_with("g", "e-pin", vec![gmail_text_part("gpart:0", &"p".repeat(60))], None, None, limits)?;
+        store.google_manifest_with("g", "e-other", vec![gmail_text_part("gpart:0", &"o".repeat(60))], None, None, limits)?;
+        assert_eq!(tracked_and_actual(&store)?, (240, 240));
+
+        // e-pin is older than e-other, yet pinned -> e-other is evicted instead of e-pin.
+        let evicted = store.google_manifest_with(
+            "g",
+            "e-new",
+            vec![gmail_text_part("gpart:0", &"n".repeat(60))],
+            None,
+            Some(("g", "c-pin")),
+            limits,
+        )?;
+        assert_eq!(evicted, vec![("g".into(), "c-other".into())]);
+        assert!(is_cached(&store, "g", "e-pin")?);
+        assert!(!is_cached(&store, "g", "e-other")?);
+
+        // If the pinned conversation itself is all that remains, a demand write evicts only
+        // enough of it to fit rather than failing the open.
+        add_gmail_entry(&mut store, "g", "c-pin", "e-pin-2", 4_000, false, false)?;
+        let evicted_last = store.google_manifest_with(
+            "g",
+            "e-pin-2",
+            vec![gmail_text_part("gpart:0", &"q".repeat(120))], // 240 bytes -> must evict both e-new (120) and e-pin (120)
+            None,
+            Some(("g", "c-pin")),
+            limits,
+        )?;
+        assert_eq!(evicted_last, vec![("g".into(), "c-new".into()), ("g".into(), "c-pin".into())]);
+        assert!(!is_cached(&store, "g", "e-pin")?);
+        assert!(!is_cached(&store, "g", "e-new")?);
+        assert!(is_cached(&store, "g", "e-pin-2")?);
+        assert_eq!(tracked_and_actual(&store)?, (240, 240));
+
+        // Local sent-text copy is never evicted; when un-evictable bytes fill budget, returns Err mapped to Fault::Storage without mutating anything.
+        let p2 = TempProfile::new("local-sent");
+        let mut s2 = p2.open()?;
+        add_google_account(&s2, "g")?;
+        s2.db.execute("INSERT INTO conversations(a,id,title,last_ms,category,team) VALUES('g','c-out','Out',100,'People',0)", [])?;
+        s2.db.execute("INSERT INTO entries(a,id,conversation,author,endpoint,date_ms,preview,unread,starred,size_estimate) VALUES('g','g:out:1','c-out','Me','me@example.com',100,'hi',0,0,100)", [])?;
+        s2.db.execute("INSERT INTO parts VALUES('g','g:out:1','sent-text','text/plain',NULL,100,1,?1,?2)", params![vec![b's'; 100], "s".repeat(100)])?;
+        add_gmail_entry(&mut s2, "g", "c-in", "e-in", 200, true, true)?;
+        let Err(err) = s2.google_manifest_with(
+            "g",
+            "e-in",
+            vec![gmail_text_part("gpart:0", &"x".repeat(40))],
+            None,
+            None,
+            CacheLimits { budget: 220, target: 100 },
+        ) else {
+            return Err(Error::Invalid("expected budget error"));
+        };
+        assert!(matches!(err, Error::Invalid("body cache budget exceeded")));
+        assert_eq!(Fault::from(err), Fault::Storage);
+        assert!(is_cached(&s2, "g", "g:out:1")?);
+
+        // Oversized single message maps to Provider(responseLimit), not Fault::Invalid.
+        let big = Fault::from(Error::Invalid("body exceeds message limit"));
+        assert!(matches!(big, Fault::Provider(pf) if pf.kind == FailureKind::Limit && pf.reason == "responseLimit"));
+        Ok(())
+    }
 }

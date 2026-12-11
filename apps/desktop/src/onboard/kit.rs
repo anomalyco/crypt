@@ -12,6 +12,7 @@ use crate::app::App;
 use crate::mail::Event;
 use crate::shell::Chrome;
 use crate::theme::{self, BAND, ty, weight};
+use crate::theme::Craft as _;
 
 /// The column's width at most (a narrower window takes what it has, 300 at least).
 pub const COLUMN: f32 = 456.0;
@@ -63,7 +64,8 @@ pub fn page(s: &App, k: &Kit, chrome: Chrome, v: &View, card: El) -> El {
         .w_full()
         .h(BAND)
         .pl(chrome.lights.max(12.0))
-        .pr(12.0 + chrome.trailing)
+        // Its key ends where the reader's last key does: on the rows' last character.
+        .pr(theme::depth::gutter() + theme::frame::end() - 8.0 + chrome.trailing)
         .center_y()
         .window_drag()
         .child(el().grow(1.0).a11y_hidden())
@@ -72,15 +74,36 @@ pub fn page(s: &App, k: &Kit, chrome: Chrome, v: &View, card: El) -> El {
     // step (the address line at their top stays put), over the mail streaming by at the sides.
     let top = (chrome.height * 0.17).round().clamp(BAND + 16.0, 190.0);
     let width = column_width(chrome);
+    // The first run stands in the inbox's own frame (theme::depth): the band on the canvas, the
+    // tray under it a gutter in from the window's sides and foot. The page is the tray's, so the
+    // inbox that takes its place arrives in the same shape.
+    let g = theme::depth::gutter();
+    let held = el()
+        .key("onboard-held")
+        .pin(Some(1.0), Some(1.0), Some(1.0), Some(1.0))
+        .clip_rounded(theme::depth::TRAY - 1.0)
+        .transition(Transition::none())
+        // The streams and the column keep the window's own measures: they're set back by the
+        // tray's place in it.
+        .child(
+            col()
+                .key("onboard-stage")
+                .absolute(-g - 1.0, -BAND - 1.0)
+                .w(chrome.width)
+                .h(chrome.height)
+                .transition(Transition::none())
+                .children(if o.intro == Intro::Bare { Vec::new() } else { drift(k, chrome, width) })
+                .children((o.intro != Intro::Bare).then(|| col().key("onboard-room").w_full().grow(1.0).min_h(0.0).items_center().pt(top).pb(24.0).transition(Transition::none()).child(card.w(width).max_h((chrome.height - top - 24.0).max(200.0))))),
+        );
+    let tray = theme::depth::tray(el().key("onboard-tray").pin(Some(g), Some(BAND), Some(g), Some(g)).transition(Transition::none()), k.dark).child(held);
     col()
         .key("onboard-page")
         .w_full()
         .h_full()
-        .fill(i.page)
+        .fill(i.canvas)
         // Leaving for the inbox: the page lifts away as the inbox rises in under it.
         .transition(Transition::asymmetric(Transition::none(), Transition::offset(0.0, -18.0).combined(Transition::opacity())).springs(SpringPair::new(Spring::NONE, Spring::new(0.24, 0.0))))
-        .children(if o.intro == Intro::Bare { Vec::new() } else { drift(k, chrome, width) })
-        .children((o.intro != Intro::Bare).then(|| col().key("onboard-room").w_full().grow(1.0).min_h(0.0).items_center().pt(top).pb(24.0).transition(Transition::none()).child(card.w(width).max_h((chrome.height - top - 24.0).max(200.0)))))
+        .child(tray)
         .child(band.absolute(0.0, 0.0).transition(Transition::none()))
 }
 
@@ -299,11 +322,12 @@ pub fn progress_button(k: &Kit, key: &str, words: &str, press: Press, act: Act) 
         .h(36.0)
         .px(12.0)
         .center()
-        .radius(9.0)
-        .fill(fill)
-        .border(1.0, edge)
-        .clip_rounded(9.0)
+        .radius(theme::craft::KEY)
+        .clip_rounded(theme::craft::KEY)
         .gap(8.0);
+    // Working, it's flat and grey (the fill runs along it); ready or done, it's the page's one
+    // solid key (theme::craft).
+    b = if busy { b.fill(fill).border(1.0, edge) } else { b.craft_primary(k.dark) };
     if let Press::Busy(done) = press {
         // The fill, under the words: a fraction from the left (or a third, where it can't be told).
         let f = done.unwrap_or(0.33).clamp(0.0, 1.0);
@@ -404,9 +428,8 @@ pub fn primary(k: &Kit, key: &str, label: &str, lead: Option<El>, enabled: bool,
         .h(36.0)
         .px(12.0)
         .center()
-        .radius(9.0)
-        .fill(i.primary)
-        .border(1.0, i.primary_edge)
+        .radius(theme::craft::KEY)
+        .craft_primary(k.dark)
         .focusable(enabled)
         .focus_ring(2.0, 2.0, i.accent)
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
@@ -456,7 +479,7 @@ fn text_button(k: &Kit, key: &str, label: &str, font: TextStyle, ink: rune::Colo
     let press = move |s: &mut App, tx: &mut Tx| s.onboard_act(act.clone(), tx);
     match fill {
         None => b.radius(4.0).focus_ring(2.0, 2.0, i.accent).on_press_tx(press),
-        Some(f) => k.interactive(b.px(12.0).justify_center().radius(8.0).fill(f).focus_ring(2.0, 1.0, i.accent).hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)).on_press_tx(press),
+        Some(_) => k.interactive(b.px(12.0).justify_center().radius(theme::craft::KEY).craft_key(k.dark).focus_ring(2.0, 1.0, i.accent).hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)).on_press_tx(press),
     }
 }
 
@@ -511,8 +534,8 @@ pub fn secondary(k: &Kit, key: &str, label: &str, act: Act) -> El {
         .h(36.0)
         .px(12.0)
         .center()
-        .radius(9.0)
-        .fill(i.chip)
+        .radius(theme::craft::KEY)
+        .craft_key(k.dark)
         .focusable(true)
         .focus_ring(2.0, 2.0, i.accent)
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)

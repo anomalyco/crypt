@@ -1,40 +1,57 @@
-//! Hooks: when new mail comes in, run something — a command, a POST to a loopback URL, or a prompt
-//! to an OpenCode session (Ryan: "it could resume an OpenCode session if something comes in").
-//! They're written in `<profile>/hooks.json` (by the person, or by an agent through set_hooks when
-//! it may change the setup) and fire once per message, with a small log in
-//! `<profile>/hooks-log.json`.
+//! Hooks: when something happens to mail, run something — a command, a POST to a URL, or a prompt
+//! to an OpenCode session.
+//! They're written in `<profile>/hooks.json` (by the person, or by an agent through upsert_hook
+//! when it may change the setup). There are none until one is written: nothing runs by default.
+//! Each fires once per event, with a small log in `<profile>/hooks-log.json`.
 //!
-//! What's new is the engine's arrivals feed (NewMail): unread mail that came into an inbox after its
-//! account first caught up, never the person's own. A message is an arrival only on the Mac that
-//! fetched it from its server, never on one that copied it from another Mac, so with several Macs a
-//! hook fires on exactly one of them: the one that fetched the mail.
+//! What a hook can wait for (`inbox_core::hooks::EventKind`), and where each comes from:
+//!
+//! - mail.arrived: the engine's arrivals feed (NewMail): unread mail that came into an inbox after
+//!   its account first caught up, never the person's own. A message is an arrival only on the Mac
+//!   that fetched it from its server, so with several Macs a hook fires on exactly one of them.
+//! - mail.sent and mail.replied: the engine's durable event feed (WatchEvents): a message the
+//!   account's server accepted. A reply fires both.
+//! - mail.opened, mail.archived, mail.deleted, mail.starred, mail.labeled, mail.snoozed: what a
+//!   command that passed through this service did (`inbox_engine::hooks`, tapped at the hub),
+//!   whoever asked it: the app, another device, or an agent.
+//!
+//! Nothing here is ever waited on by the app or by sync: the hub drops a signal when this worker
+//! is behind, the worker runs at most four hooks at once, and each run is stopped after 15 seconds.
 
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use inbox_api::{Answer, Arrival, Command, Key};
+use inbox_api::{Answer, Arrival, Command, Key, SplitRead};
+use inbox_core::hooks::{EventKind, Facts, When, split_of};
+use inbox_engine::hooks::{Did, Signal, Which};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 
-use super::run::{OpenCodeTarget, Outcome, Target, check, run};
-use super::{Agents, Tier, ask};
+use super::run::{Limits, OpenCodeTarget, Outcome, Report, Target, check_allow_urls, check_within, run_within};
+use super::scope::Guard;
 use super::tools::{CallError, Caller, iso, ok, refusal};
+use super::{Agents, Tier, ask};
 use crate::http::Served;
 
 /// The hooks and their log, in a profile; each is written beside itself and renamed in.
 const FILE: &str = "hooks.json";
 const LOG: &str = "hooks-log.json";
-/// The most hooks that can run, the ended firings the log keeps, and what one look may do.
+/// The most hooks that can run, the ended firings the log keeps, the runs hook_runs answers, and
+/// what one look may do.
 const HOOKS: usize = 50;
 const LOGGED: usize = 200;
+const RUNS: usize = 50;
 const EACH_LOOP: usize = 10;
 const AT_ONCE: usize = 4;
-/// How often the feed and the file are looked at.
+/// How often the feeds and the file are looked at.
 const EVERY: Duration = Duration::from_secs(3);
+/// The longest one hook's command or POST may take.
+const LIMIT: Duration = Duration::from_secs(15);
 /// How long after a try that provably didn't arrive the next one waits, by try: 30 s, 2 min,
 /// 10 min, 1 h, 6 h. A sixth gives up.
 const RETRIES: [u64; 5] = [30, 120, 600, 3_600, 21_600];
@@ -54,41 +71,42 @@ const SHAPE: &str = r#"hooks.json is a list of hooks: {"hooks":[…]}."#;
 #[serde(deny_unknown_fields)]
 struct Hook {
     name: String,
-    /// Every part given must match; none matches every new message.
+    /// The events it fires on; new mail alone when its file names none.
+    #[serde(default = "arrived")]
+    on: Vec<EventKind>,
+    /// Every part given must match; none matches every event of its kinds.
     #[serde(default)]
     when: When,
     run: Target,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     off: bool,
+    /// The agent that wrote it (its client id), when one did: the hook hears only of mail that
+    /// agent may see, and an agent with limited access changes only its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    by: Option<String>,
 }
 
-/// What a hook waits for.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct When {
-    /// An address, or "@domain" for any address there.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    from: Option<String>,
-    /// A label or folder: its name, case-insensitive, or its mailbox id.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    label: Option<String>,
-    /// The app's search words.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    search: Option<String>,
-    /// true: only mail the inbox puts under Important; false: only Other.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    important: Option<bool>,
+fn arrived() -> Vec<EventKind> {
+    vec![EventKind::Arrived]
 }
 
-/// One firing: one hook, on one message, once. Its name and the message's id are what it is known
-/// by, so a message that comes back in the feed never sets it off again.
+/// One firing: one hook, on one event, once. Its hook's name and its own id are what it is known
+/// by, so an event that comes back in a feed never sets it off again.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Firing {
     hook: String,
+    /// What happened; new mail for a firing logged before hooks knew of anything else.
+    #[serde(default = "new_mail")]
+    event: EventKind,
+    /// The firing's own id: new mail's is its message's id (empty in a log written before there
+    /// were other events), any other event's is made when it fires.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    id: String,
     conversation: String,
     /// The conversation's account, as the payload's key has it.
     #[serde(default)]
     account: String,
+    /// The message, where the event is about one (new mail, a send); empty otherwise.
     message: String,
     subject: String,
     from: String,
@@ -100,9 +118,28 @@ struct Firing {
     preview: String,
     /// When it first fired, Unix ms.
     at_ms: i64,
-    /// When the message arrived here, Unix ms: the payload's "arrived".
+    /// When the message arrived here, Unix ms: the payload's "arrived" (new mail only).
     #[serde(default)]
     arrived_ms: i64,
+    #[serde(default)]
+    unread: bool,
+    /// The inbox split the conversation is in, or was in when it left the inbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    split: Option<String>,
+    /// mail.labeled: the label or folder's mailbox id, and its name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    label_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
+    /// mail.snoozed: when it comes back, Unix ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    until_ms: Option<i64>,
+    /// mail.sent and mail.replied: who it went to.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    to: Vec<String>,
+    /// A synthetic event test_hook made: no mail was touched.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    test: bool,
     state: State,
     #[serde(default)]
     tries: u32,
@@ -112,6 +149,60 @@ struct Firing {
     /// One line saying how it went.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     result: Option<String>,
+    /// A command's exit code, what a URL answered, and how long the last try took.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    http_status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    duration_ms: Option<u64>,
+    /// The start of what a command wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    output: Option<String>,
+}
+
+fn new_mail() -> EventKind {
+    EventKind::Arrived
+}
+
+impl Firing {
+    /// What the firing is known by within its hook.
+    fn key(&self) -> &str {
+        if self.id.is_empty() { &self.message } else { &self.id }
+    }
+
+    /// A firing with nothing in it but who it is for and when.
+    fn blank(hook: &str, event: EventKind, id: String, now: i64) -> Firing {
+        Firing {
+            hook: hook.to_owned(),
+            event,
+            id,
+            conversation: String::new(),
+            account: String::new(),
+            message: String::new(),
+            subject: String::new(),
+            from: String::new(),
+            address: None,
+            preview: String::new(),
+            at_ms: now,
+            arrived_ms: 0,
+            unread: false,
+            split: None,
+            label_id: None,
+            label: None,
+            until_ms: None,
+            to: Vec::new(),
+            test: false,
+            state: State::Retrying,
+            tries: 0,
+            next_ms: Some(now),
+            result: None,
+            exit_code: None,
+            http_status: None,
+            duration_ms: None,
+            output: None,
+        }
+    }
 }
 
 /// Where a firing is.
@@ -134,12 +225,17 @@ impl State {
     }
 }
 
-/// hooks-log.json: the feed's seq read up to, and what the hooks did.
+/// hooks-log.json: the feeds' places read up to, and what the hooks did.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Log {
-    /// The feed's seq read up to; None until the first look, so mail from before it never fires.
+    /// The arrivals feed's seq read up to; None until the first look, so mail from before it
+    /// never fires.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     after: Option<i64>,
+    /// The event feed's cursor read up to, for sends; None while no hook waits for one, so a
+    /// send from before a hook was written never fires it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sent_after: Option<i64>,
     /// Every firing kept, oldest first.
     #[serde(default)]
     firings: Vec<Firing>,
@@ -164,54 +260,97 @@ impl Log {
     }
 }
 
-/// A profile's hooks as read: the ones that can run, and why none can.
+/// A profile's hooks as read: the ones that can run, the URLs off this Mac the person allowed,
+/// and why none can.
+#[derive(Default)]
 struct Loaded {
     hooks: Vec<Hook>,
+    allow_urls: Vec<String>,
     problem: Option<String>,
 }
 
-/// Starts watching for new mail (once, from agents::start).
+/// What the tools and the worker share: the log, and the number the next firing's id takes.
+pub(crate) struct Shared {
+    logs: Arc<Logs>,
+    serial: AtomicU64,
+}
+
+impl Shared {
+    /// The profile's log as it is on disk.
+    pub(crate) fn open(profile: &Path) -> Shared {
+        Shared { logs: Arc::new(Logs::open(profile)), serial: AtomicU64::new(0) }
+    }
+
+    /// A firing's id no other has: what happened, when, and a count.
+    fn id(&self, event: &str, now: i64) -> String {
+        format!("{event}:{now}:{}", self.serial.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// Starts watching for what hooks wait for (once, from agents::start).
 pub(crate) fn start(served: Arc<Served>, agents: Arc<Agents>) {
-    let profile = agents.profile.clone();
+    let mut signals = served.hub.signals();
     tokio::spawn(async move {
-        let mut session = Session::open(served, profile);
+        let mut session = Session::open(served, agents);
         loop {
             session.tick().await;
-            tokio::time::sleep(EVERY).await;
+            tokio::select! {
+                () = tokio::time::sleep(EVERY) => {}
+                signal = signals.recv() => {
+                    let Some(signal) = signal else { return };
+                    session.heard(signal).await;
+                    // Whatever else is waiting, before the next look runs them.
+                    while let Ok(signal) = signals.try_recv() {
+                        session.heard(signal).await;
+                    }
+                }
+            }
         }
     });
 }
 
-/// The hooks and their recent firings, as Settings › Agents and list_hooks show them.
-pub(crate) fn view(agents: &Agents) -> Value {
+/// Whether a hook is one this caller may see and change: every hook, for one with all the mail;
+/// only its own, for one the person limited.
+fn mine(caller: Option<&Caller>, hook: &Hook) -> bool {
+    caller.is_none_or(|caller| caller.scope.is_open() || hook.by.as_deref() == Some(caller.row.as_str()))
+}
+
+/// One hook, as list_hooks and upsert_hook answer it.
+fn hook_row(hook: &Hook, log: &Log) -> Value {
+    let mut row = json!({ "name": hook.name, "on": hook.on, "when": hook.when, "run": hook.run });
+    if hook.off {
+        row["off"] = json!(true);
+    }
+    if let Some(by) = &hook.by {
+        row["by"] = json!(by);
+    }
+    if let Some(firing) = log.firings.iter().rev().find(|firing| firing.hook == hook.name) {
+        let mut last = json!({ "state": firing.state, "event": firing.event, "at": iso(firing.at_ms) });
+        if let Some(result) = &firing.result {
+            last["result"] = json!(result);
+        }
+        row["last"] = last;
+    }
+    row
+}
+
+/// The hooks and their recent firings, as Settings › Agents (no caller: the person's own view)
+/// and list_hooks show them.
+pub(crate) fn view(agents: &Agents, caller: Option<&Caller>) -> Value {
     let loaded = load(&agents.profile);
-    let log = read_log(&agents.profile);
-    let hooks = loaded
-        .hooks
-        .iter()
-        .map(|hook| {
-            let mut row = json!({ "name": hook.name, "when": hook.when, "run": hook.run });
-            if hook.off {
-                row["off"] = json!(true);
-            }
-            if let Some(firing) = log.firings.iter().rev().find(|firing| firing.hook == hook.name) {
-                let mut last = json!({ "state": firing.state, "at": iso(firing.at_ms) });
-                if let Some(result) = &firing.result {
-                    last["result"] = json!(result);
-                }
-                row["last"] = last;
-            }
-            row
-        })
-        .collect::<Vec<_>>();
+    let log = agents.hooks.logs.lock().clone();
+    let shown: Vec<&Hook> = loaded.hooks.iter().filter(|hook| mine(caller, hook)).collect();
+    let hooks = shown.iter().map(|hook| hook_row(hook, &log)).collect::<Vec<_>>();
     let recent = log
         .firings
         .iter()
         .rev()
+        .filter(|firing| shown.iter().any(|hook| hook.name == firing.hook))
         .take(20)
         .map(|firing| {
             let mut row = json!({
                 "hook": firing.hook,
+                "event": firing.event,
                 "subject": firing.subject,
                 "from": firing.from,
                 "state": firing.state,
@@ -226,100 +365,376 @@ pub(crate) fn view(agents: &Agents) -> Value {
             row
         })
         .collect::<Vec<_>>();
-    let mut out = json!({ "hooks": hooks, "recent": recent });
+    let mut out = json!({ "hooks": hooks, "recent": recent, "events": EventKind::ALL });
+    if !loaded.allow_urls.is_empty() {
+        out["allow_urls"] = json!(loaded.allow_urls);
+    }
     if let Some(problem) = &loaded.problem {
         out["problem"] = json!(problem);
     }
     out
 }
 
-/// list_hooks and set_hooks.
+/// The schema of a hook's `when`, as upsert_hook takes it.
+fn when_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Every part given must match; none matches every event of the hook's kinds.",
+        "properties": {
+            "account": { "type": "string", "minLength": 1, "maxLength": 200, "description": "Only this account's mail: an account id from list_mailboxes." },
+            "split": { "type": "string", "description": "Only mail of this inbox split: important, feed or other." },
+            "from_contains": { "type": "string", "minLength": 1, "maxLength": 200, "description": "The sender's name or address contains this, case-insensitive." },
+            "subject_contains": { "type": "string", "minLength": 1, "maxLength": 200, "description": "The subject contains this, case-insensitive." },
+            "unread_only": { "type": "boolean", "description": "Only while the conversation has unread mail." },
+            "from": { "type": "string", "minLength": 1, "maxLength": 200, "description": r#"The sender's exact address, or "@domain" for any address there."# },
+            "label": { "type": "string", "minLength": 1, "maxLength": 200, "description": "mail.arrived only: a label or folder's name, or its mailbox id." },
+            "search": { "type": "string", "minLength": 1, "maxLength": 500, "description": "mail.arrived only: the app's search words, as search_mail takes them." },
+            "important": { "type": "boolean", "description": "mail.arrived only: true is only mail in Important, false only the rest." }
+        },
+        "additionalProperties": false
+    })
+}
+
+/// The schema of a hook's `run`.
+fn run_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "What to run: exactly one of command, url or opencode. The event's JSON goes to a command on stdin and to a URL as its POST body; each run is stopped after 15 seconds.",
+        "oneOf": [
+            { "type": "object", "properties": { "command": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 64, "description": "A program and its arguments; the first is its full path." } }, "required": ["command"], "additionalProperties": false },
+            { "type": "object", "properties": { "url": { "type": "string", "maxLength": 2000, "description": "An http URL on this Mac (127.0.0.1 or [::1]), or a URL the person listed in hooks.json's allow_urls." } }, "required": ["url"], "additionalProperties": false },
+            { "type": "object", "properties": { "opencode": { "type": "object", "properties": { "session": { "type": "string", "description": r#"An OpenCode session id (ses_…), or "new"."# }, "prompt": { "type": "string", "maxLength": 4000, "description": "Words to the session before the event." } }, "required": ["session"], "additionalProperties": false } }, "required": ["opencode"], "additionalProperties": false }
+        ]
+    })
+}
+
+/// list_hooks, set_hooks, upsert_hook, remove_hook, test_hook and hook_runs.
 pub(crate) fn definitions() -> Vec<Value> {
+    let events: Vec<&str> = EventKind::ALL.iter().map(|kind| kind.name()).collect();
+    let name = json!({ "type": "string", "minLength": 1, "maxLength": 80, "description": "What the hook is called; each has its own name." });
     vec![
         json!({
             "name": "list_hooks",
             "title": "List hooks",
-            "description": "The hooks that run when new mail comes in, and what each did lately.",
+            "description": "The hooks that run when something happens to mail (it arrives, or is opened, marked done, trashed, replied to, sent, starred, labeled or snoozed), what each did last, and the event names a hook can wait for. There are none until one is added.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
             "annotations": { "readOnlyHint": true, "openWorldHint": false }
         }),
         json!({
             "name": "set_hooks",
             "title": "Set hooks",
-            "description": r#"Replaces every hook. Each one runs once for each new message that matches it. To be woken when mail comes in, give your own OpenCode session id as {"opencode": {"session": "ses_…"}}. A hook can run a command on this Mac, which is why it needs the person's permission."#,
+            "description": "Replaces every hook.",
             "inputSchema": {
                 "type": "object",
-                "properties": {
-                    "hooks": {
-                        "type": "array",
-                        "maxItems": 50,
-                        "description": "Every hook, in place of the ones there are.",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "name": { "type": "string", "minLength": 1, "maxLength": 80, "description": "What the hook is called; each has its own name." },
-                                "when": {
-                                    "type": "object",
-                                    "description": "Every part given must match; none matches every new message.",
-                                    "properties": {
-                                        "from": { "type": "string", "description": r#"An address, or "@domain" for any address there."# },
-                                        "label": { "type": "string", "description": "A label or folder's name, or its mailbox id." },
-                                        "search": { "type": "string", "maxLength": 500, "description": "The app's search words, as search_mail takes them." },
-                                        "important": { "type": "boolean", "description": "true: only mail in Important; false: only Other." }
-                                    },
-                                    "additionalProperties": false
-                                },
-                                "run": {
-                                    "type": "object",
-                                    "description": "What to run.",
-                                    "oneOf": [
-                                        { "type": "object", "properties": { "command": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "A program and its arguments; the first is its full path." } }, "required": ["command"], "additionalProperties": false },
-                                        { "type": "object", "properties": { "url": { "type": "string", "description": "An http URL on this Mac (127.0.0.1 or [::1])." } }, "required": ["url"], "additionalProperties": false },
-                                        { "type": "object", "properties": { "opencode": { "type": "object", "properties": { "session": { "type": "string", "description": r#"An OpenCode session id (ses_…), or "new"."# }, "prompt": { "type": "string", "maxLength": 4000, "description": "Words to the session before the message." } }, "required": ["session"], "additionalProperties": false } }, "required": ["opencode"], "additionalProperties": false }
-                                    ]
-                                },
-                                "off": { "type": "boolean", "description": "Keep it, but stop it running." }
-                            },
-                            "required": ["name", "run"],
-                            "additionalProperties": false
-                        }
-                    }
-                },
+                "properties": { "hooks": { "type": "array", "maxItems": 50, "description": "Every hook, in place of the ones there are." } },
                 "required": ["hooks"],
                 "additionalProperties": false
             },
             "annotations": { "readOnlyHint": false, "destructiveHint": true, "openWorldHint": true }
         }),
+        json!({
+            "name": "upsert_hook",
+            "title": "Add or change a hook",
+            "description": r#"Adds a hook, or replaces the one with the same name. It runs once for each event of the kinds in on that matches when: a command on this Mac (the event's JSON on stdin), a POST of that JSON to a URL on this Mac, or a prompt to an OpenCode session ({"opencode": {"session": "ses_…"}} wakes your own session). Runs never hold up the app: at most four at once, each stopped after 15 seconds. The event's JSON: {"event", "hook", "id", "at", "test", "message": {"account", "conversation", "message", "from", "address", "subject", "preview", "unread", "split", "arrived"}}, plus "label" and "label_id" for mail.labeled, "until" for mail.snoozed and "to" for mail.sent and mail.replied. Try it with test_hook, then read hook_runs. A hook can run a command as the person, which is why this needs their permission."#,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": name,
+                    "on": { "type": "array", "minItems": 1, "maxItems": 9, "uniqueItems": true, "items": { "type": "string", "enum": events }, "description": "The events it fires on." },
+                    "when": when_schema(),
+                    "run": run_schema(),
+                    "off": { "type": "boolean", "description": "Keep it, but stop it running." }
+                },
+                "required": ["name", "on", "run"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": true }
+        }),
+        json!({
+            "name": "remove_hook",
+            "title": "Remove a hook",
+            "description": "Removes one hook by its name. What it already ran stays in hook_runs.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "name": name, "confirm": { "type": "boolean", "const": true, "description": "Confirm removing this hook." } },
+                "required": ["name", "confirm"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false }
+        }),
+        json!({
+            "name": "test_hook",
+            "title": "Test a hook",
+            "description": "Fires one synthetic sample event at a hook now, whatever its when says and even while it is off, and answers how the run went: its state, exit code or HTTP status, duration, the start of its output, and the exact JSON it was sent (test is true in it). No mail is touched.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": name,
+                    "event": { "type": "string", "enum": events, "description": "Which of the hook's events to sample; its first when left out." }
+                },
+                "required": ["name"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": true }
+        }),
+        json!({
+            "name": "hook_runs",
+            "title": "Recent hook runs",
+            "description": "The most recent hook runs, newest first (at most 50): each one's hook, event, state (done, failed, retrying, waiting, running or unsure), exit code or HTTP status, duration, one line saying how it went and the start of what its command wrote.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "hook": { "type": "string", "minLength": 1, "maxLength": 80, "description": "Only this hook's runs." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 20 }
+                },
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true, "openWorldHint": false }
+        }),
     ]
 }
 
 /// Runs one of this file's tools; None when `name` isn't one of them.
-pub(crate) async fn call(_served: &Served, agents: &Agents, caller: &Caller, name: &str, arguments: &Value) -> Option<Result<Value, CallError>> {
+pub(crate) async fn call(served: &Served, agents: &Agents, caller: &Caller, name: &str, arguments: &Value) -> Option<Result<Value, CallError>> {
     Some(match name {
-        "list_hooks" => Ok(ok(view(agents))),
-        "set_hooks" => set_hooks(agents, caller, arguments),
+        "list_hooks" => Ok(ok(view(agents, Some(caller)))),
+        "set_hooks" => set_hooks(served, agents, caller, arguments),
+        "upsert_hook" => upsert_hook(served, agents, caller, arguments),
+        "remove_hook" => remove_hook(served, agents, caller, arguments),
+        "test_hook" => test_hook(served, agents, caller, arguments).await,
+        "hook_runs" => hook_runs(agents, caller, arguments),
         _ => return None,
     })
 }
 
-/// set_hooks: every hook replaced, for a client the person allowed to change the setup. The hooks
-/// are checked as hooks.json is read, so a file the person writes and one an agent sets are held to
-/// the same rules.
-fn set_hooks(agents: &Agents, caller: &Caller, arguments: &Value) -> Result<Value, CallError> {
+/// What a caller that may not change the setup is told.
+fn not_allowed(caller: &Caller) -> Value {
+    refusal(format!("Changing the setup is off for {} on this Mac. The person can allow it in Crypt › Settings › Agents.", caller.name))
+}
+
+/// Writes the profile's hooks, keeping the URLs the person allowed, and tells the hub whether any
+/// hook now waits for what commands do.
+fn save(served: &Served, agents: &Agents, hooks: &[Hook], allow_urls: &[String]) -> Result<(), Value> {
+    let mut file = json!({ "hooks": hooks });
+    if !allow_urls.is_empty() {
+        file["allow_urls"] = json!(allow_urls);
+    }
+    let written = serde_json::to_vec_pretty(&file).ok().and_then(|bytes| write(&agents.profile.join(FILE), &bytes).ok());
+    if written.is_none() {
+        return Err(refusal("The hooks couldn't be saved on this Mac."));
+    }
+    served.hub.want_signals(wants_signals(hooks));
+    Ok(())
+}
+
+/// set_hooks: every hook replaced (by the tool's own rule only ever with none), for a client the
+/// person allowed to change the setup.
+fn set_hooks(served: &Served, agents: &Agents, caller: &Caller, arguments: &Value) -> Result<Value, CallError> {
     if !agents.clients.allows(&caller.client, Tier::Manage) {
-        return Ok(refusal(format!("Changing the setup is off for {} on this Mac. The person can allow it in Crypt › Settings › Agents.", caller.name)));
+        return Ok(not_allowed(caller));
     }
     if arguments.get("hooks").is_none() {
         return Err(CallError::Invalid("hooks is needed.".into()));
     }
-    let hooks = parse(arguments).map_err(CallError::Invalid)?;
-    let Ok(bytes) = serde_json::to_vec_pretty(&json!({ "hooks": hooks })) else {
-        return Ok(refusal("The hooks couldn't be saved on this Mac."));
-    };
-    if write(&agents.profile.join(FILE), &bytes).is_err() {
-        return Ok(refusal("The hooks couldn't be saved on this Mac."));
+    let loaded = load(&agents.profile);
+    let hooks = parse(&json!({ "hooks": arguments["hooks"], "allow_urls": loaded.allow_urls })).map_err(CallError::Invalid)?.0;
+    if let Err(refused) = save(served, agents, &hooks, &loaded.allow_urls) {
+        return Ok(refused);
     }
-    Ok(ok(view(agents)))
+    Ok(ok(view(agents, Some(caller))))
+}
+
+/// The profile's hooks for a change, or the refusal: a file that can't be read is the person's to
+/// put right (or to clear), never written over with part of itself.
+fn loaded_for_change(agents: &Agents) -> Result<Loaded, Value> {
+    let loaded = load(&agents.profile);
+    match &loaded.problem {
+        Some(problem) => Err(refusal(format!("hooks.json has a problem, so nothing was changed: {problem} Put it right, or clear every hook with set_hooks."))),
+        None => Ok(loaded),
+    }
+}
+
+/// upsert_hook: one hook added, or the one of the same name replaced. The hooks are checked whole,
+/// as hooks.json is read, so a file the person writes and one an agent changes are held to the
+/// same rules.
+fn upsert_hook(served: &Served, agents: &Agents, caller: &Caller, arguments: &Value) -> Result<Value, CallError> {
+    if !agents.clients.allows(&caller.client, Tier::Manage) {
+        return Ok(not_allowed(caller));
+    }
+    let Some(args) = arguments.as_object() else { return Err(CallError::Invalid("The arguments must be an object.".into())) };
+    if args.contains_key("by") {
+        return Err(CallError::Invalid(r#"upsert_hook takes no "by": it is the client that calls it."#.into()));
+    }
+    for needed in ["name", "on", "run"] {
+        if !args.contains_key(needed) {
+            return Err(CallError::Invalid(format!("{needed} is needed.")));
+        }
+    }
+    let mut hook = serde_json::from_value::<Hook>(arguments.clone()).map_err(|error| CallError::Invalid(format!("That isn't a hook: {error}.")))?;
+    // The client it was written by, so it hears only of the mail that client may see.
+    hook.by = Some(caller.row.clone());
+    let mut loaded = match loaded_for_change(agents) {
+        Ok(loaded) => loaded,
+        Err(refused) => return Ok(refused),
+    };
+    match loaded.hooks.iter_mut().find(|had| had.name == hook.name) {
+        Some(had) if !mine(Some(caller), had) => {
+            return Ok(refusal(format!("There is already a hook called {:?} that {} didn't write. Use another name.", hook.name, caller.name)));
+        }
+        Some(had) => *had = hook.clone(),
+        None => loaded.hooks.push(hook.clone()),
+    }
+    let checked = parse(&json!({ "hooks": loaded.hooks, "allow_urls": loaded.allow_urls })).map_err(CallError::Invalid)?.0;
+    if let Err(refused) = save(served, agents, &checked, &loaded.allow_urls) {
+        return Ok(refused);
+    }
+    let log = agents.hooks.logs.lock().clone();
+    Ok(ok(json!({ "hook": hook_row(&hook, &log), "hooks": checked.len() })))
+}
+
+/// remove_hook: one hook gone, by its name.
+fn remove_hook(served: &Served, agents: &Agents, caller: &Caller, arguments: &Value) -> Result<Value, CallError> {
+    if !agents.clients.allows(&caller.client, Tier::Manage) {
+        return Ok(not_allowed(caller));
+    }
+    let Some(name) = arguments.get("name").and_then(Value::as_str) else { return Err(CallError::Invalid("name is needed.".into())) };
+    if arguments["confirm"] != true {
+        return Ok(refusal("Set confirm to true to remove this hook. Nothing was changed."));
+    }
+    let mut loaded = match loaded_for_change(agents) {
+        Ok(loaded) => loaded,
+        Err(refused) => return Ok(refused),
+    };
+    let Some(at) = loaded.hooks.iter().position(|hook| hook.name == name && mine(Some(caller), hook)) else {
+        return Ok(refusal(format!("No hook called {name:?}. list_hooks names the ones there are.")));
+    };
+    loaded.hooks.remove(at);
+    if let Err(refused) = save(served, agents, &loaded.hooks, &loaded.allow_urls) {
+        return Ok(refused);
+    }
+    Ok(ok(json!({ "removed": name, "hooks": loaded.hooks.len() })))
+}
+
+/// test_hook: one synthetic event at one hook now, and how its run went.
+async fn test_hook(served: &Served, agents: &Agents, caller: &Caller, arguments: &Value) -> Result<Value, CallError> {
+    if !agents.clients.allows(&caller.client, Tier::Manage) {
+        return Ok(not_allowed(caller));
+    }
+    let Some(name) = arguments.get("name").and_then(Value::as_str) else { return Err(CallError::Invalid("name is needed.".into())) };
+    let loaded = load(&agents.profile);
+    if let Some(problem) = &loaded.problem {
+        return Ok(refusal(format!("hooks.json has a problem, so no hook can run: {problem}")));
+    }
+    let Some(hook) = loaded.hooks.iter().find(|hook| hook.name == name && mine(Some(caller), hook)) else {
+        return Ok(refusal(format!("No hook called {name:?}. list_hooks names the ones there are.")));
+    };
+    let event = match arguments.get("event").and_then(Value::as_str) {
+        None => hook.on.first().copied().unwrap_or(EventKind::Arrived),
+        Some(wanted) => match EventKind::parse(wanted).filter(|kind| hook.on.contains(kind)) {
+            Some(kind) => kind,
+            None => return Err(CallError::Invalid(format!("event must be one of this hook's own: {}.", hook.on.iter().map(|kind| kind.name()).collect::<Vec<_>>().join(", ")))),
+        },
+    };
+    if matches!(hook.run, Target::Opencode(_)) && !matches!(ask(served, Command::OpenCodeStatus).await, Ok(Answer::OpenCode(status)) if status.on) {
+        return Ok(refusal("This hook sends to OpenCode, which isn't connected: the person connects it in Crypt › Settings › OpenCode."));
+    }
+    let now = now();
+    let mut firing = sample(hook, event, agents.hooks.id("test", now), now);
+    firing.state = State::Running;
+    firing.tries = 1;
+    firing.next_ms = None;
+    {
+        let mut log = agents.hooks.logs.lock();
+        log.firings.push(firing.clone());
+        agents.hooks.logs.save(&log);
+    }
+    let payload = payload(&firing);
+    let key = format!("{}|{}", firing.hook, firing.key());
+    let report = run_within(&hook.run, &payload, &told(hook, &firing), &key, Limits { time: LIMIT, allow_urls: &loaded.allow_urls }).await;
+    // A test is one try: what didn't arrive failed, and isn't tried again later.
+    let report = match report.outcome.clone() {
+        Outcome::NotDelivered(line) => Report { outcome: Outcome::Failed(line), ..report },
+        _ => report,
+    };
+    agents.hooks.logs.finished(&firing.hook, firing.key(), &report, now);
+    let ran = agents.hooks.logs.lock().firings.iter().rev().find(|had| had.hook == firing.hook && had.key() == firing.key()).cloned().unwrap_or(firing);
+    let mut out = run_row(&ran);
+    out["payload"] = payload;
+    Ok(ok(out))
+}
+
+/// A synthetic event for a hook: plainly a sample, and nobody's mail.
+fn sample(hook: &Hook, event: EventKind, id: String, now: i64) -> Firing {
+    let mut firing = Firing::blank(&hook.name, event, id, now);
+    firing.test = true;
+    firing.account = hook.when.account.clone().unwrap_or_else(|| "sample-account".to_owned());
+    firing.conversation = "sample-conversation".to_owned();
+    firing.message = if matches!(event, EventKind::Arrived | EventKind::Sent | EventKind::Replied) { "sample-message".to_owned() } else { String::new() };
+    firing.from = "Ada Example".to_owned();
+    firing.address = Some("ada@example.com".to_owned());
+    firing.subject = "Sample event from Crypt's test_hook".to_owned();
+    firing.preview = "This is a synthetic event. No mail was touched.".to_owned();
+    firing.unread = matches!(event, EventKind::Arrived);
+    firing.split = Some(hook.when.split.clone().unwrap_or_else(|| "important".to_owned()));
+    match event {
+        EventKind::Arrived => firing.arrived_ms = now,
+        EventKind::Labeled => {
+            firing.label_id = Some("sample-label".to_owned());
+            firing.label = Some("Sample label".to_owned());
+        }
+        EventKind::Snoozed => firing.until_ms = Some(now.saturating_add(60 * MINUTE)),
+        EventKind::Sent | EventKind::Replied => {
+            firing.to = vec!["grace@example.com".to_owned()];
+            firing.split = None;
+        }
+        EventKind::Opened | EventKind::Archived | EventKind::Deleted | EventKind::Starred => {}
+    }
+    firing
+}
+
+/// One run, as hook_runs and test_hook answer it.
+fn run_row(firing: &Firing) -> Value {
+    let mut row = json!({
+        "hook": firing.hook,
+        "event": firing.event,
+        "id": firing.key(),
+        "state": firing.state,
+        "at": iso(firing.at_ms),
+        "account": firing.account,
+        "conversation": firing.conversation,
+        "subject": firing.subject,
+        "from": firing.from,
+    });
+    let mut put = |name: &str, value: Option<Value>| {
+        if let Some(value) = value {
+            row[name] = value;
+        }
+    };
+    put("exit_code", firing.exit_code.map(|code| json!(code)));
+    put("http_status", firing.http_status.map(|status| json!(status)));
+    put("duration_ms", firing.duration_ms.map(|ms| json!(ms)));
+    put("result", firing.result.as_ref().map(|result| json!(result)));
+    put("output", firing.output.as_ref().filter(|output| !output.is_empty()).map(|output| json!(output)));
+    put("tries", (firing.tries > 1).then(|| json!(firing.tries)));
+    put("next", firing.next_ms.map(|ms| json!(iso(ms))));
+    put("test", firing.test.then_some(Value::Bool(true)));
+    row
+}
+
+/// hook_runs: the newest runs, at most fifty.
+fn hook_runs(agents: &Agents, caller: &Caller, arguments: &Value) -> Result<Value, CallError> {
+    let limit = super::tools::number(arguments, "limit", 1, RUNS, 20)?;
+    let only = match arguments.get("hook") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(name)) => Some(name.as_str()),
+        Some(_) => return Err(CallError::Invalid("hook must be a string.".into())),
+    };
+    // A client the person limited sees its own hooks' runs alone; a hook since removed has none to show it.
+    let loaded = load(&agents.profile);
+    let shown = |firing: &Firing| caller.scope.is_open() || loaded.hooks.iter().any(|hook| hook.name == firing.hook && mine(Some(caller), hook));
+    let log = agents.hooks.logs.lock();
+    let runs = log.firings.iter().rev().filter(|firing| only.is_none_or(|name| firing.hook == name)).filter(|firing| shown(firing)).take(limit).map(run_row).collect::<Vec<_>>();
+    Ok(ok(json!({ "runs": runs, "kept": RUNS })))
 }
 
 /// The profile's hook log, kept here and written there.
@@ -351,7 +766,7 @@ impl Logs {
             changed = true;
             firing.next_ms = None;
             match hooks.iter().find(|hook| hook.name == firing.hook).map(|hook| &hook.run) {
-                Some(Target::Opencode(_) | Target::Url(_)) => {
+                Some(Target::Opencode(_) | Target::Url(_)) if !firing.test => {
                     firing.state = State::Retrying;
                     firing.next_ms = Some(now);
                 }
@@ -367,10 +782,26 @@ impl Logs {
         }
     }
 
-    /// Moves a firing on, and saves.
-    fn set(&self, hook: &str, message: &str, state: State, result: Option<&str>, next_ms: Option<i64>) {
+    /// Adds the firings no firing of the same hook and id is already here for, and saves.
+    fn add(&self, fresh: Vec<Firing>) {
+        if fresh.is_empty() {
+            return;
+        }
         let mut log = self.lock();
-        let Some(firing) = log.firings.iter_mut().rev().find(|firing| firing.hook == hook && firing.message == message) else {
+        for firing in fresh {
+            if log.firings.iter().any(|had| had.hook == firing.hook && had.key() == firing.key()) {
+                continue;
+            }
+            log.firings.push(firing);
+        }
+        log.trim();
+        self.save(&log);
+    }
+
+    /// Moves a firing on, and saves.
+    fn set(&self, hook: &str, id: &str, state: State, result: Option<&str>, next_ms: Option<i64>) {
+        let mut log = self.lock();
+        let Some(firing) = log.firings.iter_mut().rev().find(|firing| firing.hook == hook && firing.key() == id) else {
             return;
         };
         firing.state = state;
@@ -381,9 +812,9 @@ impl Logs {
     }
 
     /// Takes a firing on its next try: running now, one try more.
-    fn tried(&self, hook: &str, message: &str) -> Option<Firing> {
+    fn tried(&self, hook: &str, id: &str) -> Option<Firing> {
         let mut log = self.lock();
-        let firing = log.firings.iter_mut().rev().find(|firing| firing.hook == hook && firing.message == message)?;
+        let firing = log.firings.iter_mut().rev().find(|firing| firing.hook == hook && firing.key() == id)?;
         firing.state = State::Running;
         firing.tries = firing.tries.saturating_add(1);
         firing.next_ms = None;
@@ -393,14 +824,19 @@ impl Logs {
         Some(tried)
     }
 
-    /// What a run came to: done, failed for good, or due again on its schedule.
-    fn finished(&self, hook: &str, message: &str, outcome: Outcome, now: i64) {
+    /// What a run came to: done, failed for good, or due again on its schedule; with its exit
+    /// code, what a URL answered, how long it took and the start of what it wrote.
+    fn finished(&self, hook: &str, id: &str, report: &Report, now: i64) {
         let mut log = self.lock();
-        let Some(firing) = log.firings.iter_mut().rev().find(|firing| firing.hook == hook && firing.message == message) else {
+        let Some(firing) = log.firings.iter_mut().rev().find(|firing| firing.hook == hook && firing.key() == id) else {
             return;
         };
         firing.next_ms = None;
-        match outcome {
+        firing.exit_code = report.exit_code;
+        firing.http_status = report.status;
+        firing.duration_ms = Some(report.duration_ms);
+        firing.output = Some(report.output.clone()).filter(|output| !output.is_empty());
+        match report.outcome.clone() {
             Outcome::Done(line) => {
                 firing.state = State::Done;
                 firing.result = Some(line);
@@ -433,31 +869,66 @@ impl Logs {
     }
 }
 
-/// Watching for new mail: hooks.json as last read, and the log.
+/// What one event says of its mail, before a hook's filters are held against it.
+#[derive(Clone, Debug)]
+struct Mail {
+    key: Key,
+    message: String,
+    subject: String,
+    from: String,
+    address: Option<String>,
+    preview: String,
+    unread: bool,
+    split: Option<String>,
+    arrived_ms: i64,
+    to: Vec<String>,
+}
+
+impl Mail {
+    fn facts(&self) -> Facts<'_> {
+        Facts { account: &self.key.account, split: self.split.as_deref(), from: &self.from, address: self.address.as_deref(), subject: &self.subject, unread: self.unread }
+    }
+}
+
+/// Watching for what hooks wait for: hooks.json as last read, and the log.
 struct Session {
     served: Arc<Served>,
+    agents: Arc<Agents>,
     profile: PathBuf,
     logs: Arc<Logs>,
     /// hooks.json's modified time when it was last read; None when it isn't there.
     seen: Option<SystemTime>,
     hooks: Vec<Hook>,
+    allow_urls: Vec<String>,
     /// Why no hook can run, as hooks.json was last read.
     problem: Option<String>,
     /// The runs under way.
     running: Vec<JoinHandle<()>>,
 }
 
+/// Whether any hook that can run waits for what commands do (and so the hub should say).
+fn wants_signals(hooks: &[Hook]) -> bool {
+    hooks.iter().filter(|hook| !hook.off).flat_map(|hook| &hook.on).any(|kind| !matches!(kind, EventKind::Arrived | EventKind::Sent | EventKind::Replied))
+}
+
 impl Session {
     /// The profile's hooks and log as they are now, and what a stop left unfinished.
-    fn open(served: Arc<Served>, profile: PathBuf) -> Session {
+    fn open(served: Arc<Served>, agents: Arc<Agents>) -> Session {
+        let profile = agents.profile.clone();
         let seen = modified(&profile);
         let loaded = load(&profile);
-        let logs = Arc::new(Logs::open(&profile));
+        let logs = agents.hooks.logs.clone();
         logs.interrupted(&loaded.hooks, now());
-        Session { served, profile, logs, seen, hooks: loaded.hooks, problem: loaded.problem, running: Vec::new() }
+        served.hub.want_signals(wants_signals(&loaded.hooks));
+        Session { served, agents, profile, logs, seen, hooks: loaded.hooks, allow_urls: loaded.allow_urls, problem: loaded.problem, running: Vec::new() }
     }
 
-    /// One look: the file if it changed, what arrived, and what is due to try again.
+    /// The hooks that can run and wait for this event.
+    fn waiting(&self, kind: EventKind) -> Vec<&Hook> {
+        self.hooks.iter().filter(|hook| !hook.off && hook.on.contains(&kind)).collect()
+    }
+
+    /// One look: the file if it changed, what arrived and was sent, and what is due to try again.
     async fn tick(&mut self) {
         self.running.retain(|handle| !handle.is_finished());
         self.reread();
@@ -465,8 +936,9 @@ impl Session {
             self.begin().await;
         } else {
             self.arrivals().await;
-            self.due().await;
         }
+        self.sends().await;
+        self.due().await;
     }
 
     /// Reads hooks.json when its modified time changed.
@@ -478,7 +950,9 @@ impl Session {
         self.seen = modified;
         let loaded = load(&self.profile);
         self.hooks = loaded.hooks;
+        self.allow_urls = loaded.allow_urls;
         self.problem = loaded.problem;
+        self.served.hub.want_signals(wants_signals(&self.hooks));
     }
 
     /// The first look ever: what came before it doesn't fire, only what comes after.
@@ -517,36 +991,49 @@ impl Session {
             // A fault leaves this arrival for the next look, and the place before it.
             let Some(hooks) = self.matched(arrival, &mut seen).await else { break };
             moved = arrival.seq;
-            fresh.extend(hooks.iter().map(|hook| firing(hook, arrival, now)));
+            fresh.extend(hooks.iter().map(|(hook, mail)| firing(hook, EventKind::Arrived, arrival.message.clone(), mail, now)));
         }
-        let mut log = self.logs.lock();
-        log.after = Some(moved);
-        for firing in fresh {
-            if log.firings.iter().any(|had| had.hook == firing.hook && had.message == firing.message) {
-                continue;
-            }
-            log.firings.push(firing);
+        {
+            let mut log = self.logs.lock();
+            log.after = Some(moved);
+            self.logs.save(&log);
         }
-        log.trim();
-        self.logs.save(&log);
+        self.logs.add(fresh);
     }
 
-    /// The hooks one arrival sets off, or None when the engine couldn't answer.
-    async fn matched(&self, arrival: &Arrival, seen: &mut Seen) -> Option<Vec<Hook>> {
+    /// The hooks one arrival sets off, each with the arrival as its filters read it; None when
+    /// the engine couldn't answer.
+    async fn matched(&self, arrival: &Arrival, seen: &mut Seen) -> Option<Vec<(Hook, Mail)>> {
+        let waiting = self.waiting(EventKind::Arrived);
+        if waiting.is_empty() {
+            return Some(Vec::new());
+        }
+        let mut mail = Mail {
+            key: arrival.key.clone(),
+            message: arrival.message.clone(),
+            subject: arrival.subject.clone(),
+            from: arrival.from.clone(),
+            address: arrival.address.clone(),
+            preview: arrival.preview.clone(),
+            // The feed is unread arrivals alone.
+            unread: true,
+            split: None,
+            arrived_ms: arrival.arrived_ms,
+            to: Vec::new(),
+        };
+        mail.split = Some(self.split(seen, &arrival.key).await?);
         let mut matched = Vec::new();
-        for hook in self.hooks.iter().filter(|hook| !hook.off) {
-            if self.matches(hook, arrival, seen).await? {
-                matched.push(hook.clone());
+        for hook in waiting {
+            if self.matches(hook, arrival, &mail, seen).await? && self.may_hear(hook, &mail.key).await? {
+                matched.push((hook.clone(), mail.clone()));
             }
         }
         Some(matched)
     }
 
     /// Whether every part of a hook's when matches this arrival.
-    async fn matches(&self, hook: &Hook, arrival: &Arrival, seen: &mut Seen) -> Option<bool> {
-        if let Some(from) = hook.when.from.as_deref()
-            && !from_matches(from, arrival)
-        {
+    async fn matches(&self, hook: &Hook, arrival: &Arrival, mail: &Mail, seen: &mut Seen) -> Option<bool> {
+        if !hook.when.matches(&mail.facts()) {
             return Some(false);
         }
         if let Some(label) = hook.when.label.as_deref() {
@@ -563,11 +1050,197 @@ impl Session {
             return Some(false);
         }
         if let Some(wanted) = hook.when.important
-            && important(&self.served, seen, &arrival.key).await? != wanted
+            && (self.category(seen, &arrival.key).await? == "People") != wanted
         {
             return Some(false);
         }
         Some(true)
+    }
+
+    /// Whether a hook an agent wrote may hear of this conversation: only of mail that agent may
+    /// see now. A hook the person wrote hears of everything; None when that couldn't be worked out.
+    async fn may_hear(&self, hook: &Hook, key: &Key) -> Option<bool> {
+        let Some(by) = hook.by.as_deref() else { return Some(true) };
+        let scope = self.agents.clients.list().into_iter().find(|client| client.id == by).map(|client| client.scope).unwrap_or_default();
+        if scope.is_open() {
+            return Some(true);
+        }
+        let guard = Guard::new(&self.served, &self.agents, &scope);
+        guard.visible(std::slice::from_ref(key)).await.ok().map(|seen| seen.first().copied().unwrap_or(false))
+    }
+
+    /// A conversation's bundle ("People" is Important), asked once a loop.
+    async fn category(&self, seen: &mut Seen, key: &Key) -> Option<String> {
+        if let Some(category) = seen.bundles.get(&key.id) {
+            return Some(category.clone());
+        }
+        let summaries = match ask(&self.served, Command::Summaries { scope: "@inboxes".into(), keys: vec![key.clone()] }).await {
+            Ok(Answer::Summaries(summaries)) => summaries,
+            Ok(_) | Err(_) => return None,
+        };
+        let category = summaries.first().map(|summary| summary.facts.category.clone()).unwrap_or_default();
+        seen.bundles.insert(key.id.clone(), category.clone());
+        Some(category)
+    }
+
+    /// The inbox split a conversation is in: the engine's own word while it is in the inbox, its
+    /// bundle's split once it has left.
+    async fn split(&self, seen: &mut Seen, key: &Key) -> Option<String> {
+        if let Ok(Answer::SplitMembers(members)) = ask(&self.served, Command::InboxSplits { mailbox: "@inboxes".into(), saved: Vec::new(), read: SplitRead::Members(vec![key.clone()]) }).await
+            && let Some(member) = members.into_iter().find(|member| &member.key == key)
+        {
+            return Some(member.split);
+        }
+        Some(split_of(&self.category(seen, key).await?).to_owned())
+    }
+
+    /// What a finished command did: a firing for each hook that waits for it, for each
+    /// conversation it was done to.
+    async fn heard(&mut self, signal: Signal) {
+        let (kind, label_id, until_ms) = match &signal.did {
+            Did::Opened => (EventKind::Opened, None, None),
+            Did::Archived => (EventKind::Archived, None, None),
+            Did::Deleted => (EventKind::Deleted, None, None),
+            Did::Starred => (EventKind::Starred, None, None),
+            Did::Labeled(label) => (EventKind::Labeled, Some(label.clone()), None),
+            Did::Snoozed(until) => (EventKind::Snoozed, None, Some(*until)),
+        };
+        // A hook written a moment ago hears this too: the file is read again before it is asked.
+        self.reread();
+        if self.problem.is_some() || self.waiting(kind).is_empty() {
+            return;
+        }
+        let keys = match signal.which {
+            Which::Keys(keys) => keys,
+            Which::Ids(ids) => {
+                let mut keys = Vec::new();
+                for id in ids {
+                    if let Ok(Answer::Located(key)) = ask(&self.served, Command::Locate(id)).await {
+                        keys.push(key);
+                    }
+                }
+                keys
+            }
+        };
+        let mails = self.read(&keys).await;
+        let label = match &label_id {
+            Some(id) => {
+                let mut seen = Seen::default();
+                let _read = boxes(&self.served, &mut seen).await;
+                Some(seen.boxes.and_then(|names| names.get(id).cloned()).unwrap_or_else(|| id.clone()))
+            }
+            None => None,
+        };
+        let now = now();
+        let mut fresh = Vec::new();
+        for mail in &mails {
+            for hook in self.waiting(kind) {
+                if !hook.when.matches(&mail.facts()) || self.may_hear(hook, &mail.key).await != Some(true) {
+                    continue;
+                }
+                let mut firing = firing(hook, kind, self.agents.hooks.id(kind.name(), now), mail, now);
+                firing.label_id.clone_from(&label_id);
+                firing.label.clone_from(&label);
+                firing.until_ms = until_ms;
+                fresh.push(firing);
+            }
+        }
+        self.logs.add(fresh);
+    }
+
+    /// Each conversation as a hook's filters read it, wherever it is filed now (an archived one is
+    /// out of the inbox, a trashed one in Trash). One the engine no longer has is left out.
+    async fn read(&self, keys: &[Key]) -> Vec<Mail> {
+        let mut found: HashMap<Key, Mail> = HashMap::new();
+        for scope in ["@live", "@trash", "@junk"] {
+            let missing: Vec<Key> = keys.iter().filter(|key| !found.contains_key(*key)).cloned().collect();
+            if missing.is_empty() {
+                break;
+            }
+            let Ok(Answer::Summaries(rows)) = ask(&self.served, Command::Summaries { scope: scope.into(), keys: missing }).await else { continue };
+            for row in rows {
+                let mail = Mail {
+                    key: row.key.clone(),
+                    message: String::new(),
+                    subject: row.facts.subject.clone(),
+                    from: row.facts.sender.clone(),
+                    address: row.facts.sender_address.clone(),
+                    preview: row.facts.preview.clone(),
+                    unread: row.facts.unread,
+                    split: Some(split_of(&row.facts.category).to_owned()),
+                    arrived_ms: 0,
+                    to: Vec::new(),
+                };
+                found.insert(row.key, mail);
+            }
+        }
+        // The engine's own split for the ones still in the inbox.
+        let here: Vec<Key> = found.keys().cloned().collect();
+        if !here.is_empty()
+            && let Ok(Answer::SplitMembers(members)) = ask(&self.served, Command::InboxSplits { mailbox: "@inboxes".into(), saved: Vec::new(), read: SplitRead::Members(here) }).await
+        {
+            for member in members {
+                if let Some(mail) = found.get_mut(&member.key) {
+                    mail.split = Some(member.split);
+                }
+            }
+        }
+        keys.iter().filter_map(|key| found.remove(key)).collect()
+    }
+
+    /// What was sent next: a firing for each hook that waits for a send or a reply. While no hook
+    /// does, the feed's place is forgotten, so a hook written later starts from then.
+    async fn sends(&mut self) {
+        let wanted = !self.waiting(EventKind::Sent).is_empty() || !self.waiting(EventKind::Replied).is_empty();
+        let after = self.logs.lock().sent_after;
+        if !wanted {
+            if after.is_some() {
+                let mut log = self.logs.lock();
+                log.sent_after = None;
+                self.logs.save(&log);
+            }
+            return;
+        }
+        // The first look: a kind the feed never has answers no events and where the feed ends.
+        let types = vec![if after.is_some() { "message.sent" } else { "hooks.begin" }.to_owned()];
+        let (events, cursor) = match ask(&self.served, Command::WatchEvents { after: after.unwrap_or(0), limit: 50, account: None, types }).await {
+            Ok(Answer::WatchEvents { events, cursor, .. }) => (events, cursor),
+            Ok(_) | Err(_) => return,
+        };
+        let now = now();
+        let mut fresh = Vec::new();
+        for event in &events {
+            let Some(operation) = event.operation else { continue };
+            let Ok(Answer::Submission(outgoing)) = ask(&self.served, Command::Outgoing(operation)).await else { continue };
+            let mail = Mail {
+                key: Key::new(outgoing.account.clone(), event.conversation_id.clone().or_else(|| outgoing.conversation.clone()).unwrap_or_default()),
+                message: event.message_id.clone().unwrap_or_default(),
+                subject: outgoing.draft.fields.subject.clone(),
+                from: outgoing.sender.clone(),
+                address: Some(outgoing.sender.clone()).filter(|sender| sender.contains('@')),
+                preview: String::new(),
+                unread: false,
+                split: None,
+                arrived_ms: 0,
+                to: outgoing.draft.fields.to.clone(),
+            };
+            let kinds = if outgoing.reply { vec![EventKind::Replied, EventKind::Sent] } else { vec![EventKind::Sent] };
+            for kind in kinds {
+                for hook in self.waiting(kind) {
+                    if !hook.when.matches(&mail.facts()) || self.may_hear(hook, &mail.key).await != Some(true) {
+                        continue;
+                    }
+                    // The feed's own number: a send read twice fires once.
+                    fresh.push(firing(hook, kind, format!("{}:{}", kind.name(), event.seq), &mail, now));
+                }
+            }
+        }
+        {
+            let mut log = self.logs.lock();
+            log.sent_after = Some(cursor);
+            self.logs.save(&log);
+        }
+        self.logs.add(fresh);
     }
 
     /// The firings whose time has come: at most ten a look, and no more than four running at once.
@@ -587,36 +1260,37 @@ impl Session {
                 .firings
                 .iter()
                 .filter(|firing| matches!(firing.state, State::Retrying | State::Waiting))
-                .filter_map(|firing| Some((firing.next_ms.filter(|next_ms| *next_ms <= at)?, firing.at_ms, firing.hook.clone(), firing.message.clone())))
+                .filter_map(|firing| Some((firing.next_ms.filter(|next_ms| *next_ms <= at)?, firing.at_ms, firing.hook.clone(), firing.key().to_owned())))
                 .collect::<Vec<_>>();
             due.sort();
             due
         };
-        for (_, at_ms, hook, message) in due {
+        for (_, at_ms, hook, id) in due {
             if room == 0 {
                 break;
             }
             // The hook is gone or off: what it was due to run doesn't run.
             let Some(config) = self.hooks.iter().find(|config| config.name == hook && !config.off).cloned() else {
-                self.logs.set(&hook, &message, State::Failed, Some(OFF), None);
+                self.logs.set(&hook, &id, State::Failed, Some(OFF), None);
                 continue;
             };
             if matches!(config.run, Target::Opencode(_)) && !self.connected().await {
                 if at.saturating_sub(at_ms) >= DAY {
-                    self.logs.set(&hook, &message, State::Failed, Some(UNCONNECTED), None);
+                    self.logs.set(&hook, &id, State::Failed, Some(UNCONNECTED), None);
                 } else {
-                    self.logs.set(&hook, &message, State::Waiting, Some(WAITING), Some(at.saturating_add(MINUTE)));
+                    self.logs.set(&hook, &id, State::Waiting, Some(WAITING), Some(at.saturating_add(MINUTE)));
                 }
                 continue;
             }
-            let Some(firing) = self.logs.tried(&hook, &message) else { continue };
+            let Some(firing) = self.logs.tried(&hook, &id) else { continue };
             let text = told(&config, &firing);
             let payload = payload(&firing);
-            let key = format!("{}|{}", firing.hook, firing.message);
+            let key = format!("{}|{}", firing.hook, firing.key());
             let logs = self.logs.clone();
+            let allow_urls = self.allow_urls.clone();
             self.running.push(tokio::spawn(async move {
-                let outcome = run(&config.run, &payload, &text, &key).await;
-                logs.finished(&firing.hook, &firing.message, outcome, now());
+                let report = run_within(&config.run, &payload, &text, &key, Limits { time: LIMIT, allow_urls: &allow_urls }).await;
+                logs.finished(&firing.hook, firing.key(), &report, now());
             }));
             room -= 1;
         }
@@ -647,27 +1321,36 @@ struct Seen {
 fn load(profile: &Path) -> Loaded {
     let bytes = match std::fs::read(profile.join(FILE)) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Loaded { hooks: Vec::new(), problem: None },
-        Err(_) => return Loaded { hooks: Vec::new(), problem: Some("hooks.json couldn't be read.".to_owned()) },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Loaded::default(),
+        Err(_) => return Loaded { problem: Some("hooks.json couldn't be read.".to_owned()), ..Loaded::default() },
     };
     let hooks = match serde_json::from_slice::<Value>(&bytes) {
         Ok(value) => parse(&value),
         Err(error) => Err(format!("hooks.json isn't valid: {error}.")),
     };
     match hooks {
-        Ok(hooks) => Loaded { hooks, problem: None },
-        Err(problem) => Loaded { hooks: Vec::new(), problem: Some(problem) },
+        Ok((hooks, allow_urls)) => Loaded { hooks, allow_urls, problem: None },
+        Err(problem) => Loaded { problem: Some(problem), ..Loaded::default() },
     }
 }
 
-/// The hooks a hooks.json value names, or one sentence saying what and where. Each hook is read by
-/// itself, so a problem names the one that has it, and every rule the loop relies on is checked here
-/// too: a name it can show, a run that can work, no two hooks with one name.
-fn parse(value: &Value) -> Result<Vec<Hook>, String> {
+/// The hooks a hooks.json value names and the URLs it allows, or one sentence saying what is wrong
+/// and where. Each hook is read by itself, so a problem names the one that has it, and every rule
+/// the loop relies on is checked here too: a name it can show, events it knows, filters that can
+/// match, a run that can work, no two hooks with one name.
+fn parse(value: &Value) -> Result<(Vec<Hook>, Vec<String>), String> {
     let Some(file) = value.as_object() else { return Err(SHAPE.to_owned()) };
-    if let Some(key) = file.keys().find(|key| key.as_str() != "hooks") {
-        return Err(format!(r#"hooks.json has no "{key}"; it takes "hooks"."#));
+    if let Some(key) = file.keys().find(|key| !matches!(key.as_str(), "hooks" | "allow_urls")) {
+        return Err(format!(r#"hooks.json has no "{key}"; it takes "hooks" and "allow_urls"."#));
     }
+    let allow_urls = match file.get("allow_urls") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(urls) => serde_json::from_value::<Vec<String>>(urls.clone()).map_err(|_| r#""allow_urls" is a list of URLs."#.to_owned())?,
+    };
+    if allow_urls.len() > 20 {
+        return Err("allow_urls holds at most 20 URLs.".to_owned());
+    }
+    check_allow_urls(&allow_urls)?;
     let Some(items) = file.get("hooks").and_then(Value::as_array) else { return Err(SHAPE.to_owned()) };
     let mut hooks: Vec<Hook> = Vec::new();
     for (index, value) in items.iter().enumerate() {
@@ -682,17 +1365,30 @@ fn parse(value: &Value) -> Result<Vec<Hook>, String> {
         if hooks.iter().any(|had| had.name == hook.name) {
             return Err(format!("{place}: A hook's name must be different from every other hook's."));
         }
-        for (given, wanted) in [("from", &hook.when.from), ("label", &hook.when.label), ("search", &hook.when.search)] {
-            if wanted.as_ref().is_some_and(|wanted| wanted.trim().is_empty()) {
-                return Err(format!(r#"{place}: "{given}" can't be empty."#));
-            }
+        if hook.on.is_empty() {
+            return Err(format!(r#"{place}: "on" names at least one event."#));
         }
-        if let Err(why) = check(&hook.run) {
+        if hook.on.iter().enumerate().any(|(at, kind)| hook.on[..at].contains(kind)) {
+            return Err(format!(r#"{place}: "on" names each event once."#));
+        }
+        if let Err(why) = hook.when.check() {
+            return Err(format!("{place}: {why}"));
+        }
+        // These three ask the engine about a message that just arrived: they have no meaning for
+        // a conversation that was opened or filed.
+        let arrival_only = hook.when.label.is_some() || hook.when.search.is_some() || hook.when.important.is_some();
+        if arrival_only && hook.on != [EventKind::Arrived] {
+            return Err(format!(r#"{place}: "label", "search" and "important" are for a hook on mail.arrived alone."#));
+        }
+        if hook.by.as_ref().is_some_and(|by| by.is_empty() || by.chars().count() > 40) {
+            return Err(format!(r#"{place}: "by" is a client's id."#));
+        }
+        if let Err(why) = check_within(&hook.run, &allow_urls) {
             return Err(format!("{place}: {why}"));
         }
         hooks.push(hook);
     }
-    Ok(hooks)
+    Ok((hooks, allow_urls))
 }
 
 /// Where a problem is, as the person sees the hook: "Hook 2 ("Invoices")", or "Hook 2" when it
@@ -734,69 +1430,95 @@ fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
-/// A firing a hook is due for one arrival, saved due now: a look that ends before it runs leaves it
-/// for the next one, and its name and message keep it from being added again.
-fn firing(hook: &Hook, arrival: &Arrival, now: i64) -> Firing {
-    Firing {
-        hook: hook.name.clone(),
-        conversation: arrival.key.id.clone(),
-        account: arrival.key.account.clone(),
-        message: arrival.message.clone(),
-        subject: arrival.subject.clone(),
-        from: arrival.from.clone(),
-        address: arrival.address.clone(),
-        preview: arrival.preview.clone(),
-        at_ms: now,
-        arrived_ms: arrival.arrived_ms,
-        state: State::Retrying,
-        tries: 0,
-        next_ms: Some(now),
-        result: None,
+/// A firing a hook is due for one event, saved due now: a look that ends before it runs leaves it
+/// for the next one, and its hook's name and its id keep it from being added again.
+fn firing(hook: &Hook, event: EventKind, id: String, mail: &Mail, now: i64) -> Firing {
+    let mut firing = Firing::blank(&hook.name, event, id, now);
+    firing.conversation.clone_from(&mail.key.id);
+    firing.account.clone_from(&mail.key.account);
+    firing.message.clone_from(&mail.message);
+    firing.subject.clone_from(&mail.subject);
+    firing.from.clone_from(&mail.from);
+    firing.address.clone_from(&mail.address);
+    firing.preview.clone_from(&mail.preview);
+    firing.arrived_ms = mail.arrived_ms;
+    firing.unread = mail.unread;
+    firing.split.clone_from(&mail.split);
+    firing.to.clone_from(&mail.to);
+    firing
+}
+
+/// The event's JSON: what a command reads on stdin and a URL gets as its body, the same on every
+/// try. Only what the event is about, as a list row would show it: never a message's body, a
+/// credential, or anything of the account but its id.
+fn payload(firing: &Firing) -> Value {
+    let mut message = json!({
+        "account": firing.account,
+        "conversation": firing.conversation,
+        "message": Some(&firing.message).filter(|message| !message.is_empty()),
+        "from": firing.from,
+        "address": firing.address,
+        "subject": firing.subject,
+        "preview": firing.preview,
+        "unread": firing.unread,
+        "split": firing.split,
+    });
+    if firing.event == EventKind::Arrived {
+        message["arrived"] = json!(iso(firing.arrived_ms));
+    }
+    let mut out = json!({
+        "event": firing.event,
+        "hook": firing.hook,
+        "id": firing.key(),
+        "at": iso(firing.at_ms),
+        "test": firing.test,
+        "message": message,
+    });
+    if firing.event == EventKind::Labeled {
+        out["label"] = json!(firing.label);
+        out["label_id"] = json!(firing.label_id);
+    }
+    if let Some(until) = firing.until_ms.filter(|_| firing.event == EventKind::Snoozed) {
+        out["until"] = json!(iso(until));
+    }
+    if matches!(firing.event, EventKind::Sent | EventKind::Replied) {
+        out["to"] = json!(firing.to);
+    }
+    out
+}
+
+/// What happened, as an OpenCode session is told it.
+fn happened(firing: &Firing) -> String {
+    match firing.event {
+        EventKind::Arrived => "New mail in Crypt".to_owned(),
+        EventKind::Opened => "A conversation was opened in Crypt".to_owned(),
+        EventKind::Archived => "A conversation was marked done in Crypt".to_owned(),
+        EventKind::Deleted => "A conversation was moved to Trash in Crypt".to_owned(),
+        EventKind::Replied => "A reply was sent from Crypt".to_owned(),
+        EventKind::Sent => "A message was sent from Crypt".to_owned(),
+        EventKind::Starred => "A conversation was starred in Crypt".to_owned(),
+        EventKind::Labeled => format!("A conversation was labeled {:?} in Crypt", firing.label.as_deref().unwrap_or_default()),
+        EventKind::Snoozed => format!("A conversation was snoozed in Crypt until {}", firing.until_ms.map(iso).unwrap_or_default()),
     }
 }
 
-/// The JSON a command reads on stdin and a URL gets as its body, the same on every try.
-fn payload(firing: &Firing) -> Value {
-    json!({
-        "hook": firing.hook,
-        "message": {
-            "conversation": firing.conversation,
-            "account": firing.account,
-            "message": firing.message,
-            "from": firing.from,
-            "address": firing.address,
-            "subject": firing.subject,
-            "preview": firing.preview,
-            "arrived": iso(firing.arrived_ms),
-        },
-    })
-}
-
-/// What an OpenCode session is told: the hook's words for it, then the message.
+/// What an OpenCode session is told: the hook's words for it, then the event.
 fn told(hook: &Hook, firing: &Firing) -> String {
     let from = match &firing.address {
         Some(address) => format!("{} <{address}>", firing.from),
         None => firing.from.clone(),
     };
+    let test = if firing.test { " (a test event from test_hook: no mail was touched)" } else { "" };
     let mail = format!(
-        "New mail in Crypt from {from}: \"{}\"\n{}\n\nConversation {}. Read it with Crypt's read_conversation tool.",
-        firing.subject, firing.preview, firing.conversation
+        "{}{test}, from {from}: \"{}\"\n{}\n\nConversation {}. Read it with Crypt's read_conversation tool.",
+        happened(firing),
+        firing.subject,
+        firing.preview,
+        firing.conversation
     );
     match &hook.run {
         Target::Opencode(OpenCodeTarget { prompt: Some(prompt), .. }) if !prompt.trim().is_empty() => format!("{prompt}\n\n{mail}"),
         _ => mail,
-    }
-}
-
-/// Whether a hook's "from" covers an arrival: the same address, or any address at the domain it
-/// names with "@", both case-insensitive.
-fn from_matches(wanted: &str, arrival: &Arrival) -> bool {
-    let Some(address) = arrival.address.as_deref() else { return false };
-    let wanted = wanted.trim().to_lowercase();
-    let address = address.trim().to_lowercase();
-    match wanted.strip_prefix('@') {
-        Some(domain) => address.rsplit_once('@').is_some_and(|(_, there)| there == domain),
-        None => address == wanted,
     }
 }
 
@@ -858,16 +1580,138 @@ async fn found(served: &Served, seen: &mut Seen, hook: &Hook, text: &str, conver
     Some(found)
 }
 
-/// Whether the inbox puts a conversation under Important ("People"), asked once a loop.
-async fn important(served: &Served, seen: &mut Seen, key: &Key) -> Option<bool> {
-    if let Some(category) = seen.bundles.get(&key.id) {
-        return Some(category == "People");
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hooks(value: Value) -> Result<Vec<Hook>, String> {
+        parse(&value).map(|(hooks, _)| hooks)
     }
-    let summaries = match ask(served, Command::Summaries { scope: "@inboxes".into(), keys: vec![key.clone()] }).await {
-        Ok(Answer::Summaries(summaries)) => summaries,
-        Ok(_) | Err(_) => return None,
-    };
-    let category = summaries.first().map(|summary| summary.facts.category.clone()).unwrap_or_default();
-    seen.bundles.insert(key.id.clone(), category.clone());
-    Some(category == "People")
+
+    #[test]
+    fn a_file_from_before_events_still_reads_as_new_mail() {
+        let read = hooks(json!({"hooks": [{"name": "Invoices", "when": {"from": "@example.com", "important": true}, "run": {"command": ["/usr/bin/true"]}}]}));
+        let read = read.unwrap_or_default();
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].on, vec![EventKind::Arrived]);
+        assert_eq!(read[0].by, None);
+        assert!(!wants_signals(&read));
+    }
+
+    #[test]
+    fn a_hook_names_its_events_and_filters() {
+        let read = hooks(json!({"hooks": [{
+            "name": "Done in feed", "on": ["mail.archived", "mail.starred"],
+            "when": {"account": "work", "split": "feed", "from_contains": "digest", "subject_contains": "weekly", "unread_only": true},
+            "run": {"url": "http://127.0.0.1:4096/hook"}, "by": "opencode"
+        }]}));
+        let read = read.unwrap_or_default();
+        assert_eq!(read[0].on, vec![EventKind::Archived, EventKind::Starred]);
+        assert_eq!(read[0].when.split.as_deref(), Some("feed"));
+        assert!(read[0].when.unread_only);
+        assert_eq!(read[0].by.as_deref(), Some("opencode"));
+        assert!(wants_signals(&read));
+    }
+
+    #[test]
+    fn what_can_t_run_says_which_hook_and_why() {
+        let bad = |hook: Value| hooks(json!({"hooks": [hook]})).err().unwrap_or_default();
+        assert!(bad(json!({"name": "x", "on": [], "run": {"command": ["/usr/bin/true"]}})).contains("at least one event"));
+        assert!(bad(json!({"name": "x", "on": ["mail.arrived", "mail.arrived"], "run": {"command": ["/usr/bin/true"]}})).contains("once"));
+        assert!(bad(json!({"name": "x", "on": ["mail.exploded"], "run": {"command": ["/usr/bin/true"]}})).contains("Hook 1"));
+        assert!(bad(json!({"name": "x", "on": ["mail.archived"], "when": {"split": "promos"}, "run": {"command": ["/usr/bin/true"]}})).contains("split"));
+        assert!(bad(json!({"name": "x", "on": ["mail.archived"], "when": {"search": "invoice"}, "run": {"command": ["/usr/bin/true"]}})).contains("mail.arrived alone"));
+        assert!(bad(json!({"name": "x", "on": ["mail.archived"], "run": {"command": ["true"]}})).contains("full path"));
+        assert!(bad(json!({"name": "x", "on": ["mail.archived"], "run": {"url": "https://example.com/hook"}})).contains("allow_urls"));
+        assert!(bad(json!({"name": "x", "on": ["mail.archived"], "run": {"command": ["/usr/bin/true"]}, "secret": 1})).contains("Hook 1"));
+    }
+
+    #[test]
+    fn a_url_off_this_mac_runs_only_when_the_person_listed_it() {
+        let hook = json!({"name": "x", "on": ["mail.archived"], "run": {"url": "https://hooks.example.com/crypt/archived"}});
+        assert!(parse(&json!({"hooks": [hook.clone()]})).is_err());
+        assert!(parse(&json!({"allow_urls": ["https://hooks.example.com/crypt/"], "hooks": [hook.clone()]})).is_ok());
+        // Another host that merely begins the same, another path, and plain http are not it.
+        assert!(parse(&json!({"allow_urls": ["https://hooks.example.com/other/"], "hooks": [hook.clone()]})).is_err());
+        assert!(parse(&json!({"allow_urls": ["https://hooks.example.test/crypt/"], "hooks": [hook]})).is_err());
+        let near = json!({"name": "x", "on": ["mail.archived"], "run": {"url": "https://hooks.example.com.evil.example/crypt/archived"}});
+        assert!(parse(&json!({"allow_urls": ["https://hooks.example.com/crypt/"], "hooks": [near]})).is_err());
+        assert!(parse(&json!({"allow_urls": ["http://example.com/"], "hooks": []})).is_err());
+        assert!(parse(&json!({"allow_urls": ["https://user:pw@example.com/"], "hooks": []})).is_err());
+    }
+
+    #[test]
+    fn the_event_s_json_is_what_the_tools_say_it_is() {
+        let hook = hooks(json!({"hooks": [{"name": "h", "on": ["mail.labeled"], "run": {"command": ["/usr/bin/true"]}}]})).unwrap_or_default().remove(0);
+        let mail = Mail { key: Key::new("acct-a", "c1"), message: String::new(), subject: "Weekly digest".into(), from: "Ada".into(), address: Some("ada@example.com".into()), preview: "First line".into(), unread: false, split: Some("feed".into()), arrived_ms: 0, to: Vec::new() };
+        let mut labeled = firing(&hook, EventKind::Labeled, "mail.labeled:5:0".into(), &mail, 1_765_476_245_000);
+        labeled.label_id = Some("Label_7".into());
+        labeled.label = Some("Receipts".into());
+        assert_eq!(
+            payload(&labeled),
+            json!({
+                "event": "mail.labeled", "hook": "h", "id": "mail.labeled:5:0", "at": "2025-12-11T18:04:05Z", "test": false,
+                "message": {"account": "acct-a", "conversation": "c1", "message": null, "from": "Ada", "address": "ada@example.com", "subject": "Weekly digest", "preview": "First line", "unread": false, "split": "feed"},
+                "label": "Receipts", "label_id": "Label_7",
+            })
+        );
+        let mut arrived = firing(&hook, EventKind::Arrived, "m9".into(), &Mail { message: "m9".into(), unread: true, arrived_ms: 1_765_476_245_000, ..mail.clone() }, 1_765_476_246_000);
+        assert_eq!(payload(&arrived)["message"]["arrived"], json!("2025-12-11T18:04:05Z"));
+        assert_eq!(payload(&arrived)["message"]["message"], json!("m9"));
+        assert_eq!(payload(&arrived)["id"], json!("m9"));
+        assert!(payload(&arrived).get("label").is_none());
+        arrived.event = EventKind::Snoozed;
+        arrived.until_ms = Some(1_765_476_245_000);
+        assert_eq!(payload(&arrived)["until"], json!("2025-12-11T18:04:05Z"));
+        assert!(payload(&arrived)["message"].get("arrived").is_none());
+    }
+
+    #[test]
+    fn a_sample_is_plainly_a_sample() {
+        let hook = hooks(json!({"hooks": [{"name": "h", "on": ["mail.snoozed"], "when": {"account": "work", "split": "feed"}, "run": {"command": ["/usr/bin/true"]}}]})).unwrap_or_default().remove(0);
+        let made = payload(&sample(&hook, EventKind::Snoozed, "test:1:0".into(), 1_765_476_245_000));
+        assert_eq!(made["test"], json!(true));
+        assert_eq!(made["event"], json!("mail.snoozed"));
+        assert_eq!(made["message"]["account"], json!("work"));
+        assert_eq!(made["message"]["split"], json!("feed"));
+        assert_eq!(made["message"]["conversation"], json!("sample-conversation"));
+        assert!(made["until"].is_string());
+    }
+
+    #[test]
+    fn a_log_from_before_events_keeps_its_firings_keys() {
+        let old = r#"{"after":7,"firings":[{"hook":"h","conversation":"c","account":"a","message":"m1","subject":"s","from":"f","at_ms":1,"state":"done","tries":1}]}"#;
+        let log: Log = serde_json::from_str(old).unwrap_or_default();
+        assert_eq!(log.after, Some(7));
+        assert_eq!(log.firings[0].event, EventKind::Arrived);
+        assert_eq!(log.firings[0].key(), "m1");
+    }
+
+    #[test]
+    fn the_log_keeps_what_is_still_to_run() {
+        let mut log = Log::default();
+        for n in 0..(LOGGED + 5) {
+            let mut ended = Firing::blank("h", EventKind::Archived, format!("e{n}"), 0);
+            ended.state = State::Done;
+            log.firings.push(ended);
+        }
+        log.firings.insert(0, Firing::blank("h", EventKind::Archived, "queued".into(), 0));
+        log.trim();
+        assert_eq!(log.firings.iter().filter(|firing| firing.state.ended()).count(), LOGGED);
+        assert!(log.firings.iter().any(|firing| firing.key() == "queued"));
+    }
+
+    #[test]
+    fn a_limited_agent_sees_only_its_own_hooks() {
+        let read = hooks(json!({"hooks": [
+            {"name": "person's", "on": ["mail.archived"], "run": {"command": ["/usr/bin/true"]}},
+            {"name": "agent's", "on": ["mail.archived"], "run": {"command": ["/usr/bin/true"]}, "by": "opencode"}
+        ]}))
+        .unwrap_or_default();
+        let open = Caller { client: "opencode".into(), row: "opencode".into(), name: "OpenCode".into(), scope: inbox_core::scope::Scope::default() };
+        let limited = Caller { scope: inbox_core::scope::Scope { allowed_accounts: Some(vec!["work".into()]), ..inbox_core::scope::Scope::default() }, ..Caller { client: "opencode".into(), row: "opencode".into(), name: "OpenCode".into(), scope: inbox_core::scope::Scope::default() } };
+        assert!(read.iter().all(|hook| mine(Some(&open), hook)));
+        assert!(read.iter().all(|hook| mine(None, hook)));
+        assert_eq!(read.iter().filter(|hook| mine(Some(&limited), hook)).map(|hook| hook.name.as_str()).collect::<Vec<_>>(), vec!["agent's"]);
+    }
 }

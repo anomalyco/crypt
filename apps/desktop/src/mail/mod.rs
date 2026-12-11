@@ -24,6 +24,7 @@ mod chips;
 mod snippets;
 pub mod rules;
 pub mod splits;
+pub mod splitview;
 pub mod glance;
 pub mod smart;
 pub mod signin;
@@ -33,6 +34,7 @@ pub mod browse;
 pub mod unsub;
 pub mod clean;
 pub mod screen;
+pub mod suggest;
 pub mod faces;
 
 use std::collections::{HashMap, VecDeque};
@@ -649,6 +651,14 @@ pub enum Event {
     SetReaderStyle(inbox_core::settings::ReaderStyle),
     /// Settings › Appearance › Opening a conversation: instant or crossfade.
     SetOpenMotion(inbox_core::settings::OpenMotion),
+    /// Settings › Appearance › View: Zen or Split; the key and the band's button switch between
+    /// them (mail/splitview.rs).
+    SetViewLayout(inbox_core::settings::ViewLayout),
+    ToggleViewLayout,
+    /// Split view's list column, as the divider beside it was dragged to (points).
+    SetSplitWidth(u16),
+    /// A click on a row in Split view: its conversation beside the list.
+    SplitShow(Key),
     /// Settings › Pictures: from Contacts (macOS asks once), from Gravatar.
     SetContactPictures(bool),
     SetGravatar(bool),
@@ -659,6 +669,18 @@ pub enum Event {
     /// Load remote images in formatted mail automatically (trackers, Spam and suspicious mail
     /// stay blocked).
     SetAutoImages(bool),
+    /// Pin or unpin the current (or picked) conversation(s) to the top of the inbox/split.
+    TogglePinThread,
+    /// Watch or stop watching the current conversation (always notifies on new replies).
+    ToggleWatch,
+    /// Toggle opt-in auto-archiving of untouched sign-in / 2FA code emails older than 15 min.
+    SetAutoArchiveSignin(bool),
+    /// Switch the active keyboard shortcut preset (Crypt, Gmail, Superhuman).
+    SetKeymapPreset(inbox_core::KeymapPreset),
+    /// Cycle a quick override for one customizable command in Settings › Keyboard.
+    CycleKeyOverride(String),
+    /// Clear all per-command keyboard shortcut overrides.
+    ResetKeybindings,
     SetSignature(String, inbox_core::Signature),
     /// Pictures from this sender show without asking (true), or ask again (false).
     TrustSender(String, bool),
@@ -997,6 +1019,8 @@ pub enum Event {
     Clean(clean::Act),
     /// The screener's own (`screen`).
     Screen(screen::Act),
+    /// On-device adaptive triage suggestions (`suggest`).
+    Suggest(suggest::Act),
     /// Superhuman's filters (⇧U, ⇧S): search's own filter ("is:unread") on the place in view.
     Filter(&'static str),
     /// ⇧O: every message of the open conversation shown, or all but the newest folded.
@@ -1083,6 +1107,10 @@ pub enum Req {
     AllowImages { sender: String, account: Option<String> },
     ForbidImages { sender: String },
     SetAutoImages(bool),
+    Pin { keys: Vec<Key>, on: bool, act: u64 },
+    WatchThread { key: Key, on: bool },
+    WatchedThreads,
+    SetAutoArchiveSignin(bool),
     /// Knowing the mail (know.rs): a question asked of it.
     Know(inbox_api::know::Know),
     /// How many conversations in a scope match one of the person's splits and are unread.
@@ -1096,6 +1124,10 @@ pub enum Req {
     /// The screener: how it stands, and on or off (`screen`).
     ScreenedSenders,
     Screener { on: bool },
+    /// Adaptive triage suggestions (`suggest`).
+    Recommendations,
+    ApplyRecommendation { id: String, action: inbox_api::RecommendationAction },
+    DismissRecommendation { id: String },
     /// The inboxes' newest conversations, every split: where fresh sign-ins are looked for
     /// (signin.rs).
     SignIns,
@@ -2509,6 +2541,8 @@ impl Default for OpenCodeState {
 pub struct Mail {
     /// The engine's image senders once it has answered (`set_image_senders`).
     image_senders: Option<Vec<String>>,
+    /// Conversations currently watched by the user (always notify on new replies).
+    watched_threads: std::collections::HashSet<Key>,
     /// Settings › OpenCode's own state (`opencode`).
     opencode: OpenCodeState,
     /// The reader's attachments: fetching, ready, saved, failed.
@@ -2823,6 +2857,8 @@ pub struct Mail {
     warm_split_asking: Option<(MailScope, &'static str)>,
     /// True while processing Event::Hover so pointer sweeps don't hijack self.reader or thrash ahead.
     hovering: bool,
+    /// Split view's own state (splitview.rs).
+    split: splitview::State,
     /// The list's page on screen (strip.rs).
     page: String,
     /// The drawer lists every account's labels (G L with no account in view).
@@ -2965,6 +3001,8 @@ pub struct Mail {
     clean: clean::Clean,
     /// The screener (`screen`).
     screen: screen::Screen,
+    /// On-device adaptive triage suggestions (`suggest`).
+    suggest: suggest::Suggest,
 }
 
 impl Mail {
@@ -2973,6 +3011,7 @@ impl Mail {
         let view = settings.view();
         Mail {
             image_senders: None,
+            watched_threads: std::collections::HashSet::new(),
             opencode: OpenCodeState::default(),
             clock,
             dir: Dir::seeded(synced),
@@ -3141,6 +3180,7 @@ impl Mail {
             split_cache: HashMap::new(),
             warm_split_asking: None,
             hovering: false,
+            split: splitview::State::default(),
             page: String::new(),
             land_step: 0,
             placed_at: f64::NEG_INFINITY,
@@ -3210,6 +3250,7 @@ impl Mail {
             ladder: unsub::Ladder::default(),
             clean: clean::Clean::default(),
             screen: screen::Screen::default(),
+            suggest: suggest::Suggest::default(),
         }
         .homed()
     }
@@ -5174,6 +5215,18 @@ impl Mail {
     pub fn auto_images(&self) -> bool {
         self.settings.auto_images
     }
+    pub fn auto_archive_signin_codes(&self) -> bool {
+        self.settings.auto_archive_signin_codes
+    }
+    pub fn is_watched(&self, key: &Key) -> bool {
+        self.watched_threads.contains(key) || self.summary(key).is_some_and(|s| s.watched)
+    }
+    pub fn has_watched_threads(&self) -> bool {
+        !self.watched_threads.is_empty()
+    }
+    pub fn is_thread_pinned(&self, key: &Key) -> bool {
+        self.summary(key).is_some_and(|s| s.pinned)
+    }
     /// Spam and messages flagged as suspicious by the impostor guard keep remote images off
     /// until the person explicitly asks to show them on that message.
     pub fn images_guarded(&self, key: &Key, m: &ReaderMessage) -> bool {
@@ -5557,6 +5610,8 @@ impl Mail {
         self.ready = true;
         self.want_dir = true;
         self.unsub_asks.push(Req::SetAutoImages(self.settings.auto_images));
+        self.unsub_asks.push(Req::SetAutoArchiveSignin(self.settings.auto_archive_signin_codes));
+        self.unsub_asks.push(Req::WatchedThreads);
         self.start_load(LoadKind::Replace);
     }
 
@@ -6041,7 +6096,7 @@ impl Mail {
             Req::Attachment(a) => self.files.unsent(a),
             Req::CancelAttachment(_) => {}
             Req::Files(a) => self.browse_unsent(a),
-            r @ (Req::Unsubscribe { .. } | Req::AllowImages { .. } | Req::ForbidImages { .. } | Req::SetAutoImages(_) | Req::Invitation { .. } | Req::RespondInvitation { .. } | Req::SenderGroups | Req::SenderChoice { .. } | Req::ScreenedSenders | Req::Screener { .. }) => self.unsub_asks.push(r),
+            r @ (Req::Unsubscribe { .. } | Req::AllowImages { .. } | Req::ForbidImages { .. } | Req::SetAutoImages(_) | Req::Pin { .. } | Req::WatchThread { .. } | Req::WatchedThreads | Req::SetAutoArchiveSignin(_) | Req::Invitation { .. } | Req::RespondInvitation { .. } | Req::SenderGroups | Req::SenderChoice { .. } | Req::ScreenedSenders | Req::Screener { .. } | Req::Recommendations | Req::ApplyRecommendation { .. } | Req::DismissRecommendation { .. }) => self.unsub_asks.push(r),
             Req::WarmSplit { .. } => self.warm_split_asking = None,
             Req::Ahead { .. } => self.ahead.asking = None,
             Req::AheadBody { key, message } => {
@@ -6113,6 +6168,7 @@ impl Mail {
         // Cleanup's groups and the screener's senders follow the list (clean.rs, screen.rs).
         self.clean_changed(c.list || c.whole_account);
         self.screen_changed(c.list || c.whole_account);
+        self.suggest_changed(c.list || c.whole_account);
         // Search's results hold still while mail arrives or changes; Refresh catches up.
         if let Some(f) = &mut self.finder
             && !f.answered.is_empty()
@@ -6951,8 +7007,66 @@ impl Mail {
                 }
                 self.screen_refresh();
             }
+            Req::Recommendations => match result {
+                Ok(Answer::Recommendations(items)) => self.suggest_answered(Some(items)),
+                _ => self.suggest_answered(None),
+            },
+            Req::ApplyRecommendation { .. } => {
+                if let Err(f) = result {
+                    self.show_notice(NoticeKind::Failed, format!("Couldn't apply suggestion. {}", dir::sentence(f)), None, UndoRef::None, now, &mut fx);
+                }
+                self.suggest_refresh();
+            }
+            Req::DismissRecommendation { .. } => {
+                if let Err(f) = result {
+                    self.show_notice(NoticeKind::Failed, format!("Couldn't dismiss suggestion. {}", dir::sentence(f)), None, UndoRef::None, now, &mut fx);
+                }
+                self.suggest_refresh();
+            }
             // The engine's list changed: the reader's page says who's allowed when read again.
-            Req::SetAutoImages(_) => {}
+            Req::SetAutoImages(_) | Req::SetAutoArchiveSignin(_) => {}
+            Req::WatchedThreads => {
+                if let Ok(Answer::Watched(keys)) = result {
+                    self.watched_threads = keys.into_iter().collect();
+                    self.revs.list += 1;
+                    self.revs.reader += 1;
+                }
+            }
+            Req::WatchThread { key, on } => {
+                if result.is_ok() {
+                    if on {
+                        self.watched_threads.insert(key);
+                    } else {
+                        self.watched_threads.remove(&key);
+                    }
+                    self.revs.list += 1;
+                    self.revs.reader += 1;
+                } else {
+                    self.unsub_asks.push(Req::WatchedThreads);
+                }
+            }
+            Req::Pin { act, .. } => match result {
+                Ok(Answer::Action(op)) => {
+                    for u in self.history.iter_mut() {
+                        if u.undo == UndoRef::Pending(act) {
+                            u.undo = UndoRef::Ready(op);
+                        }
+                    }
+                    if let Notice::Shown { undo, .. } = &mut self.notice
+                        && *undo == UndoRef::Pending(act)
+                    {
+                        *undo = UndoRef::Ready(op);
+                    }
+                    self.start_load(LoadKind::Replace);
+                }
+                Ok(Answer::NoChange) => {
+                    self.history.retain(|u| u.undo != UndoRef::Pending(act));
+                }
+                Ok(_) | Err(_) => {
+                    self.history.retain(|u| u.undo != UndoRef::Pending(act));
+                    self.show_notice(NoticeKind::Failed, "Couldn't update pin.".to_owned(), None, UndoRef::None, now, &mut fx);
+                }
+            },
             Req::AllowImages { .. } | Req::ForbidImages { .. } => {
                 if let Err(f) = result {
                     self.show_notice(NoticeKind::Failed, format!("Couldn't change which senders' images show. {}", dir::sentence(f)), None, UndoRef::None, now, &mut fx);
@@ -8878,7 +8992,9 @@ impl Mail {
         let was_open = self.open_key().is_some();
         let sheet = |o: &Overlay| matches!(o, Overlay::Settings | Overlay::AddAccount { .. } | Overlay::DeleteLabel { .. } | Overlay::Rule { .. } | Overlay::Shortcuts);
         let was_sheet = sheet(&self.overlay);
+        let split = self.split_before(&event);
         let mut fx = self.step_inner(event, now);
+        self.split_after(split, now, &mut fx);
         if let Some(page) = self.reader.from_ahead.take() {
             self.land_reader(page, true, &mut fx);
         }
@@ -9305,7 +9421,7 @@ impl Mail {
                 if self.reader.held_open
                     && now - self.stepped_at.max(self.key_at) >= LAND_SECS
                     && let Some(k) = self.reader.key.clone()
-                    && matches!(&self.selection, Selection::Reading { thread, .. } if *thread == k)
+                    && (matches!(&self.selection, Selection::Reading { thread, .. } if *thread == k) || self.split_beside() == Some(&k))
                 {
                     self.reader.held_open = false;
                     self.open_reader(k, true);
@@ -9391,6 +9507,29 @@ impl Mail {
                 self.settings.open_motion = motion;
                 self.look_changed(&mut fx);
             }
+            Event::SetViewLayout(layout) => {
+                if self.settings.view_layout != layout {
+                    self.settings.view_layout = layout;
+                    if layout == inbox_core::settings::ViewLayout::Split {
+                        self.split_enter();
+                    }
+                    self.revs.reader += 1;
+                    self.revs.list += 1;
+                    self.look_changed(&mut fx);
+                }
+            }
+            Event::ToggleViewLayout => {
+                let other = self.settings.view_layout.other();
+                fx.extend(self.step_inner(Event::SetViewLayout(other), now));
+            }
+            Event::SetSplitWidth(points) => {
+                let before = self.settings.split_width;
+                self.settings.set_split_width(points);
+                if self.settings.split_width != before {
+                    self.look_changed(&mut fx);
+                }
+            }
+            Event::SplitShow(key) => self.split_show(key, &mut fx),
             Event::SetReaderStyle(style) => {
                 self.settings.reader = style;
                 self.revs.reader += 1;
@@ -9432,6 +9571,79 @@ impl Mail {
                 self.unsub_asks.push(Req::SetAutoImages(on));
                 self.revs.reader += 1;
                 self.look_changed(&mut fx);
+            }
+            Event::SetAutoArchiveSignin(on) => {
+                self.settings.auto_archive_signin_codes = on;
+                self.unsub_asks.push(Req::SetAutoArchiveSignin(on));
+                self.look_changed(&mut fx);
+            }
+            Event::SetKeymapPreset(preset) => {
+                crate::keybindings::set_preset(preset);
+                self.revs.settings += 1;
+                self.revs.list += 1;
+                self.revs.reader += 1;
+            }
+            Event::CycleKeyOverride(id) => {
+                crate::keybindings::cycle_override(&id);
+                self.revs.settings += 1;
+                self.revs.list += 1;
+                self.revs.reader += 1;
+            }
+            Event::ResetKeybindings => {
+                crate::keybindings::reset_overrides();
+                self.revs.settings += 1;
+                self.revs.list += 1;
+                self.revs.reader += 1;
+            }
+            Event::TogglePinThread => {
+                let keys: Vec<Key> = if self.picking() {
+                    self.picked.clone()
+                } else if let Some(Item::Thread(k)) = self.alone_target().cloned().map(Item::Thread).or_else(|| self.cursor()) {
+                    vec![k]
+                } else {
+                    Vec::new()
+                };
+                if !keys.is_empty() {
+                    let on = keys.iter().any(|k| !self.is_thread_pinned(k));
+                    self.act_seq += 1;
+                    let act = self.act_seq;
+                    let label = if on { "Pinned" } else { "Unpinned" }.to_owned();
+                    let subject = (keys.len() == 1)
+                        .then(|| self.summary(&keys[0]).map(|s| s.facts.subject.clone()))
+                        .flatten();
+                    self.history.push(Undoable {
+                        undo: UndoRef::Pending(act),
+                        again: None,
+                        quiet: None,
+                        local: false,
+                        text: label.clone(),
+                        subject: subject.clone(),
+                        selection: self.selection.clone(),
+                        scope: self.route.scope.clone(),
+                        group: Vec::new(),
+                        bulk: None,
+                        act: Some(act),
+                        until: None,
+                    });
+                    self.show_notice(NoticeKind::Marked, label, subject, UndoRef::Pending(act), now, &mut fx);
+                    self.unsub_asks.push(Req::Pin { keys, on, act });
+                }
+            }
+            Event::ToggleWatch => {
+                if let Some(Item::Thread(key)) = self.alone_target().cloned().map(Item::Thread).or_else(|| self.cursor()) {
+                    let on = !self.is_watched(&key);
+                    if on {
+                        self.watched_threads.insert(key.clone());
+                    } else {
+                        self.watched_threads.remove(&key);
+                    }
+                    let label = if on { "Watching thread" } else { "Stopped watching thread" }.to_owned();
+                    let subject = self.summary(&key).map(|s| s.facts.subject.clone());
+                    self.show_notice(NoticeKind::Info, label, subject, UndoRef::None, now, &mut fx);
+                    self.revs.list += 1;
+                    self.revs.reader += 1;
+                    self.unsub_asks.push(Req::WatchThread { key, on });
+                }
             }
             Event::SetSignature(address, sig) => {
                 self.settings.set_signature(&address, sig);
@@ -10324,9 +10536,12 @@ impl Mail {
             }
             Event::Clean(act) => fx.extend(self.clean_step(act, now)),
             Event::Screen(act) => fx.extend(self.screen_step(act, now)),
-            // A Cleanup row's question answered (clean.rs): unsubscribe, and mark theirs done.
+            Event::Suggest(act) => fx.extend(self.suggest_step(act, now)),
+            // A Cleanup or Suggestion row's unsubscribe confirmation answered.
             Event::UnsubscribeNow(id) if self.clean_has(&id) => fx.extend(self.clean_unsubscribe_now(&id, false, now)),
             Event::UnsubscribePage(id) if self.clean_has(&id) => fx.extend(self.clean_unsubscribe_now(&id, true, now)),
+            Event::UnsubscribeNow(id) if self.suggest_has(&id) => fx.extend(self.suggest_unsubscribe_now(&id, false, now)),
+            Event::UnsubscribePage(id) if self.suggest_has(&id) => fx.extend(self.suggest_unsubscribe_now(&id, true, now)),
             // Every way in (the header's link, the message's More, the command menu, the menu
             // bar) asks the same question first.
             Event::Unsubscribe(id) => {
@@ -11902,7 +12117,8 @@ impl Mail {
     /// one fetched ahead): one undoable change with no notice. "Mark as unread" while it's open
     /// keeps it unread, since this runs once per open. One place, so it can become a setting.
     fn read_on_open(&mut self) {
-        let Some(key) = self.open_key().cloned() else { return };
+        // The open conversation, or the one Split view shows beside the list.
+        let Some(key) = self.shown_key().cloned() else { return };
         if self.reader.key.as_ref() != Some(&key) || self.reader.read_marked || self.reader.held_open {
             return;
         }
@@ -12890,6 +13106,8 @@ impl Mail {
             self.pointed = false;
             self.revs.list += 1;
         }
+        // Nor is its conversation chosen for Split view's reader (splitview.rs).
+        self.split_put_away();
     }
 
     /// Where the person is (less the list's scroll and an open draft, which the app adds).

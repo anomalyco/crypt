@@ -36,6 +36,9 @@ pub struct Client {
     pub first_ms: Option<i64>,
     #[serde(default)]
     pub seen_ms: Option<i64>,
+    /// Which mail it may see and change: all of it when nothing is named.
+    #[serde(default)]
+    pub scope: inbox_core::scope::Scope,
 }
 
 /// How a hook's last run went.
@@ -222,11 +225,18 @@ impl May {
 pub enum Act {
     Copy(Tool),
     Set(String, May, bool),
+    /// Copies one of the prompts for the person's agent (`inbox_core::agent_prompts`), by its id.
+    CopyPrompt(&'static str),
+    /// Shows or hides one agent's mail access.
+    Access(String),
+    /// Sets which mail an agent may see and change.
+    Scope(String, inbox_core::scope::Scope),
 }
 
 enum Ask {
     Refresh,
     Set(String, May, bool),
+    Scope(String, inbox_core::scope::Scope),
     Actions,
     /// An action's id, and the conversations' ids.
     Run(String, Vec<String>),
@@ -236,6 +246,7 @@ enum Told {
     List(Result<List, String>),
     /// The row as the service has it now, for the choice it answers.
     Set((String, May), Result<Client, String>),
+    Scope(String, Result<Client, String>),
     Actions(Result<Vec<Action>, String>),
     Ran((String, Vec<String>), Result<Ran, String>),
 }
@@ -255,6 +266,12 @@ pub struct Agents {
     pub wanted: Vec<(String, May, bool)>,
     /// The setup row just copied, and when.
     pub copied: Option<(Tool, Instant)>,
+    /// The prompt just copied (its id), and when.
+    pub copied_prompt: Option<(&'static str, Instant)>,
+    /// The agent whose mail access is shown.
+    pub access: Option<String>,
+    /// Scopes set whose answer hasn't come: what each agent's access shows meanwhile.
+    pub wanted_scope: Vec<(String, inbox_core::scope::Scope)>,
     /// Why the last call didn't do what was asked.
     pub problem: Option<String>,
     /// The problem is that the list couldn't be read: over once it can.
@@ -292,6 +309,20 @@ impl Agents {
     /// Whether `tool`'s button says "Copied".
     pub fn copied(&self, tool: Tool) -> bool {
         self.copied.is_some_and(|(t, at)| t == tool && at.elapsed() < COPIED_FOR)
+    }
+
+    /// Whether the prompt with this id was just copied.
+    pub fn copied_prompt(&self, id: &str) -> bool {
+        self.copied_prompt.is_some_and(|(p, at)| p == id && at.elapsed() < COPIED_FOR)
+    }
+
+    /// Which mail an agent may see, as its access shows it: the change waiting for its answer,
+    /// else the service's.
+    pub fn scope(&self, c: &Client) -> inbox_core::scope::Scope {
+        match self.wanted_scope.iter().rev().find(|(id, _)| *id == c.id) {
+            Some((_, scope)) => scope.clone(),
+            None => c.scope.clone(),
+        }
     }
 
     /// Whether it was asked (a headless run's never is).
@@ -356,6 +387,22 @@ impl Agents {
                 self.ask(Ask::Set(id, may, on), profile, wake);
                 None
             }
+            Act::CopyPrompt(id) => {
+                let prompt = inbox_core::agent_prompts::prompt(id)?;
+                self.copied_prompt = Some((prompt.id, Instant::now()));
+                Some(prompt.text.to_owned())
+            }
+            Act::Access(id) => {
+                self.access = if self.access.as_deref() == Some(id.as_str()) { None } else { Some(id) };
+                None
+            }
+            Act::Scope(id, scope) => {
+                self.problem = None;
+                self.unread = false;
+                self.wanted_scope.push((id.clone(), scope.clone()));
+                self.ask(Ask::Scope(id, scope), profile, wake);
+                None
+            }
         }
     }
 
@@ -365,6 +412,8 @@ impl Agents {
         self.problem = None;
         self.unread = false;
         self.copied = None;
+        self.copied_prompt = None;
+        self.access = None;
     }
 
     /// Between frames while the app's mail is the service's; `section` while Settings shows the
@@ -407,6 +456,22 @@ impl Agents {
                         }
                     }
                 }
+                Told::Scope(id, r) => {
+                    if let Some(at) = self.wanted_scope.iter().position(|(i, _)| *i == id) {
+                        self.wanted_scope.remove(at);
+                    }
+                    match r {
+                        Ok(row) => {
+                            if let Some(c) = self.clients.as_mut().and_then(|l| l.iter_mut().find(|c| c.id == row.id)) {
+                                *c = row;
+                            }
+                        }
+                        Err(e) => {
+                            self.unread = false;
+                            self.problem = Some(e);
+                        }
+                    }
+                }
                 Told::Actions(Ok(all)) => self.set_actions(all),
                 // Kept as they were: nothing on screen is about the list itself.
                 Told::Actions(Err(_)) => {}
@@ -433,7 +498,13 @@ impl Agents {
             self.copied = None;
             changed = true;
         }
-        if self.asked.is_none_or(|t| t.elapsed() >= AGAIN) && self.wanted.is_empty() {
+        if let Some((_, at)) = self.copied_prompt
+            && at.elapsed() >= COPIED_FOR
+        {
+            self.copied_prompt = None;
+            changed = true;
+        }
+        if self.asked.is_none_or(|t| t.elapsed() >= AGAIN) && self.wanted.is_empty() && self.wanted_scope.is_empty() {
             self.asked = Some(Instant::now());
             self.ask(Ask::Refresh, profile, wake);
         }
@@ -558,6 +629,11 @@ fn worker(profile: &Path, wake: Arc<dyn Fn() + Send + Sync>) -> Option<Worker> {
                     let body = json!({ may.field(): on });
                     let r = as_::<Client>(call(&profile, "PUT", &format!("/api/agents/clients/{}", segment(&id)), Some(&body)));
                     Told::Set((id, may), r)
+                }
+                Ask::Scope(id, scope) => {
+                    let body = json!({ "scope": scope });
+                    let r = call(&profile, "PUT", &format!("/api/agents/clients/{}", segment(&id)), Some(&body));
+                    Told::Scope(id, as_::<Client>(r))
                 }
                 Ask::Actions => Told::Actions(as_::<Actions>(call(&profile, "GET", "/api/agents/actions", None)).map(|a| a.actions)),
                 Ask::Run(id, conversations) => {

@@ -132,6 +132,32 @@ pub struct Hub {
     room: Arc<Room>,
     servers: Arc<Mutex<Servers>>,
     mesh: MeshHandle,
+    tap: Arc<Tap>,
+}
+
+/// Where the hub says what a finished command did to mail (inbox_engine::hooks), for the hook
+/// worker. Off until a hook wants it, so a profile with no such hook pays nothing; never waited
+/// on: a full queue drops the signal, and the app and the engine go on.
+#[derive(Default)]
+pub struct Tap {
+    wanted: AtomicBool,
+    to: Mutex<Option<tm::Sender<inbox_engine::hooks::Signal>>>,
+}
+
+impl Tap {
+    /// Signals queued for the worker at once; past it they are dropped.
+    const QUEUE: usize = 512;
+
+    fn wanted(&self) -> bool {
+        self.wanted.load(Ordering::Relaxed)
+    }
+
+    fn send(&self, signal: inbox_engine::hooks::Signal) {
+        if let Some(to) = self.to.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_ref() {
+            // Dropped when the worker is behind: a hook never holds the hub.
+            let _dropped = to.try_send(signal);
+        }
+    }
 }
 
 /// Which server this is, and what it knows of the others; nothing on one that has no id.
@@ -180,10 +206,12 @@ impl Hub {
             room: Arc::default(),
             servers: servers.clone(),
             mesh,
+            tap: Arc::default(),
         };
+        let tap = hub.tap.clone();
         let spawned = std::thread::Builder::new()
             .name("inbox-hub".into())
-            .spawn(move || run(engine, controls, files, accounts, failed, halting, servers));
+            .spawn(move || run(engine, controls, files, accounts, failed, halting, servers, tap));
         match spawned {
             Ok(_join) => Ok(hub),
             Err(_) => Err(Fault::Closed),
@@ -194,6 +222,19 @@ impl Hub {
     /// crate's stands in.
     pub fn set_version(&self, version: String) {
         *self.version.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(version);
+    }
+
+    /// What finished commands did to mail, from now on: the hook worker's end of the tap. A second
+    /// call replaces the first's.
+    pub fn signals(&self) -> tm::Receiver<inbox_engine::hooks::Signal> {
+        let (to, from) = tm::channel(Tap::QUEUE);
+        *self.tap.to.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(to);
+        from
+    }
+
+    /// Whether any hook waits for what commands do; while none does, the hub looks at none.
+    pub fn want_signals(&self, wanted: bool) {
+        self.tap.wanted.store(wanted, Ordering::Relaxed);
     }
 
     /// The engine's side of the other servers.
@@ -540,6 +581,9 @@ struct HubThread {
     /// What the engine was last told about foreground windows, and what it should be told.
     engine_foreground: bool,
     foreground_after: Option<bool>,
+    /// What each command in flight will have done to mail, by the engine's id, for hooks.
+    signals: BTreeMap<u64, inbox_engine::hooks::Signal>,
+    tap: Arc<Tap>,
 }
 
 struct Client {
@@ -582,7 +626,8 @@ enum Source {
     DirectRemote,
 }
 
-fn run(engine: Engine, controls: mpsc::Receiver<Control>, files: Arc<Files>, accounts: Arc<AtomicUsize>, failed: Arc<Mutex<Option<Fault>>>, halted: watch::Sender<bool>, servers: Arc<Mutex<Servers>>) {
+#[allow(clippy::too_many_arguments, reason = "the hub thread's own state, handed over once")]
+fn run(engine: Engine, controls: mpsc::Receiver<Control>, files: Arc<Files>, accounts: Arc<AtomicUsize>, failed: Arc<Mutex<Option<Fault>>>, halted: watch::Sender<bool>, servers: Arc<Mutex<Servers>>, tap: Arc<Tap>) {
     let mut hub = HubThread {
         engine,
         clients: BTreeMap::new(),
@@ -600,6 +645,8 @@ fn run(engine: Engine, controls: mpsc::Receiver<Control>, files: Arc<Files>, acc
         stopped: false,
         engine_foreground: false,
         foreground_after: None,
+        signals: BTreeMap::new(),
+        tap,
     };
     while let Ok(control) = controls.recv() {
         match control {
@@ -924,8 +971,14 @@ impl HubThread {
             };
             let asker = if self.is_local(source) { Asker::ThisComputer } else { Asker::AnotherDevice };
             let key = key.and_then(|key| self.asked_by(&target).map(|who| RequestKey { who, key }));
+            // What it will have done to mail, read before the engine takes it; only while a hook asks.
+            let signal = if self.tap.wanted() { inbox_engine::hooks::intent(&command) } else { None };
             match self.engine.submit_keyed(command, asker, key) {
-                Ok(id) => match target {
+                Ok(id) => {
+                    if let Some(signal) = signal {
+                        self.signals.insert(id, signal);
+                    }
+                    match target {
                     Target::Conn { id: conn, client } => {
                         let mut local = false;
                         if let Some(state) = self.clients.get_mut(&conn) {
@@ -942,7 +995,8 @@ impl HubThread {
                     Target::One { answer, asking } => {
                         self.owners.insert(id, Owner::One { answer, local: asking.local() });
                     }
-                },
+                    }
+                }
                 // The engine's own pending count is MAX_REQUESTS, which this loop keeps under:
                 // a Full here is an engine counting differently, and the asker may retry.
                 Err(Fault::Full) => {
@@ -1066,6 +1120,13 @@ impl HubThread {
     }
 
     fn reply(&mut self, engine: u64, mut result: Result<Answer, Fault>) {
+        // A command that changed mail is said to the hook worker, whoever asked it.
+        if let Some(signal) = self.signals.remove(&engine)
+            && let Ok(answer) = &result
+            && let Some(done) = inbox_engine::hooks::outcome(signal, answer)
+        {
+            self.tap.send(done);
+        }
         // A sign-in's held request travels in the answer: give the client its own id back, so
         // KeepSignIn and CancelGoogle can name it.
         if let Some(Owner::Conn { conn, client, .. }) = self.owners.get(&engine) {
@@ -1185,6 +1246,7 @@ impl HubThread {
             }
         }
         self.foreground_after = None;
+        self.signals.clear();
         self.broadcast(ServerMessage::Stopped);
         let _ignored = self.halted.send_replace(true);
     }

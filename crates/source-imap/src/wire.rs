@@ -10,9 +10,65 @@ use imap_next::{
     stream::Stream,
 };
 use rustls::{
-    ClientConfig, RootCertStore,
-    pki_types::{CertificateDer, ServerName, pem::PemObject},
+    ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
+    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    crypto::{verify_tls12_signature, verify_tls13_signature},
+    pki_types::{CertificateDer, ServerName, UnixTime, pem::PemObject},
 };
+
+/// Accepts a self-signed certificate presented by a local loopback mail bridge
+/// (such as Proton Mail Bridge on 127.0.0.1:1143) while still verifying the TLS
+/// handshake signatures. Never installed for non-loopback hosts.
+#[derive(Debug)]
+struct LoopbackSelfSignedVerifier {
+    algs: rustls::crypto::WebPkiSupportedAlgorithms,
+}
+
+impl LoopbackSelfSignedVerifier {
+    fn new() -> Self {
+        Self {
+            algs: rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        }
+    }
+}
+
+impl ServerCertVerifier for LoopbackSelfSignedVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        if end_entity.as_ref().is_empty() {
+            return Err(rustls::Error::NoCertificatesPresented);
+        }
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls12_signature(message, cert, dss, &self.algs)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(message, cert, dss, &self.algs)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algs.supported_schemes()
+    }
+}
 use rustls_platform_verifier::BuilderVerifierExt;
 use std::{sync::Arc, time::Duration};
 use tokio::{net::TcpStream, time::timeout};
@@ -741,6 +797,13 @@ impl Wire {
                 .add(CertificateDer::from_pem_file(ca).map_err(|_| Error::Tls)?)
                 .map_err(|_| Error::Tls)?;
             builder.with_root_certificates(roots).with_no_client_auth()
+        } else if crate::allow_loopback_self_signed(&c.host, &c.at, c.fixture)
+            && tcp.peer_addr().is_ok_and(|peer| peer.ip().is_loopback())
+        {
+            builder
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(LoopbackSelfSignedVerifier::new()))
+                .with_no_client_auth()
         } else {
             builder
                 .with_platform_verifier()
@@ -1507,6 +1570,144 @@ mod gmail_tests {
             ));
 
             server.await??;
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn proton_bridge_loopback_tls_allows_loopback_and_rejects_public_hosts()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        assert!(crate::allow_loopback_self_signed("127.0.0.1", &[], false));
+        assert!(crate::allow_loopback_self_signed("localhost", &[], false));
+        assert!(crate::allow_loopback_self_signed("::1", &[], false));
+        assert!(!crate::allow_loopback_self_signed("imap.example.com", &[], false));
+        assert!(!crate::allow_loopback_self_signed("192.0.2.1", &[], false));
+        assert!(!crate::allow_loopback_self_signed("127.0.0.1", &[], true));
+        assert!(!crate::allow_loopback_self_signed(
+            "127.0.0.1",
+            &[std::net::SocketAddr::from(([192, 0, 2, 1], 1143))],
+            false,
+        ));
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(async {
+            let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+            let params = rcgen::CertificateParams::new(vec![
+                "127.0.0.1".to_owned(),
+                "localhost".to_owned(),
+                "public.example".to_owned(),
+            ])?;
+            let cert = params.self_signed(&key_pair)?;
+            let cert_der = CertificateDer::from(cert.der().to_vec());
+            let key_der = rustls::pki_types::PrivateKeyDer::try_from(key_pair.serialize_der())?;
+            let server_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()?
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)?;
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let addr = listener.local_addr()?;
+
+            // Spawn a mock Proton Mail Bridge STARTTLS server handling 3 connections:
+            // 1) 127.0.0.1 (succeeds), 2) localhost (succeeds), 3) public.example pinned to loopback (must fail TLS).
+            let server = tokio::spawn(async move {
+                for i in 0..3 {
+                    let (mut sock, _) = listener.accept().await?;
+                    sock.write_all(b"* OK [CAPABILITY IMAP4rev1 STARTTLS] Proton Bridge ready\r\n")
+                        .await?;
+                    let mut r = BufReader::new(sock);
+                    let mut line = String::new();
+                    r.read_line(&mut line).await?;
+                    let tag = line.split_whitespace().next().unwrap_or("A1").to_owned();
+                    assert!(line.to_ascii_uppercase().contains("STARTTLS"), "got: {line}");
+                    r.get_mut()
+                        .write_all(format!("{tag} OK Begin TLS\r\n").as_bytes())
+                        .await?;
+                    let tcp = r.into_inner();
+                    let tls = acceptor.accept(tcp).await;
+                    if i == 2 {
+                        // Public host must reject the self-signed certificate during handshake.
+                        assert!(tls.is_err(), "public host should have rejected self-signed cert");
+                        continue;
+                    }
+                    let mut tls = tls?;
+                    let mut r = BufReader::new(&mut tls);
+                    // Post-STARTTLS CAPABILITY, LOGIN, CAPABILITY
+                    for _ in 0..3 {
+                        line.clear();
+                        let n = r.read_line(&mut line).await?;
+                        if n == 0 {
+                            break;
+                        }
+                        let tag = line.split_whitespace().next().unwrap_or("A").to_owned();
+                        let upper = line.to_ascii_uppercase();
+                        if upper.contains("CAPABILITY") {
+                            r.get_mut()
+                                .write_all(
+                                    format!(
+                                        "* CAPABILITY IMAP4rev1\r\n{tag} OK CAPABILITY completed\r\n"
+                                    )
+                                    .as_bytes(),
+                                )
+                                .await?;
+                            r.get_mut().flush().await?;
+                        } else if upper.contains("LOGIN") {
+                            r.get_mut()
+                                .write_all(format!("{tag} OK LOGIN completed\r\n").as_bytes())
+                                .await?;
+                            r.get_mut().flush().await?;
+                        }
+                    }
+                }
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+            });
+
+            // 1. 127.0.0.1 with STARTTLS succeeds against self-signed cert
+            let cfg_ip = Config {
+                name: "proton-bridge-test".into(),
+                host: "127.0.0.1".into(),
+                port: addr.port(),
+                tls: crate::Tls::Starttls,
+                user: "user@bridge.example".into(),
+                test_ca: None,
+                fixture: false,
+                xoauth2: false,
+                writes: false,
+                at: vec![],
+            };
+            let (_w, caps) = Wire::connect(&cfg_ip, "bridge-pass", false).await?;
+            assert!(caps.iter().any(|c| c.eq_ignore_ascii_case("IMAP4rev1")));
+
+            // 2. localhost with STARTTLS succeeds against self-signed cert
+            let cfg_local = Config {
+                host: "localhost".into(),
+                ..cfg_ip.clone()
+            };
+            let (_w2, caps2) = Wire::connect(&cfg_local, "bridge-pass", false).await?;
+            assert!(caps2.iter().any(|c| c.eq_ignore_ascii_case("IMAP4rev1")));
+
+            // 3. Public host MUST strictly reject the exact same self-signed cert
+            let cfg_public = Config {
+                host: "public.example".into(),
+                at: vec![addr],
+                ..cfg_ip
+            };
+            let res = Wire::connect(&cfg_public, "bridge-pass", false).await;
+            assert!(
+                matches!(res, Err(Error::Tls)),
+                "public host must fail with Error::Tls, got: {:?}",
+                res.err()
+            );
+
+            server.await.map_err(|e| format!("join: {e}"))?.map_err(|e| format!("server: {e}"))?;
             Ok(())
         })
     }

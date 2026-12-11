@@ -2803,6 +2803,7 @@ dependencies = [
 name = "inboxctl"
 version = "0.1.0"
 dependencies = [
+ "inbox-core",
  "inbox-engine",
  "inbox-platform",
  "inbox-server",
@@ -5664,6 +5665,7 @@ dependencies = [
  "keyring-core",
  "lettre",
  "mail-parser",
+ "rcgen",
  "rustix 1.1.6",
  "rustls",
  "rustls-platform-verifier",

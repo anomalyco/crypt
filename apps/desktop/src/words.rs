@@ -899,7 +899,7 @@ pub fn use_domain(domain: &str) -> String {
 pub const NO_SERVER_TIMEOUT: &str = "{domain} took too long to answer: try again, or fill in its server below.";
 /// The password step's way on after a lookup that ran out of time: look the address up again.
 pub const LOOK_AGAIN: &str = "Try again";
-pub const BRIDGE: &str = "Open Proton Mail Bridge, part of Proton's paid plans, and copy the server and password it shows.";
+pub const BRIDGE: &str = "Open Proton Mail Bridge on this computer and paste the Bridge password (not your Proton account password). Default local servers (127.0.0.1:1143 / 1025 STARTTLS) are prefilled below.";
 /// The note's link to Proton Mail Bridge's page.
 pub const GET_BRIDGE: &str = "Get Proton Mail Bridge";
 /// Proton Mail Bridge's page.
@@ -1480,8 +1480,25 @@ pub fn last_used(when: &str) -> String {
     fill("Last used {when}", &[("when", when)])
 }
 
-// Settings › Agents: what runs when new mail comes in, and how each one's last run went.
-pub const HOOKS_HEADING: &str = "When mail comes in";
+// Settings › Agents: which mail one agent may see and change.
+pub const MAIL_ACCESS: &str = "Mail access";
+pub const ALL_MAIL: &str = "All mail";
+pub const ACCESS_ACCOUNTS: &str = "Accounts";
+pub const ACCESS_SPLITS: &str = "Inbox splits";
+pub const ACCESS_SPLITS_NOTE: &str = "With a split unchecked, mail outside the inbox is hidden from this agent too.";
+pub const ACCESS_HIDDEN_NOTE: &str = "Hidden senders and searches are changed by an agent you allow, or with inboxctl.";
+pub const ACCESS_RESET: &str = "Allow all mail";
+pub const SPLIT_IMPORTANT: &str = "Important";
+pub const SPLIT_FEED: &str = "Feed";
+pub const SPLIT_OTHER: &str = "Other";
+
+// Settings › Agents: prompts to paste into the person's own agent.
+pub const PROMPTS_HEADING: &str = "Copy a prompt for your agent";
+pub const PROMPTS_NOTE: &str = "Paste one into OpenCode, Claude Code or Codex, then say what you want.";
+pub const COPY_PROMPT: &str = "Copy prompt";
+
+// Settings › Agents: what runs when something happens to mail, and how each one's last run went.
+pub const HOOKS_HEADING: &str = "Hooks";
 pub const HOOK_RUNNING: &str = "Running";
 pub const HOOK_NOT_RUN: &str = "Hasn't run yet";
 pub const HOOK_OFF: &str = "Off";
@@ -1514,6 +1531,12 @@ pub const ONLY_CONVERSATION: &str = "Only this conversation";
 pub const MORNING_BRIEF: &str = "Morning brief";
 /// Settings › Appearance: how a conversation opens and closes (Instant, Crossfade).
 pub const OPENING: &str = "Opening a conversation";
+/// Settings › Appearance › View, and what its key, its button and ⌘K say.
+pub const VIEW: &str = "View";
+pub const TO_SPLIT: &str = "Switch to Split view";
+pub const TO_ZEN: &str = "Switch to Zen view";
+/// Split view's reader with no row chosen.
+pub const NOTHING_CHOSEN: &str = "No conversation selected";
 pub const CHECK_FOR_UPDATES: &str = "Check for updates";
 pub const CHECKING_FOR_UPDATES: &str = "Checking for updates…";
 pub const UP_TO_DATE: &str = "Crypt is up to date.";

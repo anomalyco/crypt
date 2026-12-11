@@ -3,6 +3,11 @@
 //! share. Each layout's own row type lives with its rows (`parts::rows`); `docs/style.md` has
 //! the reasoning behind each number.
 //!
+//! The design system is two modules ("Detent × Strata" in docs/style.md). `depth` is the window's
+//! four tonal tiers (canvas, tray, float, sheet), their edges, shadows and concentric corners.
+//! `craft` is what a control is made of on any tier: a well cut into its ground for what's typed
+//! or what slides, a key standing a step off it for what's pressed, and the 4% give of a press.
+//!
 //! The person's appearance (theme, mode, accent, and the system's Increase Contrast) is a
 //! [`Look`]. The view sets it once per run with [`begin`], and every part reads its colours from
 //! [`ink`]; memos that cache drawn parts key on [`look`] so a change redraws them (the look also
@@ -96,8 +101,21 @@ pub fn look() -> Look {
 /// keyboard focus and text selection.
 #[derive(Clone, Copy, Debug)]
 pub struct Ink {
-    /// The page every list and conversation sits on.
+    /// Tier 0, the window's own ground: the frame the tray is set into, with the band on it.
+    pub canvas: Color,
+    /// Tier 1, the tray: the page every list and conversation sits on, inset in the canvas.
     pub page: Color,
+    /// Tier 2, what floats over the tray and takes no keys: the bar at the foot, a notice.
+    pub float: Color,
+    /// The tray's own hairline against the canvas.
+    pub tray_edge: Color,
+    /// The light a raised surface's top edge catches: one inner hairline, never a glow.
+    pub specular: Color,
+    /// A well's floor: laid over whatever ground it's cut into (canvas, tray or sheet), so one
+    /// token is a step under each (`craft::well`).
+    pub well: Color,
+    /// A well's rim.
+    pub well_edge: Color,
     /// The right column's ground: a step off the page.
     pub sidebar: Color,
     /// Overlays (menus, settings, the notice): lighter than the page in dark mode too.
@@ -129,9 +147,10 @@ pub struct Ink {
     pub avatar: Color,
     pub avatar_text: Color,
     pub accent: Color,
-    /// A segmented control's track: a step below the page (92).
+    /// A theme file's `track`: it sets the wells' floor (`well`) where a file names it.
     pub track: Color,
-    /// Its chosen segment: a step above, with `chosen_edge` round it and its label in full ink.
+    /// A key's face (`craft::key`): the chosen split, a segmented control's chosen cell, a strong
+    /// button. A step over every tier it stands on, with `chosen_edge` round it.
     pub chosen: Color,
     pub chosen_edge: Color,
     /// The one solid action of a surface (Send, Add your mail): ink with the page's colour on it
@@ -144,6 +163,10 @@ pub struct Ink {
 /// One mode of a built-in: its surfaces and greys as oklch (lightness, chroma, hue), and its accent.
 #[derive(Clone, Copy, Debug)]
 struct Tones {
+    /// Tier 0: the window's ground round the tray.
+    canvas: (f32, f32, f32),
+    /// Tier 2: what floats over the tray.
+    float: (f32, f32, f32),
     page: (f32, f32, f32),
     /// The right column's ground (and the drawer's).
     sidebar: (f32, f32, f32),
@@ -167,16 +190,18 @@ struct Tones {
 /// A built-in's tones in a mode. Each meets the module's contrast targets on every ground (the
 /// themes kit's design.py models these numbers; the app's own trees confirm them).
 fn tones(theme: Theme, dark: bool) -> Tones {
-    let t = |page, sidebar, raised, grey, [text, body, muted, faint]: [f32; 4], over, own, shift| Tones { page, sidebar, raised, grey, text, body, muted, faint, over, own, shift };
+    let t = |[canvas, float]: [(f32, f32, f32); 2], page, sidebar, raised, grey, [text, body, muted, faint]: [f32; 4], over, own, shift| Tones { canvas, float, page, sidebar, raised, grey, text, body, muted, faint, over, own, shift };
     match (theme, dark) {
         // Superhuman's classic pair, measured (ref-superhuman/live): a white list and a blue-white
         // side, a sky blue; in dark the #27292d list over a deeper #18191a side, the blue at #72c0ea.
-        (Theme::Slate, false) => t((1.0, 0.0, 0.0), (0.988, 0.004, 255.0), (1.0, 0.0, 0.0), (0.006, 260.0), [0.24, 0.25, 0.46, 0.50], (0.22, 0.02, 262.0), (0.51, 0.12, 242.0), -0.015),
-        (Theme::Slate, true) => t((0.28, 0.008, 265.0), (0.205, 0.004, 260.0), (0.325, 0.012, 262.0), (0.006, 265.0), [0.955, 0.925, 0.835, 0.755], (1.0, 0.0, 0.0), (0.80, 0.10, 235.0), 0.07),
-        // OpenCode's desktop theme (oc-2): white and #fafafa, #161616 ink, its blue-600; in dark
-        // #161616 over a deeper #0a0a0a side, #a2bcff. Its faint grey (#808080) is raised to 4.5:1.
-        (Theme::OpenCode, false) => t((1.0, 0.0, 0.0), (0.985, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0), [0.2, 0.2, 0.47, 0.50], (0.16, 0.0, 0.0), (0.53, 0.22, 266.0), -0.015),
-        (Theme::OpenCode, true) => t((0.2, 0.0, 0.0), (0.145, 0.0, 0.0), (0.245, 0.0, 0.0), (0.0, 0.0), [0.965, 0.93, 0.77, 0.685], (1.0, 0.0, 0.0), (0.80, 0.10, 268.0), 0.02),
+        (Theme::Slate, false) => t([(0.952, 0.006, 255.0), (1.0, 0.0, 0.0)], (0.992, 0.002, 255.0), (0.988, 0.004, 255.0), (1.0, 0.0, 0.0), (0.006, 260.0), [0.24, 0.25, 0.46, 0.495], (0.22, 0.02, 262.0), (0.51, 0.12, 242.0), -0.015),
+        (Theme::Slate, true) => t([(0.215, 0.006, 262.0), (0.33, 0.01, 264.0)], (0.28, 0.008, 265.0), (0.205, 0.004, 260.0), (0.355, 0.012, 262.0), (0.006, 265.0), [0.955, 0.925, 0.85, 0.81], (1.0, 0.0, 0.0), (0.80, 0.10, 235.0), 0.07),
+        // OpenCode's desktop theme (oc-2), in four tiers: a #eeeeee canvas, the page a hair under
+        // white, floats and sheets white, #161616 ink, its blue-600 (#2f5ae8); in dark the #161616
+        // page in a deeper #0a0a0a canvas, floats and sheets a step up each, #a2bcff. Its faint
+        // grey (#808080) is raised to 4.5:1 on every fill words sit on.
+        (Theme::OpenCode, false) => t([(0.951, 0.0, 0.0), (1.0, 0.0, 0.0)], (0.992, 0.0, 0.0), (0.985, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0), [0.2, 0.2, 0.47, 0.495], (0.16, 0.0, 0.0), (0.53, 0.22, 266.0), -0.015),
+        (Theme::OpenCode, true) => t([(0.138, 0.0, 0.0), (0.245, 0.0, 0.0)], (0.2, 0.0, 0.0), (0.145, 0.0, 0.0), (0.265, 0.0, 0.0), (0.0, 0.0), [0.965, 0.93, 0.78, 0.72], (1.0, 0.0, 0.0), (0.80, 0.10, 268.0), 0.02),
     }
 }
 
@@ -219,8 +244,9 @@ fn base_accent(accent: Accent, dark: bool) -> (f32, f32, f32) {
         (Accent::Green, true) => (0.75, 0.14, 150.0),
         (Accent::Amber, false) => (0.515, 0.115, 62.0),
         (Accent::Amber, true) => (0.80, 0.135, 74.0),
-        (Accent::Vermilion, false) => (0.53, 0.18, 36.0),
-        (Accent::Vermilion, true) => (0.72, 0.16, 40.0),
+        // Detent's signal vermilion: #bf3b0a and #fb864d on the OpenCode theme's grounds.
+        (Accent::Vermilion, false) => (0.545, 0.175, 38.0),
+        (Accent::Vermilion, true) => (0.72, 0.16, 45.0),
         (Accent::Rose, false) => (0.53, 0.178, 8.0),
         (Accent::Rose, true) => (0.73, 0.14, 5.0),
         (Accent::Violet, false) => (0.525, 0.17, 302.0),
@@ -262,7 +288,12 @@ fn derive(look: Look, file: Option<&std::collections::BTreeMap<Token, Color>>, o
     let mut m = tones(look.theme.base, look.dark);
     let set = |t: Token| file.and_then(|f| f.get(&t).copied());
     if let Some(c) = set(Token::Page) {
-        m.page = lch_of(c);
+        // A file's page is the tray: the canvas and what floats keep their steps from it.
+        let (l, ch, h) = lch_of(c);
+        let (dc, df) = (m.canvas.0 - m.page.0, m.float.0 - m.page.0);
+        m.page = (l, ch, h);
+        m.canvas = ((l + dc).clamp(0.0, 1.0), ch, h);
+        m.float = ((l + df).clamp(0.0, 1.0), ch, h);
     }
     let (gc, gh) = m.grey;
     let grey = |l: f32| oklch(l.clamp(0.0, 1.0), gc, gh);
@@ -282,6 +313,13 @@ fn derive(look: Look, file: Option<&std::collections::BTreeMap<Token, Color>>, o
     };
     let mut ink = if look.dark {
         Ink {
+            canvas: lch(m.canvas),
+            float: lch(m.float),
+            tray_edge: fill(v(0.07, 0.16)),
+            specular: fill(v(0.10, 0.16)),
+            // A dark ground's well goes darker still: black over it, a light rim round it.
+            well: oklcha(0.0, 0.0, 0.0, v(0.36, 0.5)),
+            well_edge: fill(v(0.075, 0.2)),
             page: tinted(pl),
             sidebar: lch(m.sidebar),
             // Overlays a clear step up from the scrimmed page, with an edge to match (D5).
@@ -299,17 +337,21 @@ fn derive(look: Look, file: Option<&std::collections::BTreeMap<Token, Color>>, o
             hover: fill(v(0.045, 0.06)),
             selected: fill(v(0.075, 0.105)),
             list_cursor: fill(v(0.11, 0.145)),
-            cursor: fill(v(0.095, 0.13)),
+            // A sheet's row under the keys: faint words hold 4.5:1 on it over the sheet's tone.
+            cursor: fill(v(0.085, 0.13)),
             selection: fill(v(0.125, 0.17)),
-            pressed: fill(v(0.13, 0.18)),
+            // What's pressed sinks: a shade of black over its hover, so words on it only gain
+            // contrast (a lighter press took faint words on a key under 4.5:1).
+            pressed: oklcha(0.0, 0.0, 0.0, v(0.20, 0.30)),
             chip: fill(v(0.07, 0.09)),
             tray: fill(v(0.035, 0.06)),
             avatar: tinted(pl + v(0.112, 0.16)),
             avatar_text: grey(v(0.82, 0.92)),
             accent,
             track: tinted(pl - v(0.033, 0.038)),
-            chosen: tinted(pl + v(0.132, 0.152)),
-            chosen_edge: fill(v(0.18, 0.40)),
+            // Capped, so faint words hold 4.5:1 on a key over a lighter dark page (Slate's).
+            chosen: tinted((pl + v(0.105, 0.13)).min(v(0.37, 0.40))),
+            chosen_edge: fill(v(0.10, 0.40)),
             // Capped, so its 72% keycaps hold 4.5:1 on a lighter dark page (Slate's).
             primary: tinted((pl + v(0.182, 0.222)).min(v(0.41, 0.45))),
             on_primary: grey(v(m.text, (m.text + 0.045).min(0.985))),
@@ -317,6 +359,13 @@ fn derive(look: Look, file: Option<&std::collections::BTreeMap<Token, Color>>, o
         }
     } else {
         Ink {
+            canvas: lch(m.canvas),
+            float: lch(m.float),
+            tray_edge: fill(v(0.075, 0.18)),
+            // On a light surface the top edge's light is white: it shows on a tinted fill only.
+            specular: rune::Color::WHITE.alpha(v(0.9, 1.0)),
+            well: fill(v(0.05, 0.075)),
+            well_edge: fill(v(0.08, 0.24)),
             page: tinted(pl),
             sidebar: lch(m.sidebar),
             raised: lch(m.raised),
@@ -331,8 +380,9 @@ fn derive(look: Look, file: Option<&std::collections::BTreeMap<Token, Color>>, o
             selected: fill(v(0.075, 0.10)),
             list_cursor: fill(v(0.11, 0.14)),
             cursor: fill(v(0.09, 0.125)),
-            selection: fill(v(0.125, 0.16)),
-            pressed: fill(v(0.13, 0.17)),
+            // The deepest fills words sit on: faint holds 4.5:1 on both.
+            selection: fill(v(0.12, 0.16)),
+            pressed: fill(v(0.085, 0.13)),
             chip: fill(v(0.05, 0.08)),
             tray: fill(v(0.03, 0.05)),
             avatar: tinted(pl - v(0.048, 0.08)),
@@ -340,7 +390,7 @@ fn derive(look: Look, file: Option<&std::collections::BTreeMap<Token, Color>>, o
             accent,
             track: fill(v(0.07, 0.08)),
             chosen: lch(m.raised),
-            chosen_edge: fill(v(0.35, 0.62)),
+            chosen_edge: fill(v(0.13, 0.62)),
             primary: grey(v(m.text, m.text - 0.065)),
             on_primary: tinted(pl),
             primary_edge: rune::Color::TRANSPARENT,
@@ -389,7 +439,11 @@ fn derive(look: Look, file: Option<&std::collections::BTreeMap<Token, Color>>, o
             Token::Avatar => &mut ink.avatar,
             Token::AvatarText => &mut ink.avatar_text,
             Token::TurnTint => continue, // Resolved per person in turn_tint.
-            Token::Track => &mut ink.track,
+            Token::Track => {
+                // A file's track is its wells' floor.
+                ink.well = c;
+                &mut ink.track
+            }
             Token::Chosen => &mut ink.chosen,
             Token::ChosenEdge => &mut ink.chosen_edge,
             Token::Primary => &mut ink.primary,
@@ -427,9 +481,249 @@ pub fn turn_tint(dark: bool, hue: f32) -> Color {
         .unwrap_or_else(|| if dark { oklcha(0.82, 0.045, hue, 0.075) } else { oklcha(0.58, 0.08, hue, 0.07) })
 }
 
-/// One set of curves and durations for every motion in the app (80–180 ms, bounce 0,
-/// interruptible from the current value; Rune reduces travel to snaps and keeps short fades
-/// under Reduce Motion).
+/// Layered depth (Strata): the window is four tiers, each a flat tone and a hairline, never a
+/// glow, a gradient or a bar down a side.
+///
+/// 0. **Canvas**: the window's own ground (`Ink::canvas`). The band's one row sits on it.
+/// 1. **Tray**: the mail's page (`Ink::page`), inset in the canvas by `GUTTER` with one even
+///    hairline (`Ink::tray_edge`) and `TRAY` corners. The list and a conversation both live in
+///    it, so it never moves.
+/// 2. **Float**: what stands over the tray and takes no keys (`Ink::float`): the bar at the foot,
+///    a notice. An edge, the top edge's light, a close shadow.
+/// 3. **Sheet**: what takes the keys (`Ink::raised`): the command menu, the folders, Settings,
+///    menus. The same edge and light, a deeper shadow, and the tiers under it dimmed a step.
+///
+/// Corners are concentric: a shape set `d` inside another takes its radius less `d` (`inner`),
+/// so the tray's rows, a sheet's rows and a well's keys all turn about the same centres as what
+/// holds them. What a control on a tier is made of is `craft`'s.
+pub mod depth {
+    use rune::{Color, El, Shadow, oklcha};
+
+    /// The frame's one measure of air: between the window's edge and the tray, and over and
+    /// under the band's controls (`super::BAND` is a control and a gutter either side of it).
+    pub const GUTTER: f32 = 8.0;
+    /// The tray's corners.
+    pub const TRAY: f32 = 12.0;
+    /// A sheet's corners (the command menu, Settings, the folders).
+    pub const SHEET: f32 = 16.0;
+    /// Between a sheet's edge and its rows.
+    pub const SHEET_INSET: f32 = 6.0;
+    /// A float's corners: a key's corner and the float's inset round its keys.
+    pub const FLOAT: f32 = super::craft::KEY + FLOAT_INSET;
+    /// Between a float's edge and what it holds.
+    pub const FLOAT_INSET: f32 = 6.0;
+
+    /// The gutter at this frame's width: a phone's page keeps a sliver of canvas.
+    pub fn gutter() -> f32 {
+        if super::frame::phone() { 4.0 } else { GUTTER }
+    }
+
+    /// The radius of a shape set `inset` inside one of radius `outer`.
+    pub fn inner(outer: f32, inset: f32) -> f32 {
+        (outer - inset).max(2.0)
+    }
+
+    /// A row's corners in the tray: concentric with the tray's.
+    pub fn row() -> f32 {
+        inner(TRAY, super::frame::inset())
+    }
+
+    /// A row's corners in a sheet.
+    pub fn sheet_row() -> f32 {
+        inner(SHEET, SHEET_INSET)
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Tier {
+        Float,
+        Sheet,
+    }
+
+    /// A tier's shadows, painted in order: ambient, contact, then the light its top edge catches
+    /// (an inner hairline; its blur is a hair over zero so the kit doesn't take it for a ring).
+    pub fn shadows(dark: bool, tier: Tier, specular: Color) -> Vec<Shadow> {
+        let shade = |a: f32| if dark { oklcha(0.0, 0.0, 0.0, a) } else { oklcha(0.2, 0.01, 265.0, a) };
+        let drop = |y: f32, blur: f32, a: f32| Shadow { y, blur, color: shade(a), ..Shadow::default() };
+        let light = Shadow { y: 1.0, blur: 0.01, color: specular, inset: true, ..Shadow::default() };
+        match (tier, dark) {
+            (Tier::Float, true) => vec![drop(10.0, 28.0, 0.42), drop(2.0, 5.0, 0.36), light],
+            (Tier::Float, false) => vec![drop(8.0, 24.0, 0.10), drop(1.0, 3.0, 0.09), light],
+            (Tier::Sheet, true) => vec![drop(28.0, 72.0, 0.56), drop(4.0, 12.0, 0.40), light],
+            (Tier::Sheet, false) => vec![drop(24.0, 64.0, 0.17), drop(3.0, 10.0, 0.08), light],
+        }
+    }
+
+    /// Tier 1: the tray's ground, for the element that sits behind what it holds. One even
+    /// hairline all the way round: a light along its top edge alone thins out through the
+    /// corners and reads as the rounding going wrong, so the tray takes none. On a light canvas
+    /// it rests on a hair of contact shadow.
+    pub fn tray(e: El, dark: bool) -> El {
+        let i = super::ink(dark);
+        let e = e.radius(TRAY).fill(i.page).border(1.0, i.tray_edge);
+        if dark { e } else { e.box_shadow(Shadow { y: 1.0, blur: 2.0, color: oklcha(0.2, 0.01, 265.0, 0.05), ..Shadow::default() }) }
+    }
+
+    /// Tier 2: a floating surface (`radius` its corners).
+    pub fn float(e: El, dark: bool, radius: f32) -> El {
+        let i = super::ink(dark);
+        let mut e = e.radius(radius).fill(i.float).border(1.0, i.edge);
+        for s in shadows(dark, Tier::Float, i.specular) {
+            e = e.box_shadow(s);
+        }
+        e
+    }
+
+    /// What dims the tiers under a sheet: one clear step, in either look.
+    pub fn scrim(dark: bool) -> Color {
+        if dark { oklcha(0.0, 0.0, 0.0, 0.36) } else { oklcha(0.2, 0.01, 265.0, 0.12) }
+    }
+}
+
+/// Machined craft (Detent): what a control is made of, on any tier. Three things, and what a
+/// control does says which.
+///
+/// - A **well** is cut into its ground and holds what slides or what's typed: the splits' track,
+///   a segmented control, search's field, the command bar's field, the closed reply, a form's
+///   fields. Its floor a step under the ground, a hairline rim, a soft shade under its top lip,
+///   and on a light ground the light its lower lip catches.
+/// - A **key** stands a step off its ground and is what's pressed: the chosen split, a band's
+///   buttons at rest under the pointer, a strong button, a keycap. Its face, a hairline edge, one
+///   point of light along its top edge on a dark ground, and two soft shadows (one tight under
+///   the edge, one wide under the body). In a well it's a `cell`: the tight shadow alone, so
+///   nothing spills over the well's rim.
+/// - A **press** gives 4% (`TRAVEL`) and comes back on Rune's press spring; a key slides to its
+///   place in a well on one quick spring that never passes it (`DETENT`). Reduce Motion turns
+///   both into cuts.
+///
+/// Flat fills only: no gradient, no glow, no bar down an edge.
+pub mod craft {
+    use rune::{Color, El, Shadow, Spring, oklcha};
+
+    use super::ink;
+
+    /// A key sliding to its place in a well: 180 ms and no bounce. It stops dead where it lands,
+    /// which is the detent; any overshoot fails the polish gate's motion check (a 0.16 bounce
+    /// passed its final value by 0.7 pt).
+    pub const DETENT: Spring = Spring::new(0.18, 0.0);
+    /// How far a key gives under a press.
+    pub const TRAVEL: f32 = 0.96;
+    /// A key's corners, and a field's.
+    pub const KEY: f32 = 8.0;
+    /// Between a well's rim and the keys in it.
+    pub const WELL_INSET: f32 = 3.0;
+    /// A key's corners in a well.
+    pub const CELL: f32 = KEY - 1.0;
+    /// The corners of a well that holds keys: concentric with them.
+    pub const WELL: f32 = CELL + WELL_INSET;
+    /// A keycap's corners.
+    pub const KEYCAP: f32 = 5.0;
+
+    fn black(a: f32) -> Color {
+        oklcha(0.0, 0.0, 0.0, a)
+    }
+    fn inset(y: f32, blur: f32, color: Color) -> Shadow {
+        Shadow { y, blur, color, inset: true, ..Shadow::default() }
+    }
+    fn drop(y: f32, blur: f32, color: Color) -> Shadow {
+        Shadow { y, blur, color, ..Shadow::default() }
+    }
+
+    /// Cut into its ground: the floor, the rim, the shade under the top lip, and on a light
+    /// ground the light on the lower lip.
+    pub fn well(e: El, dark: bool) -> El {
+        let i = ink(dark);
+        let e = e.fill(i.well).border(1.0, i.well_edge).box_shadow(inset(1.0, if dark { 3.0 } else { 2.0 }, black(if dark { 0.5 } else { 0.08 })));
+        if dark { e } else { e.box_shadow(drop(1.0, 0.0, Color::WHITE.alpha(0.85))) }
+    }
+
+    /// A well's rim and shade as shadow layers, for the kit's own fields (`Kit::elevation`): the
+    /// same recess `well` cuts, drawn by the kit round its fill.
+    pub fn field_layers(dark: bool, rim: Color) -> Vec<Shadow> {
+        let ring = Shadow { spread: 1.0, color: rim, inset: true, ..Shadow::default() };
+        let shade = inset(1.0, if dark { 3.0 } else { 2.0 }, black(if dark { 0.5 } else { 0.08 }));
+        if dark { vec![ring, shade] } else { vec![ring, shade, drop(1.0, 0.0, Color::WHITE.alpha(0.85))] }
+    }
+
+    /// A step off its ground, on `face`: the edge, the top light, a tight shadow and a wide one.
+    pub fn key_on(e: El, dark: bool, face: Color) -> El {
+        let i = ink(dark);
+        let e = e.fill(face).border(1.0, i.chosen_edge);
+        let e = if dark { e.box_shadow(inset(1.0, 0.0, i.specular)) } else { e };
+        e.box_shadow(drop(1.0, 1.5, black(if dark { 0.5 } else { 0.11 }))).box_shadow(drop(3.0, 8.0, black(if dark { 0.26 } else { 0.06 })))
+    }
+
+    /// A key on the theme's own face.
+    pub fn key(e: El, dark: bool) -> El {
+        key_on(e, dark, ink(dark).chosen)
+    }
+
+    /// A key in a well (the chosen split, a segmented control's chosen cell): the same face, edge
+    /// and light, its shadow no bigger than the well it's in.
+    pub fn cell(e: El, dark: bool) -> El {
+        let i = ink(dark);
+        let e = e.fill(i.chosen).border(1.0, i.chosen_edge);
+        let e = if dark { e.box_shadow(inset(1.0, 0.0, i.specular)) } else { e };
+        e.box_shadow(drop(1.0, 2.5, black(if dark { 0.5 } else { 0.12 })))
+    }
+
+    /// A keycap: a key at a letter's size, its shadow one hard point.
+    pub fn keycap(e: El, dark: bool) -> El {
+        let i = ink(dark);
+        let e = e.fill(i.chosen).border(1.0, i.chosen_edge);
+        let e = if dark { e.box_shadow(inset(1.0, 0.0, i.specular)) } else { e };
+        e.box_shadow(drop(1.0, 0.0, black(if dark { 0.45 } else { 0.14 })))
+    }
+
+    /// A surface's one solid action (Send, Continue) as a key: `Ink::primary`, the same shadows.
+    pub fn primary(e: El, dark: bool) -> El {
+        let i = ink(dark);
+        let e = e.fill(i.primary).border(1.0, i.primary_edge);
+        let e = if dark { e.box_shadow(inset(1.0, 0.0, i.specular)) } else { e.box_shadow(inset(1.0, 0.0, Color::WHITE.alpha(0.14))) };
+        e.box_shadow(drop(1.0, 1.5, black(if dark { 0.5 } else { 0.22 }))).box_shadow(drop(3.0, 8.0, black(if dark { 0.26 } else { 0.10 })))
+    }
+
+    /// The row under the hand (the list's cursor, a menu's): its fill and, on a dark ground, the
+    /// top edge's light at half strength. Lifted a hair off its tier, never outlined.
+    pub fn lift(e: El, dark: bool, fill: Color) -> El {
+        let e = e.fill(fill);
+        if dark {
+            let light = ink(dark).specular;
+            e.box_shadow(inset(1.0, 0.0, light.alpha(light.a * 0.5)))
+        } else {
+            e
+        }
+    }
+
+    /// The give of a press.
+    pub fn press(e: El) -> El {
+        e.press_scale(TRAVEL)
+    }
+}
+
+/// `craft`'s surfaces in a builder chain, for the many small buttons that are built in one.
+pub trait Craft: Sized {
+    /// A strong button: a key that gives under a press (`craft::key`).
+    fn craft_key(self, dark: bool) -> Self;
+    /// The surface's one solid action, as a key that gives (`craft::primary`).
+    fn craft_primary(self, dark: bool) -> Self;
+    /// A field or a track (`craft::well`).
+    fn craft_well(self, dark: bool) -> Self;
+}
+
+impl Craft for El {
+    fn craft_key(self, dark: bool) -> Self {
+        craft::press(craft::key(self, dark))
+    }
+    fn craft_primary(self, dark: bool) -> Self {
+        craft::press(craft::primary(self, dark))
+    }
+    fn craft_well(self, dark: bool) -> Self {
+        craft::well(self, dark)
+    }
+}
+/// One set of curves and durations for every motion in the app (80–200 ms, bounce 0 everywhere;
+/// interruptible from the current value, so each runs at the display's own rate, 60 or 120 Hz;
+/// Rune reduces travel to snaps and keeps short fades under Reduce Motion).
 pub mod motion {
     use rune::{Anim, Curve, Easing, Spring};
 
@@ -454,7 +748,9 @@ pub fn kit(look: Look) -> Kit {
     let mut k = Kit::from_palette_focus(PaletteSeed { bg: i.page, fg: i.text, accent: i.accent }, PaletteFocus::Accent);
     let c = &mut k.c;
     c.page = i.page;
-    c.bg_base = i.page;
+    // The kit's fields and selects are wells: the floor laid over whatever they're cut into,
+    // the rim and the shade under the top lip as their rest shadow (`craft::field_layers`).
+    c.bg_base = i.well;
     c.bg_deep = i.sidebar;
     c.layer_01 = i.raised;
     c.layer_02 = i.chip;
@@ -482,20 +778,26 @@ pub fn kit(look: Look) -> Kit {
     c.border_focus = i.accent;
     c.border_active = i.accent;
     // An overlay's scrim is one clear step over the page in either mode.
-    c.scrim = if look.dark { oklcha(0.0, 0.0, 0.0, 0.42) } else { oklcha(0.18, 0.01, 285.0, 0.14) };
-    k.radius.md = 8.0;
-    k.radius.lg = 12.0;
+    c.scrim = depth::scrim(look.dark);
+    // Tiers 2 and 3 for everything the kit raises (the bar at the foot, the notice, menus, sheets,
+    // the command menu): a contact shadow, an ambient one, and the top edge's light.
+    k.elevation.floating = depth::shadows(look.dark, depth::Tier::Float, i.specular);
+    k.elevation.overlay = depth::shadows(look.dark, depth::Tier::Sheet, i.specular);
+    k.elevation.md = depth::shadows(look.dark, depth::Tier::Float, i.specular);
+    k.elevation = k.elevation.clone().with_input(craft::field_layers(look.dark, i.well_edge));
+    k.radius.md = craft::KEY;
+    k.radius.lg = depth::TRAY;
     k.motion.control = motion::FAST;
     k.motion.overlay = motion::OVERLAY;
     k.motion.disclosure = motion::STANDARD;
     k
 }
 
-/// One idea of "chosen" for every segmented control, in both themes (92): equal segments on a
-/// track a step below the page; the chosen one a step above it (`Ink::chosen`), edged
-/// (`chosen_edge`: 3:1 or more against the track with Increase Contrast), its label in full ink
-/// at 600, the others in the secondary tone. The chosen cell slides between segments. One Tab
-/// stop; the arrows move and pick. Settings' choices and the add-account form's Security use it;
+/// One idea of "chosen" for every segmented control, in both themes (92): equal segments in a
+/// well (`craft::well`); the chosen one a key in it (`craft::cell`: `Ink::chosen`, edged with
+/// `chosen_edge`, 3:1 or more against the well with Increase Contrast), its label in full ink
+/// at 600, the others in the secondary tone. The chosen cell slides between segments on
+/// `craft::DETENT`. One Tab stop; the arrows move and pick. Settings' choices and the add-account form's Security use it;
 /// search's scope draws its two words with the same colours (`chosen_style`).
 pub struct Segmented {
     labels: Vec<String>,
@@ -510,8 +812,8 @@ pub struct Segmented {
 type SegmentPick = Box<dyn Fn(usize) -> Box<dyn FnOnce(El) -> El>>;
 
 /// The track's inset round the segments.
-const SEG_INSET: f32 = 2.0;
-const SEG_H: f32 = 30.0;
+const SEG_INSET: f32 = craft::WELL_INSET;
+const SEG_H: f32 = 32.0;
 
 impl Segmented {
     pub fn new<S: AsRef<str>>(labels: &[S], selected: Option<usize>) -> Segmented {
@@ -543,7 +845,8 @@ impl Segmented {
     pub fn build(self, k: &Kit) -> El {
         let i = ink(k.dark);
         let n = self.labels.len().max(1);
-        let mut root = row().role(if self.pressed { "group" } else { "radiogroup" }).focus_group().h(SEG_H).padding(SEG_INSET).center_y().radius(8.0).fill(i.track);
+        let mut root = row().role(if self.pressed { "group" } else { "radiogroup" }).focus_group().h(SEG_H).padding(SEG_INSET).center_y().radius(craft::WELL);
+        root = craft::well(root, k.dark);
         if let Some(l) = self.label {
             root = root.label(l);
         }
@@ -556,7 +859,7 @@ impl Segmented {
         // segment carries it.
         let sliding = self.width.zip(self.selected).map(|(w, sel)| {
             let seg = (w - 2.0 * SEG_INSET) / n as f32;
-            el().key("indicator").w(seg).h(cell).absolute(SEG_INSET + seg * sel as f32, SEG_INSET).radius(6.0).fill(i.chosen).border(1.0, i.chosen_edge).token_motion(k.motion.control).a11y_hidden()
+            craft::cell(el().key("indicator").w(seg).h(cell).absolute(SEG_INSET + seg * sel as f32, SEG_INSET).radius(craft::CELL), k.dark).token_motion(craft::DETENT).a11y_hidden()
         });
         root = root.children(sliding);
         let slides = self.width.is_some();
@@ -582,11 +885,11 @@ impl Segmented {
                 .h(cell)
                 .px(10.0)
                 .center()
-                .radius(6.0)
+                .radius(craft::CELL)
                 .cursor(rune::Cursor::Pointer)
                 .child(label);
             if on && !slides {
-                seg = seg.fill(i.chosen).border(1.0, i.chosen_edge);
+                seg = craft::cell(seg, k.dark);
             }
             if !on {
                 seg = seg.hover(i.hover).press(i.pressed);
@@ -642,8 +945,10 @@ pub fn weight(style: TextStyle, weight: f32) -> TextStyle {
     TextStyle { weight, ..style }
 }
 
-/// Every layout's top band: the macOS traffic lights centre in it.
-pub const BAND: f32 = 52.0;
+/// The top band: one row on the canvas, a control (34 pt at its tallest: the splits' well) with
+/// the frame's gutter over and under it. The macOS traffic lights centre in it, 18 pt from the
+/// window's top and its side alike (native/mod.rs).
+pub const BAND: f32 = 34.0 + 2.0 * depth::GUTTER;
 /// The frame's band: the traffic lights' strip, then its row of controls.
 pub const HEAD: f32 = 84.0;
 /// The traffic lights' strip over it.
@@ -743,17 +1048,35 @@ pub mod frame {
     pub fn body() -> f32 {
         BODY.get()
     }
+    thread_local! {
+        static SPLIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    /// Split view is what the window shows this frame (shell/split.rs): the list is a column
+    /// of the tray beside the conversation. Its rows keep the tray's own measures (below), so the
+    /// band's first words and the days' headings stand on them as they do on the full-width
+    /// list's; what's laid out for the list's whole width asks this to fit the column instead.
+    pub fn set_split(on: bool) {
+        SPLIT.set(on);
+    }
+    pub fn split() -> bool {
+        SPLIT.get()
+    }
     /// Between a row's fill and the list's edges.
     pub fn inset() -> f32 {
-        if phone() { 6.0 } else if width() < 760.0 { 10.0 } else { 16.0 }
+        // The tray's rows stand 6 pt in from its edge, so their corners (the tray's 12 less 6)
+        // turn about the tray's own centres (theme::depth).
+        if phone() { 4.0 } else { 6.0 }
     }
     /// A row's own padding, inside its fill: before the unread dot's column, and at its end.
     pub fn pad() -> f32 {
         if phone() { 6.0 } else { 8.0 }
     }
-    /// The unread dot's column.
+    /// The unread dot's column. With the fill's inset and the row's padding it puts the band's
+    /// first control (a 32 pt square centred over the dots) as far from the tray's leading edge
+    /// as the band's last control ends from its trailing one (`end` less its 8 pt of padding):
+    /// 14 pt either side, 12 in a narrow window, so the band's two ends are never lopsided.
     pub fn dot() -> f32 {
-        if phone() { 20.0 } else if width() < 760.0 { 30.0 } else { 36.0 }
+        if phone() { 20.0 } else if width() < 760.0 { 28.0 } else { 32.0 }
     }
     /// The dot's centre from the list's edge: the band's first glyph stands over it.
     pub fn dot_x() -> f32 {
@@ -765,7 +1088,7 @@ pub mod frame {
     }
     /// From a row's last character to the list's edge.
     pub fn end() -> f32 {
-        if phone() { 16.0 } else if width() < 760.0 { 24.0 } else { 34.0 }
+        if phone() { 14.0 } else if width() < 760.0 { 20.0 } else { 22.0 }
     }
     /// The sender's column: about a fifth of the list, as Superhuman's (188 px of a 918 px list,
     /// 402 of 1,890), held between 132 and 320.

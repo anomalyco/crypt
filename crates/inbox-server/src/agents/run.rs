@@ -58,8 +58,68 @@ pub enum Outcome {
     NotDelivered(String),
 }
 
+/// How one run went, with what a hook's log keeps of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Report {
+    pub outcome: Outcome,
+    /// A command's exit code; None for one that never started, was stopped, or isn't a command.
+    pub exit_code: Option<i32>,
+    /// What a URL answered with.
+    pub status: Option<u16>,
+    pub duration_ms: u64,
+    /// The start of what a command wrote (stdout, then stderr), for debugging a hook.
+    pub output: String,
+}
+
+/// What one run is held to.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits<'a> {
+    /// The longest a command, a POST or an OpenCode call may take.
+    pub time: Duration,
+    /// URLs off this Mac the person allowed in hooks.json's allow_urls: a URL may be one of
+    /// these, or under one that ends with "/".
+    pub allow_urls: &'a [String],
+}
+
+/// The most of a command's output a report keeps.
+const KEPT: usize = 2000;
+
 /// Whether a target can run as written: Err is one sentence saying what's wrong.
 pub fn check(target: &Target) -> Result<(), String> {
+    check_within(target, &[])
+}
+
+/// Whether `url` is one the person allowed: the same scheme, host and port as an allowed URL, and
+/// its path the same or under it.
+fn url_allowed(url: &reqwest::Url, allow_urls: &[String]) -> bool {
+    allow_urls.iter().filter_map(|allowed| reqwest::Url::parse(allowed).ok()).any(|allowed| {
+        allow_ok(&allowed)
+            && allowed.scheme() == url.scheme()
+            && allowed.host_str() == url.host_str()
+            && allowed.port_or_known_default() == url.port_or_known_default()
+            && (url.path() == allowed.path() || (allowed.path().ends_with('/') && url.path().starts_with(allowed.path())))
+    })
+}
+
+/// Whether an allow_urls entry is one that can be allowed: https anywhere, or http to this Mac or
+/// the tailnet; no user or password in it.
+fn allow_ok(url: &reqwest::Url) -> bool {
+    url.username().is_empty() && url.password().is_none() && allowed(url.as_str())
+}
+
+/// Whether every allow_urls entry can be allowed: Err names the first that can't.
+pub fn check_allow_urls(allow_urls: &[String]) -> Result<(), String> {
+    for entry in allow_urls {
+        let fits = entry.chars().count() <= 2000 && reqwest::Url::parse(entry).is_ok_and(|url| allow_ok(&url));
+        if !fits {
+            return Err(format!("allow_urls: {entry:?} isn't an https URL (or http on this Mac or the tailnet)."));
+        }
+    }
+    Ok(())
+}
+
+/// `check`, with the URLs off this Mac the person allowed.
+pub fn check_within(target: &Target, allow_urls: &[String]) -> Result<(), String> {
     match target {
         Target::Command(parts) => {
             let Some(program) = parts.first() else {
@@ -85,8 +145,9 @@ pub fn check(target: &Target) -> Result<(), String> {
                         && parsed.password().is_none()
                         && matches!(parsed.host_str(), Some("127.0.0.1" | "[::1]"))
                 });
-            if !loopback {
-                return Err("A URL must be http on this Mac (127.0.0.1).".to_owned());
+            let listed = url.chars().count() <= 2000 && reqwest::Url::parse(url).is_ok_and(|parsed| url_allowed(&parsed, allow_urls));
+            if !loopback && !listed {
+                return Err("A URL must be http on this Mac (127.0.0.1), or one the person listed in hooks.json's allow_urls.".to_owned());
             }
             Ok(())
         }
@@ -115,23 +176,65 @@ fn session_ok(session: &str) -> bool {
 /// `text` is what an OpenCode session is told; `key` names this one attempt's work, the same on a
 /// retry.
 pub async fn run(target: &Target, payload: &Value, text: &str, key: &str) -> Outcome {
-    if let Err(problem) = check(target) {
-        return Outcome::Failed(problem);
+    run_within(target, payload, text, key, Limits { time: MINUTE, allow_urls: &[] }).await.outcome
+}
+
+/// `run`, held to `limits`, answering what a hook's log keeps: the exit code, how long it took
+/// and the start of what it wrote.
+pub async fn run_within(target: &Target, payload: &Value, text: &str, key: &str, limits: Limits<'_>) -> Report {
+    let began = std::time::Instant::now();
+    let mut report = Report { outcome: Outcome::Failed(String::new()), exit_code: None, status: None, duration_ms: 0, output: String::new() };
+    if let Err(problem) = check_within(target, limits.allow_urls) {
+        report.outcome = Outcome::Failed(problem);
+        return report;
     }
     match target {
-        Target::Command(parts) => command(parts, payload, key).await,
-        Target::Url(link) => url(link, payload, key).await,
-        Target::Opencode(session) => opencode(session, text, key).await,
+        Target::Command(parts) => {
+            let ran = command(parts, payload, key, limits.time).await;
+            report.outcome = ran.outcome;
+            report.exit_code = ran.exit_code;
+            report.output = ran.output;
+        }
+        Target::Url(link) => {
+            let (outcome, status) = url(link, payload, key, limits.time).await;
+            report.outcome = outcome;
+            report.status = status;
+        }
+        Target::Opencode(session) => {
+            report.outcome = match tokio::time::timeout(limits.time.max(WAIT), opencode(session, text, key)).await {
+                Ok(outcome) => outcome,
+                Err(_) => Outcome::Failed("OpenCode didn't answer in time.".to_owned()),
+            };
+        }
+    }
+    report.duration_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
+    report
+}
+
+/// A command's run: how it went, its exit code and the start of its output.
+struct Ran {
+    outcome: Outcome,
+    exit_code: Option<i32>,
+    output: String,
+}
+
+/// How long a limit is, in words: "15 seconds", "a minute".
+fn span(limit: Duration) -> String {
+    match limit.as_secs() {
+        60 => "a minute".to_owned(),
+        seconds => format!("{seconds} seconds"),
     }
 }
 
 /// Runs a program as written: the payload and a newline on stdin, then its exit and its first line
 /// of output.
-async fn command(parts: &[String], payload: &Value, key: &str) -> Outcome {
+async fn command(parts: &[String], payload: &Value, key: &str, limit: Duration) -> Ran {
+    let ran = |outcome: Outcome, exit_code: Option<i32>, output: String| Ran { outcome, exit_code, output };
     let mut program = tokio::process::Command::new(&parts[0]);
     program
         .args(&parts[1..])
         .env("INBOX_RUN_KEY", key)
+        .env("CRYPT_HOOK_EVENT", payload.get("event").and_then(Value::as_str).unwrap_or_default())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -141,7 +244,7 @@ async fn command(parts: &[String], payload: &Value, key: &str) -> Outcome {
     }
     let mut child = match program.spawn() {
         Ok(child) => child,
-        Err(e) => return Outcome::NotDelivered(format!("It couldn't start: {:?}.", e.kind())),
+        Err(e) => return ran(Outcome::NotDelivered(format!("It couldn't start: {:?}.", e.kind())), None, String::new()),
     };
     let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
     let bytes = serde_json::to_vec(payload).unwrap_or_default();
@@ -164,7 +267,7 @@ async fn command(parts: &[String], payload: &Value, key: &str) -> Outcome {
     };
     // The command's own exit ends the run: something it started and left running may hold its
     // pipes open for ever, so they are read for a moment after it goes, then let go, not killed.
-    let status = match tokio::time::timeout(MINUTE, child.wait()).await {
+    let status = match tokio::time::timeout(limit, child.wait()).await {
         Ok(status) => {
             if tokio::time::timeout(DRAIN, &mut reading).await.is_err() {
                 reading.abort();
@@ -175,20 +278,29 @@ async fn command(parts: &[String], payload: &Value, key: &str) -> Outcome {
         Err(_) => {
             let _killed = child.kill().await;
             reading.abort();
-            return Outcome::Failed("It didn't finish within a minute.".to_owned());
+            return ran(Outcome::Failed(format!("It didn't finish within {}.", span(limit))), None, String::new());
         }
     };
     let out = out.lock().unwrap_or_else(|e| e.into_inner());
     let err = err.lock().unwrap_or_else(|e| e.into_inner());
     let out = String::from_utf8_lossy(&out);
-    match status.and_then(|status| status.code()) {
-        Some(0) => Outcome::Done(first_line(&out, 200).map_or_else(|| "Ran.".to_owned(), |said| format!("Ran: {said}"))),
-        Some(code) => {
-            let err = String::from_utf8_lossy(&err);
-            Outcome::Failed(first_line(&err, 200).map_or_else(|| format!("It exited with {code}."), |said| format!("It exited with {code}. {said}")))
+    let err = String::from_utf8_lossy(&err);
+    // What the log keeps: the start of stdout, then of stderr.
+    let mut output: String = out.trim().chars().take(KEPT).collect();
+    if !err.trim().is_empty() && output.chars().count() < KEPT {
+        if !output.is_empty() {
+            output.push('\n');
         }
-        None => Outcome::Failed("It was stopped.".to_owned()),
+        let room = KEPT.saturating_sub(output.chars().count());
+        output.extend(err.trim().chars().take(room));
     }
+    let code = status.and_then(|status| status.code());
+    let outcome = match code {
+        Some(0) => Outcome::Done(first_line(&out, 200).map_or_else(|| "Ran.".to_owned(), |said| format!("Ran: {said}"))),
+        Some(code) => Outcome::Failed(first_line(&err, 200).map_or_else(|| format!("It exited with {code}."), |said| format!("It exited with {code}. {said}"))),
+        None => Outcome::Failed("It was stopped.".to_owned()),
+    };
+    ran(outcome, code, output)
 }
 
 /// Reads a pipe into `out`, up to the cap; the rest is read and dropped.
@@ -214,13 +326,18 @@ fn first_line(text: &str, most: usize) -> Option<String> {
 
 /// POSTs the payload to a URL on this Mac, with the attempt's key in both headers a service can
 /// read it in.
-async fn url(url: &str, payload: &Value, key: &str) -> Outcome {
-    let Some(http) = http() else {
-        return Outcome::NotDelivered("The request failed.".to_owned());
+async fn url(url: &str, payload: &Value, key: &str, limit: Duration) -> (Outcome, Option<u16>) {
+    // An allowed URL off this Mac goes over https with the system's roots; this Mac's own over the
+    // loopback client.
+    let client = if url.starts_with("https://") { https() } else { http() };
+    let Some(http) = client else {
+        return (Outcome::NotDelivered("The request failed.".to_owned()), None);
     };
     let bytes = serde_json::to_vec(payload).unwrap_or_default();
     let answer = http
         .post(url)
+        .timeout(limit)
+        .header("X-Crypt-Event", payload.get("event").and_then(Value::as_str).unwrap_or_default())
         // A hash of the key: the same on a retry, and a header value whatever a hook is called.
         .header("Idempotency-Key", derived(key, "url"))
         .header("X-Inbox-Run", derived(key, "url"))
@@ -229,12 +346,34 @@ async fn url(url: &str, payload: &Value, key: &str) -> Outcome {
         .send()
         .await;
     match answer {
-        Ok(answer) if answer.status().is_success() => Outcome::Done(format!("Answered {}.", answer.status().as_u16())),
-        Ok(answer) => Outcome::Failed(format!("It answered {}.", answer.status().as_u16())),
-        Err(e) if e.is_connect() => Outcome::NotDelivered(format!("Nothing answered at {url}.")),
-        Err(e) if e.is_timeout() => Outcome::Failed("It didn't answer in time.".to_owned()),
-        Err(_) => Outcome::Failed("The request failed.".to_owned()),
+        Ok(answer) if answer.status().is_success() => (Outcome::Done(format!("Answered {}.", answer.status().as_u16())), Some(answer.status().as_u16())),
+        Ok(answer) => (Outcome::Failed(format!("It answered {}.", answer.status().as_u16())), Some(answer.status().as_u16())),
+        Err(e) if e.is_connect() => (Outcome::NotDelivered(format!("Nothing answered at {url}.")), None),
+        Err(e) if e.is_timeout() => (Outcome::Failed("It didn't answer in time.".to_owned()), None),
+        Err(_) => (Outcome::Failed("The request failed.".to_owned()), None),
     }
+}
+
+/// The client an allowed https URL is posted with: the system's roots, no proxy, no redirects (one
+/// would carry the event where the person didn't allow it).
+fn https() -> Option<&'static reqwest::Client> {
+    static HTTPS: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+    HTTPS
+        .get_or_init(|| {
+            use rustls_platform_verifier::BuilderVerifierExt as _;
+            let builder = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider())).with_safe_default_protocol_versions().ok()?;
+            let tls = builder.with_platform_verifier().ok()?.with_no_client_auth();
+            reqwest::Client::builder()
+                .use_preconfigured_tls(tls)
+                .no_proxy()
+                .https_only(true)
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(WAIT)
+                .user_agent("Crypt")
+                .build()
+                .ok()
+        })
+        .as_ref()
 }
 
 /// Sends the prompt to an OpenCode session on this Mac, making one first when asked to: the same

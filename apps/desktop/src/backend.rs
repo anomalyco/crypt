@@ -161,6 +161,10 @@ pub fn command(req: &Req) -> Command {
         Req::AllowImages { sender, account } => Command::AllowImages { sender, account, added_ms: None },
         Req::ForbidImages { sender } => Command::ForbidImages(sender),
         Req::SetAutoImages(on) => Command::SetAutoImages(on),
+        Req::SetAutoArchiveSignin(on) => Command::SetAutoArchiveSignin(on),
+        Req::Pin { keys, on, .. } => Command::Pin { keys, on },
+        Req::WatchThread { key, on } => Command::WatchThread { key, on },
+        Req::WatchedThreads => Command::WatchedThreads,
         Req::Know(k) => Command::Know(k),
         Req::SplitCount { text, scope, .. } => Command::SearchMail { text, scope: format!("{}{scope}", inbox_api::SPLIT_SCOPE), limit: 1, after: None },
         Req::Files(a) => match a.source {
@@ -171,6 +175,9 @@ pub fn command(req: &Req) -> Command {
         Req::SenderChoice { account, sender, choice } => Command::SenderChoice { account, sender, choice },
         Req::ScreenedSenders => Command::ScreenedSenders,
         Req::Screener { on } => Command::Screener { on },
+        Req::Recommendations => Command::Recommendations { account: None, limit: 20 },
+        Req::ApplyRecommendation { id, action } => Command::ApplyRecommendation { id, action },
+        Req::DismissRecommendation { id } => Command::DismissRecommendation { id },
     }
 }
 

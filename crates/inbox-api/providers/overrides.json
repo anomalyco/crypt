@@ -92,10 +92,22 @@
       "app_password_url": "https://id.mail.ru/security"
     },
     "proton": {
-      "why": "Today's table: protonmail.ch, the one-line note, Proton's purple (#6D4AFF, found on proton.me/mail; unchecked in the catalog).",
+      "why": "Proton Mail Bridge runs locally on 127.0.0.1:1143 (IMAP STARTTLS) and 127.0.0.1:1025 (SMTP STARTTLS) with the account address and Bridge-generated password; protonmail.ch domain and Proton's purple (#6D4AFF).",
       "add_domains": ["protonmail.ch"],
-      "note": "Proton Mail needs Proton Mail Bridge running on this computer.",
+      "imap": { "host": "127.0.0.1", "port": 1143, "security": "starttls" },
+      "smtp": { "host": "127.0.0.1", "port": 1025, "security": "starttls" },
+      "username": "address",
+      "trust": "checked",
+      "note": "Use the password from Proton Mail Bridge (not your Proton password).",
       "brand_color": "#6D4AFF"
+    },
+    "proton-business": {
+      "why": "Proton Mail for Business uses the same local Proton Mail Bridge endpoints (127.0.0.1:1143 IMAP STARTTLS, 127.0.0.1:1025 SMTP STARTTLS).",
+      "imap": { "host": "127.0.0.1", "port": 1143, "security": "starttls" },
+      "smtp": { "host": "127.0.0.1", "port": 1025, "security": "starttls" },
+      "username": "address",
+      "trust": "checked",
+      "note": "Use the password from Proton Mail Bridge (not your Proton password)."
     },
     "gandi-mail": {
       "why": "The same provider as gandi (same name, same servers): one record answers its MX.",

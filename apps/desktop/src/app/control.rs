@@ -11,8 +11,8 @@ use super::*;
 use crate::host::Host;
 
 /// The choices the service keeps, by name. One the person never set is absent.
-const KEYS: [&str; 22] = [
-    "appearance", "theme", "accent", "text_size", "density", "bundles", "done_after_copy", "notify", "badge", "keep_running", "spellcheck", "signatures", "snippets", "splits", "pinned_labels", "tab", "nav_hidden", "morning_brief", "reader", "contact_pictures", "gravatar", "open_motion",
+const KEYS: [&str; 26] = [
+    "appearance", "theme", "accent", "text_size", "density", "bundles", "done_after_copy", "auto_archive_signin_codes", "keybindings_preset", "notify", "badge", "keep_running", "spellcheck", "signatures", "snippets", "splits", "pinned_labels", "tab", "nav_hidden", "morning_brief", "reader", "contact_pictures", "gravatar", "open_motion", "view_layout", "split_width",
 ];
 /// The built-in inbox tabs a choice can name (a split's tab isn't one of them).
 const TABS: [&str; 3] = ["important", "feed", "other"];
@@ -52,6 +52,8 @@ impl Known {
         values.insert("density".to_owned(), json(s.mail.view().density));
         values.insert("bundles".to_owned(), json(s.mail.bundles()));
         values.insert("done_after_copy".to_owned(), json(crate::mail::smart::done_after_copy()));
+        values.insert("auto_archive_signin_codes".to_owned(), json(settings.auto_archive_signin_codes));
+        values.insert("keybindings_preset".to_owned(), json(crate::keybindings::preset()));
         values.insert("notify".to_owned(), json(s.native.prefs.notify));
         values.insert("badge".to_owned(), json(s.native.prefs.badge_choice()));
         values.insert("keep_running".to_owned(), json(s.native.prefs.keep_running));
@@ -67,6 +69,8 @@ impl Known {
         values.insert("contact_pictures".to_owned(), json(settings.contact_pictures));
         values.insert("gravatar".to_owned(), json(settings.gravatar));
         values.insert("open_motion".to_owned(), json(settings.open_motion));
+        values.insert("view_layout".to_owned(), json(settings.view_layout));
+        values.insert("split_width".to_owned(), json(settings.split_width));
         Known {
             values,
             settings: s.mail.revisions().settings,
@@ -195,6 +199,20 @@ fn apply(s: &mut App, tx: &mut rune::Tx, values: &BTreeMap<String, Value>, held:
         s.send(Event::SetOpenMotion(v), tx);
         changed = true;
     }
+    if !holds("view_layout")
+        && let Some(v) = values.get("view_layout").and_then(|v| serde_json::from_value::<inbox_core::settings::ViewLayout>(v.clone()).ok())
+        && s.mail.settings().view_layout != v
+    {
+        s.send(Event::SetViewLayout(v), tx);
+        changed = true;
+    }
+    if !holds("split_width")
+        && let Some(v) = values.get("split_width").and_then(Value::as_u64).and_then(|v| u16::try_from(v).ok())
+        && s.mail.settings().split_width != v
+    {
+        s.send(Event::SetSplitWidth(v), tx);
+        changed = true;
+    }
     if !holds("contact_pictures")
         && let Some(v) = values.get("contact_pictures").and_then(Value::as_bool)
         && s.mail.settings().contact_pictures != v
@@ -228,6 +246,23 @@ fn apply(s: &mut App, tx: &mut rune::Tx, values: &BTreeMap<String, Value>, held:
         && crate::mail::smart::done_after_copy() != v
     {
         s.send(Event::Glance(crate::mail::smart::Act::DoneAfterCopy(v)), tx);
+        changed = true;
+    }
+    if !holds("auto_archive_signin_codes")
+        && let Some(v) = values.get("auto_archive_signin_codes").and_then(Value::as_bool)
+        && s.mail.settings().auto_archive_signin_codes != v
+    {
+        s.send(Event::SetAutoArchiveSignin(v), tx);
+        changed = true;
+    }
+    if !holds("keybindings_preset")
+        && let Some(v) = values.get("keybindings_preset").and_then(|v| serde_json::from_value::<inbox_core::KeymapPreset>(v.clone()).ok())
+        && crate::keybindings::preset() != v
+    {
+        crate::keybindings::reload();
+        if crate::keybindings::preset() != v {
+            s.send(Event::SetKeymapPreset(v), tx);
+        }
         changed = true;
     }
     if !holds("notify")
@@ -500,6 +535,9 @@ fn answers(s: &mut App, tx: &mut rune::Tx) -> bool {
                     // What the app shows now is what the next frame compares against: applying
                     // the service's answer isn't a choice the person made.
                     s.control.known = Known::capture(s);
+                }
+                if s.control.revision != Some(reply.revision) {
+                    crate::keybindings::reload();
                 }
                 s.control.revision = Some(reply.revision);
                 s.control.attached = true;

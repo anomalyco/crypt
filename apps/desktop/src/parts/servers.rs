@@ -10,6 +10,7 @@ use crate::host::Host;
 use crate::mail::Mail;
 use crate::servers::{Act, Joining, Row, Servers, plan_line, removing, spaced};
 use crate::theme::{self, ty, weight};
+use crate::theme::Craft as _;
 use crate::words as w;
 
 /// A quiet text button; `strong` fills it, `danger` makes it the one red thing.
@@ -34,7 +35,7 @@ fn button<S: Host>(k: &Kit, key: &str, label: &str, strong: bool, danger: bool, 
         .cursor(rune::Cursor::Pointer)
         .child(text(label.to_owned()).font(if strong || danger { ty::UI_MEDIUM } else { ty::UI }).color(ink).a11y_hidden());
     if let Some(f) = fill {
-        b = b.fill(f);
+        b = if strong && !danger { b.craft_key(k.dark) } else { b.fill(f).press_scale(theme::craft::TRAVEL) };
     }
     if !enabled {
         return b.disabled(true).layer_opacity(0.5);

@@ -672,11 +672,19 @@ The owner binds a stable ID in the bridge launch command (`mcp --client opencode
 | read | lists, search, reading, status, the hooks | always |
 | organize | what undo takes back, drafts, labels and reminders | always |
 | send | sending, scheduling, unsubscribing, answering invitations | Settings › Agents, or `inboxctl agents allow CLIENT send` typed at a terminal |
-| manage | accounts, other Macs, remote access, devices, desktop settings and views | the same, with `manage` |
+| manage | accounts, other Macs, remote access, devices, desktop settings and views, hooks (which can run a command as the person), narrowing an agent's data scope | the same, with `manage` |
 
 No tool changes a tier, reads the service's password, or confirms another Mac's pairing code (the person compares it on both Macs). No answer carries a secret: keys named like a password, secret or token are hidden. A send goes through the hold and the engine's never-twice rule, as the app's does. The tiers shape what an agent's tools will do; a program that already runs as the person can read the registration secret itself.
 
-`GET /api/agents` (local) lists the clients that have connected, `{"clients":[{"id","name","send","manage","first_ms","seen_ms"}],"hooks":{…}}` (the hooks as `list_hooks` answers them); `PUT /api/agents/clients/{id}` with `{"send":bool}` or `{"manage":bool}` changes one; `DELETE` forgets it. These routes are never tools.
+`GET /api/agents` (local) lists the clients that have connected, `{"clients":[{"id","name","send","manage","scope","first_ms","seen_ms"}],"hooks":{…}}` (the hooks as `list_hooks` answers them); `PUT /api/agents/clients/{id}` with `{"send":bool}`, `{"manage":bool}` or `{"scope":{…}}` (the whole scope, wider or narrower) changes one; `DELETE` forgets it. These routes are never tools.
+
+#### Data scopes: which mail an agent may see
+
+A tier says what a client may do; its scope says to which mail. It is kept with the client in `agent-clients.json` and is empty (all mail) until the person sets one in Settings › Agents, or with `inboxctl agents scope CLIENT '<json>'`:
+
+    {"allowed_accounts":["work"],"allowed_splits":["feed"],"blocked_senders":["hr@example.com","@bank.example"],"exclude_queries":["subject:payroll"]}
+
+`allowed_accounts` and `allowed_splits` (important, feed, other, or a saved split's id) name what it may see; with splits named, mail outside the inbox is hidden too. A conversation with a message from a blocked sender, or that an exclude query finds, is hidden. A client with a scope is held to it before and after every tool (`agents/scope.rs`): only tools placed there run at all (`run_command`, `service`, the Drafts list, rules, files across mailboxes and anything added later are refused); list and search tools answer only visible rows, without totals, and say `"scoped":true`; a tool that names a hidden conversation is refused in the same words as for one that doesn't exist; `update_conversations` takes explicit ids only; drafts, sends and undo work on what the client itself made since the service started. When a limit can't be worked out, nothing is answered. `get_agent_scope` (read) answers a client's scope; `set_agent_scope` (manage) can only narrow one. A scope binds a client id: a program that runs as the person and launches the bridge under another id has that id's access.
 
 ### Desktop settings and views
 
@@ -704,7 +712,9 @@ MCP `tools/list` and `inboxctl help GROUP --json` are projections of the same re
 | `service` | by route | the routes Settings uses for Macs, remote access and devices; never `/api/password` or `/api/agents` |
 | `add_account` | manage | Microsoft, and Google with `CRYPT_GOOGLE_SIGN_IN=1` or for an account already signed in with Google: answers the sign-in link for the person to open, at once. Otherwise Google answers the app-password route (`add_imap_account` with Gmail's servers) |
 | `sign_in_status` | read | how that sign-in went |
-| `list_hooks`, `set_hooks` | read, manage | what runs when new mail comes in (below) |
+| `list_hooks`, `hook_runs` | read | the hooks, and their last 50 runs: state, exit code or HTTP status, duration, output (below) |
+| `upsert_hook`, `remove_hook`, `test_hook`, `set_hooks` | manage | add or replace one hook, remove one, fire a sample event at one, clear them all |
+| `get_agent_scope`, `set_agent_scope` | read, manage | which mail an agent may see; narrowing it (above) |
 | `list_actions`, `set_actions` | read, manage | the person's own buttons in the app (below) |
 
 Conversation rows include `message_count` and four booleans: `last_sender_is_me` recognizes configured addresses and aliases; `has_unsubscribe` checks the latest message’s List-Unsubscribe header; `is_automated` also considers the reader’s machine-mail classifier; `awaiting_my_reply` marks recent unanswered questions in the inbox, excluding automated mail.
@@ -715,19 +725,30 @@ From a shell, `inboxctl --profile P tool NAME '{"…":…}'` runs any of these a
 
 Several Macs: each Mac's agents, and what each may do, are that Mac's own. What an agent changes goes through this Mac's engine, which hands it on as the app's changes are; a send goes from this Mac.
 
-### Hooks: when new mail comes in
+### Hooks: when something happens to mail
 
-A hook runs something once for each new message it matches: a command on this Mac, a POST to a loopback URL, or a prompt to an OpenCode session on this Mac. They are kept in the profile's `hooks.json`, written by the person; a Manage client can clear them with a confirmed empty collection:
+A hook runs something once for each event it matches: a command on this Mac, a POST to a URL, or a prompt to an OpenCode session on this Mac. There are none by default. They are kept in the profile's `hooks.json` (0600), written by the person, or one at a time by a Manage client with `upsert_hook` (`set_hooks` only clears them):
 
     {"hooks":[
-      {"name":"Ana to my session","when":{"from":"ana@example.com"},
+      {"name":"Ana to my session","on":["mail.arrived"],"when":{"from":"ana@example.com"},
        "run":{"opencode":{"session":"ses_…","prompt":"Ana wrote; summarise it for me."}}},
-      {"name":"Invoices","when":{"search":"subject:invoice"},"run":{"command":["/usr/local/bin/file-invoice"]}},
-      {"name":"Everything","when":{},"run":{"url":"http://127.0.0.1:8123/mail"},"off":false}]}
+      {"name":"Done in Feed","on":["mail.archived"],"when":{"split":"feed"},"run":{"command":["/usr/local/bin/log-done"]}},
+      {"name":"Everything","on":["mail.starred","mail.labeled"],"run":{"url":"http://127.0.0.1:8123/mail"},"off":false}],
+     "allow_urls":["https://hooks.example.com/crypt/"]}
 
-`when` matches on every key it has: `from` (an address, or `@domain`), `label` (a label or folder, by name or id), `search` (the app's search words), `important` (true: Important; false: Other); none matches every new message. New mail is the engine's arrivals (unread, in an inbox, after the account first caught up, never the person's own), so a hook fires on the Mac that fetched the message from its server, never on one that copied it from another Mac: once in the whole set of Macs. Nothing fires for mail that came before a hook existed.
+`on` names the events (`mail.arrived` alone when left out): `mail.arrived`, `mail.opened`, `mail.archived`, `mail.deleted`, `mail.replied`, `mail.sent`, `mail.starred`, `mail.labeled`, `mail.snoozed`. `when` matches on every key it has: `account`, `split` (important, feed, other), `from_contains`, `subject_contains`, `unread_only`, `from` (an address, or `@domain`), and for a hook on `mail.arrived` alone `label`, `search` and `important`; none matches every event. `by` is the client that wrote a hook with `upsert_hook`: it hears only of mail that client's scope lets it see, and a client with a scope lists and changes only its own hooks.
 
-A command gets `{"hook","message":{"conversation","account","message","from","address","subject","preview","arrived"}}` on stdin and `INBOX_RUN_KEY` in its environment, a minute to finish, and is never started twice for one message. A URL gets the same JSON as a POST with an `Idempotency-Key` that is the same on a retry. An OpenCode session is told the hook's `prompt`, then who wrote, the subject, the start of the message and its conversation id (to read with `read_conversation`); `"session":"new"` starts one each time. OpenCode is found through its own registration on this Mac, and is only used once the person has pressed Connect in Settings › OpenCode: until then the firing waits (for up to a day). What provably didn't arrive (nothing listening, the program couldn't start, OpenCode not running) is tried again after 30 s, 2 min, 10 min, 1 h and 6 h; what may have run is never run again by itself (a command found running when the service stopped is "Not sure it ran"). The last 200 firings are in `hooks-log.json`; `list_hooks` and Settings › Agents show them.
+Where events come from: `mail.arrived` is the engine's arrivals (unread, in an inbox, after the account first caught up, never the person's own), so it fires on the Mac that fetched the message, once in the whole set of Macs. `mail.sent` and `mail.replied` are sends the account's server accepted (a reply fires both). The rest are what a command through this service did (`inbox_engine::hooks`), whoever asked: the app, a device or an agent; a selection signals its first 50 conversations, and "select all" in a mailbox none. Nothing fires for what happened before a hook existed.
+
+A command gets the event on stdin, a URL as a POST body:
+
+    {"event":"mail.archived","hook":"Done in Feed","id":"mail.archived:1797003667862:1","at":"2026-12-11T15:41:07Z","test":false,
+     "message":{"account":"work","conversation":"…","message":null,"from":"Ada Example","address":"ada@example.com",
+                "subject":"…","preview":"…","unread":false,"split":"feed"}}
+
+`mail.arrived` adds `message.arrived` (and `message.message`, also its `id`); `mail.labeled` adds `label` and `label_id`; `mail.snoozed` adds `until`; `mail.sent` and `mail.replied` add `to`. There is never a message body or a credential in it. A command also has `INBOX_RUN_KEY` and `CRYPT_HOOK_EVENT` in its environment; a URL an `Idempotency-Key` that is the same on a retry, and `X-Crypt-Event`. A URL is http on this Mac (127.0.0.1 or [::1]), or one under an `allow_urls` entry, which only the person writes (https anywhere, or http on the tailnet). An OpenCode session is told the hook's `prompt`, then what happened, who wrote, the subject, the start of the message and its conversation id; `"session":"new"` starts one each time, and it is only used once the person has pressed Connect in Settings › OpenCode (until then the firing waits, for up to a day).
+
+Hooks never hold up the app or sync: the hub drops a signal when the worker is behind, at most four run at once, and each is stopped after 15 seconds. What provably didn't arrive (nothing listening, the program couldn't start, OpenCode not running) is tried again after 30 s, 2 min, 10 min, 1 h and 6 h; what may have run is never run again by itself. `test_hook` fires one synthetic event (`"test":true`) at a hook and answers its state, exit code or HTTP status, duration, output and the exact JSON sent. The last 200 firings are in `hooks-log.json`; `hook_runs` answers the newest 50, and `list_hooks` and Settings › Agents each hook's last.
 
 ### Actions: the person's own buttons
 

@@ -164,7 +164,7 @@ impl Mail {
         if q.is_empty() || !self.command_verb().is_empty() || self.label_for().is_some() {
             return;
         }
-        let row = |group, label: String, event| Command { group, label, event, keys: &[], chord: None, checked: None };
+        let row = |group, label: String, event| Command { group, label, event, keys: Vec::new(), chord: None, checked: None };
         let search = |c: &Command| c.event == Event::FindWith(q.to_owned());
         match self.answer_shown() {
             Some(Shown::Answer(a, _)) => {
@@ -346,7 +346,7 @@ impl Mail {
         let day = clock.start_of_day(clock.now_ms);
         let hour = (clock.now_ms - day) / 3_600_000;
         // Off unless the person turned it on (Settings › Inbox, or an agent's set_morning_brief).
-        self.settings.morning_brief && (MORNING_FROM..MORNING_UNTIL).contains(&hour) && self.know.morning_gone != Some(day) && self.finder().is_none() && self.browse_place().is_none() && !self.cleaning() && !self.screening() && self.splits_on_screen()
+        self.settings.morning_brief && (MORNING_FROM..MORNING_UNTIL).contains(&hour) && self.know.morning_gone != Some(day) && self.finder().is_none() && self.browse_place().is_none() && !self.sender_overlay() && self.splits_on_screen()
     }
 
     /// The next requests to send: each kind's latest, one of each out at a time; the brief when

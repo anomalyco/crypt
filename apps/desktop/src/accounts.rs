@@ -207,7 +207,8 @@ pub fn from_engine(d: inbox_api::Discovery) -> Discovery {
         _ if unsure => Some(crate::words::fill(crate::words::NO_SERVER_FOUND, &[("domain", &domain)])),
         _ => None,
     };
-    Discovery { provider, source, note, open_server: srv || unsure || own_server || own_username, smtp, by_password, id: d.provider_id, no_imap: d.reason == Some("noImap") }
+    let bridge = d.reason == Some("bridgeRequired");
+    Discovery { provider, source, note, open_server: srv || unsure || own_server || own_username || bridge, smtp, by_password, id: d.provider_id, no_imap: d.reason == Some("noImap") }
 }
 
 /// A test profile's Gmail servers are its stand-in's (INBOX_GMAIL_IMAP and INBOX_GMAIL_SMTP,
@@ -1255,8 +1256,12 @@ mod catalog {
             let want = if bridge { crate::words::BRIDGE.to_owned() } else { p.note.map_or_else(|| crate::words::fill(crate::words::NO_IMAP, &[("name", p.name)]), str::to_owned) };
             assert_eq!(d.note.as_deref(), Some(want.as_str()), "{}", p.id);
             assert_eq!(d.no_imap, !bridge, "{}", p.id);
-            assert!(matches!(&d.provider, Provider::Imap { host, .. } if host.is_empty()), "{}: no server", p.id);
-            assert!(d.smtp.is_none(), "{}: no outgoing server", p.id);
+            if bridge && p.imap.is_some() {
+                assert!(d.open_server, "{}: bridge opens server details", p.id);
+            } else {
+                assert!(matches!(&d.provider, Provider::Imap { host, .. } if host.is_empty()), "{}: no server", p.id);
+                assert!(d.smtp.is_none(), "{}: no outgoing server", p.id);
+            }
             if bridge {
                 bridges += 1;
             } else {

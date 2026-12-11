@@ -1912,8 +1912,11 @@ fn dispatch(cl: &mut Client, c: &[&str], path: &Path) -> Result<()> {
                 "keep" => Some(e::SenderChoiceKind::Keep),
                 "yes" => Some(e::SenderChoiceKind::Yes),
                 "no" => Some(e::SenderChoiceKind::No),
+                "important" => Some(e::SenderChoiceKind::Important),
+                "feed" => Some(e::SenderChoiceKind::Feed),
+                "other" => Some(e::SenderChoiceKind::Other),
                 "none" => None,
-                _ => return Err("sender ACCOUNT ADDRESS keep|yes|no|none".into()),
+                _ => return Err("sender ACCOUNT ADDRESS keep|yes|no|important|feed|other|none".into()),
             };
             cl.ask(e::Command::SenderChoice { account: account.to_string(), sender: sender.to_string(), choice })?;
             println!("sender={sender} choice={choice:?}");

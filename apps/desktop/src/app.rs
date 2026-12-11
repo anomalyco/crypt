@@ -120,6 +120,10 @@ pub struct App {
     quiet_back: bool,
     /// The window's width as the view last laid it out (0 before the first frame).
     pub window_width: std::cell::Cell<f32>,
+    /// Split view (shell/split.rs): where its divider is being dragged to, and whether the
+    /// window last laid out had Split's room.
+    pub split_drag: std::cell::Cell<Option<f32>>,
+    pub split_fits: std::cell::Cell<Option<bool>>,
     /// The reader's height as the last frame laid it out (the window less the band).
     pub window_height: std::cell::Cell<f32>,
     /// A key to give the keys to at the next poll (asked for where there was no Tx).
@@ -337,6 +341,8 @@ impl App {
         };
         // A person's theme files: read now, so the first frame is drawn in the chosen one, and
         // watched from here on.
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::keybindings::start(&profile.path);
         crate::themes::start(&profile.path, profile.disposable, {
             let slot = waker.clone();
             Arc::new(move || {
@@ -416,6 +422,8 @@ impl App {
             placed: None,
             quiet_back: false,
             window_width: std::cell::Cell::new(0.0),
+            split_drag: std::cell::Cell::new(None),
+            split_fits: std::cell::Cell::new(None),
             window_height: std::cell::Cell::new(0.0),
             focus_next: None,
             asked: None,
@@ -496,6 +504,7 @@ impl App {
         // and the screener's.
         app.ask_opencode();
         app.mail.screen_refresh();
+        app.mail.suggest_refresh();
         app.native.prefs = mac.unwrap_or_default();
         // The mailbox the person left, before the first list is asked for (`native::session`).
         crate::native::begin(&mut app, session);
@@ -704,8 +713,8 @@ impl App {
     /// placed; else kept until the change that first draws it (`place_reader`). Asked for with no
     /// conversation open (a page read ahead under the cursor), it goes nowhere.
     fn place_page(&mut self, place: crate::mail::Opening, tx: &mut Tx) {
-        let Some(key) = self.mail.open_key().cloned() else { return };
-        if crate::shell::zen::reader_visible(self) {
+        let Some(key) = self.mail.shown_key().cloned() else { return };
+        if crate::shell::reader_drawn(self) {
             self.scroll_reader(&place, tx);
             self.placed = Some(key);
         } else {
@@ -730,12 +739,13 @@ impl App {
     /// six-message conversation opened at its first): a page read ahead under the cursor lands
     /// before the conversation opens, with no reader to place.
     fn place_reader(&mut self, tx: &mut Tx) {
-        let open = self.mail.open_key().filter(|_| !self.mail.composing_new()).cloned();
+        // (The open conversation, or the one Split view shows beside the list.)
+        let open = self.mail.shown_key().filter(|_| !self.mail.composing_new()).cloned();
         if self.reader_place.as_ref().is_some_and(|(k, _)| Some(k) != open.as_ref()) {
             self.reader_place = None;
         }
-        let Some(key) = open.filter(|_| crate::shell::zen::reader_visible(self)) else {
-            if self.mail.open_key().is_none() {
+        let Some(key) = open.filter(|_| crate::shell::reader_drawn(self)) else {
+            if self.mail.shown_key().is_none() {
                 self.placed = None;
             }
             return;
@@ -758,9 +768,9 @@ impl App {
         if m.cursor().is_some() || !m.list_shown() || *m.overlay() != Overlay::None || m.list().items().is_empty() || m.arriving() || (m.in_drafts() && m.finder().is_none()) {
             return None;
         }
-        let fx = self.mail.step(Event::Move(1), 0.0);
-        // Put there for the first key, not shown filled until one moves it.
-        self.mail.cursor_unshown();
+        // Put there for the first key, not shown filled until one moves it (nor chosen for
+        // Split view's reader: Mail::rest_cursor).
+        let fx = self.mail.rest_cursor();
         self.run(fx, None);
         self.rested = self.mail.cursor();
         self.mail.cursor().map(|i| crate::mail::item_key(&i))
@@ -1639,6 +1649,9 @@ impl App {
         let width = self.window_width.get();
         if width <= 0.0 {
             return None;
+        }
+        if crate::shell::split::active(self) {
+            return Some(crate::shell::split::reader_width(self, width));
         }
         Some(crate::shell::zen::arrange(self, width).main)
     }
@@ -5329,8 +5342,13 @@ impl Host for App {
         // cursor in every frame, never a smear of fills fading in and out.
         // So too when a row leaves under it (archive, delete, move): the next row is the
         // cursor the frame it takes the place (appearance 45).
-        if matches!(event, Event::Move(_) | Event::Point(_) | Event::Activate(_) | Event::Hover(..) | Event::Archive | Event::Delete | Event::MoveTo(_) | Event::Bound(..)) {
+        if matches!(event, Event::Move(_) | Event::Point(_) | Event::Activate(_) | Event::SplitShow(_) | Event::Hover(..) | Event::Archive | Event::Delete | Event::MoveTo(_) | Event::Bound(..)) {
             tx.color_motion(rune::Spring::NONE);
+        }
+        // Zen and Split take each other's place in one frame (shell/split.rs), and Split view's
+        // reader cuts to the row chosen.
+        if matches!(event, Event::SetViewLayout(_) | Event::ToggleViewLayout | Event::SplitShow(_)) {
+            tx.instant();
         }
         // Rows leave or come back by the person's hand: the lists that land after it keep that
         // motion going (shell/turn.rs).
@@ -5427,7 +5445,7 @@ impl Host for App {
             self.report_reader();
         }
         self.pump();
-        if self.mail.open_key().is_some() || was_open.is_some() {
+        if self.mail.shown_key().is_some() || was_open.is_some() {
             self.sync_html(false);
         }
         if let Some(key) = self.rest_cursor() {
@@ -7313,7 +7331,7 @@ pub(crate) fn init() -> App {
 /// Whether the layout shows the reader now: an open conversation, or the cursor's conversation
 /// it previews.
 fn reader_shown(mail: &Mail) -> bool {
-    mail.open_key().is_some()
+    mail.shown_key().is_some()
 }
 
 /// The person's Downloads folder, where a Save dialog for an attachment starts.

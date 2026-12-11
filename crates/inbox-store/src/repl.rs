@@ -1619,8 +1619,18 @@ fn apply_chunk(
     put_conversations(tx, a, &conversations)?;
     for (entry, part, original, readable) in bodies {
         let size = original.len() + readable.as_ref().map_or(0, String::len);
-        let cached: usize = tx.query_row("SELECT bytes FROM body_cache_bytes", [], |r| r.get(0))?;
-        if size > 16 * 1024 * 1024 || cached.saturating_add(size) > 512 * 1024 * 1024 {
+        if size > crate::body::MESSAGE_BODY_LIMIT
+            || crate::body::make_body_cache_room(
+                tx,
+                size,
+                a,
+                &entry,
+                None,
+                false,
+                crate::body::CacheLimits::DEFAULT,
+            )?
+            .is_none()
+        {
             continue;
         }
         tx.prepare("UPDATE parts SET original=?4,readable=?5 WHERE a=?1 AND entry=?2 AND id=?3 AND original IS NULL")?.execute(params![a,entry,part,original,readable])?;

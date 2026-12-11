@@ -61,6 +61,7 @@ thread_alias retired_google_label
 compose_draft compose_headers draft_saved draft_continues draft_cleanup
 submission ops patches local_actions local_fields write_group write_job write_patch move_witness
 server_attachment
+sender_signal adaptive_dismissal pinned_conversation watched_conversation filing_override
 "
 
 # Derived tables: rebuilt from the mail, the server or the clock, so a build may prune or rebuild

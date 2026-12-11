@@ -48,6 +48,10 @@ pub enum Answer {
     GoogleClientAdded(GoogleClient),
     /// Round 11: snoozed conversations.
     Snoozes(Vec<Snooze>),
+    /// Pinned conversation keys, most recently pinned first.
+    Pinned(Vec<Key>),
+    /// Watched conversation keys, most recently watched first.
+    Watched(Vec<Key>),
     /// Round 12: messages that could not be read.
     Unreadable(Vec<UnreadableMessage>),
     /// Round 12: a message's invitations.
@@ -206,6 +210,10 @@ pub enum Answer {
         on: bool,
         senders: Vec<SenderGroup>,
     },
+    /// Adaptive on-device triage recommendations, strongest first.
+    Recommendations(Vec<crate::adaptive::Recommendation>),
+    /// Learned per-sender behavioral engagement insights.
+    SenderInsights(Vec<crate::adaptive::SenderInsight>),
 }
 /// How this Mac's OpenCode connection stands, for Settings › OpenCode.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -341,4 +349,10 @@ pub enum SenderChoiceKind {
     Yes,
     /// The screener keeps their mail out of the inbox.
     No,
+    /// Route future mail from this sender to Important (People).
+    Important,
+    /// Route future mail from this sender to Feed (Newsletters).
+    Feed,
+    /// Route future mail from this sender to Other.
+    Other,
 }

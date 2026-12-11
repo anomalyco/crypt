@@ -95,15 +95,19 @@ fn frame(k: &Kit, height: f32, state: RowState, content: El) -> El {
     // colour instead.
     let fill = match state {
         RowState::Rest => None,
-        RowState::Selected => Some(i.hover),
+        // Picked: latched flat into the tray, a clear step of ink.
+        RowState::Selected => Some(i.selected),
         RowState::Focused => Some(i.list_cursor),
     };
-    let mut inner = row().key("row").w_full().h(height - 2.0 * FILL_INSET).pl(f::pad()).pr(f::end() - f::inset()).radius(8.0).cursor(rune::Cursor::Pointer).child(content.a11y_hidden());
+    let mut inner = row().key("row").w_full().h(height - 2.0 * FILL_INSET).pl(f::pad()).pr(f::end() - f::inset()).radius(theme::depth::row()).cursor(rune::Cursor::Pointer).child(content.a11y_hidden());
     let mut joins = Vec::new();
     if let Some(color) = fill {
-        inner = inner.fill(color);
+        // The cursor's row is lifted a hair off the tray (theme::craft::lift) where it stands
+        // alone; one that meets picked rows keeps their band's flat fill.
+        inner = if state == RowState::Focused && !above { theme::craft::lift(inner, k.dark, color) } else { inner.fill(color) };
         if above || below {
-            let (top, bottom) = (if above { 0.0 } else { 8.0 }, if below { 0.0 } else { 8.0 });
+            let r = theme::depth::row();
+            let (top, bottom) = (if above { 0.0 } else { r }, if below { 0.0 } else { r });
             inner = inner.corners([top, top, bottom, bottom]);
         }
         let join = |top: bool| el().pin(Some(f::inset()), top.then_some(0.0), Some(f::inset()), (!top).then_some(0.0)).h(FILL_INSET).fill(color).a11y_hidden();
@@ -126,13 +130,13 @@ pub fn hold_words<'a>(mail: &'a Mail, key: &inbox_api::Key) -> Option<&'a str> {
 /// isn't one of them: the row says that as account_mark says (beside the sender's tooltip, the
 /// row's label and the reader: acceptance O2). Returns None when empty so ~85% of rows avoid an
 /// empty flexbox node.
-fn marks<S: Host>(k: &Kit, mail: &Mail, t: &Summary) -> Option<El> {
+pub(super) fn marks<S: Host>(k: &Kit, mail: &Mail, t: &Summary) -> Option<El> {
     let sending = mail.sending_in(&t.key);
     let draft = sending.is_none() && (t.facts.draft || mail.has_draft(&t.key));
     // A fresh sign-in's own action while several are (parts/signin.rs), in its code's place.
     let glance = crate::parts::signin::row_action::<S>(k, mail, t).or_else(|| crate::parts::glance::row_mark(k, mail, t));
     let back_at = mail.back_at(&t.key);
-    if sending.is_none() && !draft && back_at.is_none() && glance.is_none() && !t.facts.attachment && !t.facts.starred {
+    if sending.is_none() && !draft && back_at.is_none() && glance.is_none() && !t.facts.attachment && !t.facts.starred && !t.pinned {
         return None;
     }
     let i = theme::ink(k.dark);
@@ -154,6 +158,9 @@ fn marks<S: Host>(k: &Kit, mail: &Mail, t: &Summary) -> Option<El> {
     r = r.children(glance);
     if t.facts.attachment {
         r = r.child(icon(&icons::PAPERCLIP, 14.0).color(i.faint));
+    }
+    if t.pinned {
+        r = r.child(icon(&icons::PIN, 12.0).color(i.muted));
     }
     if t.facts.starred {
         r = r.child(icon(&glyphs::STAR_FILLED, 13.0).color(i.muted));
@@ -290,7 +297,7 @@ fn account_initial(mail: &Mail, name: &str) -> String {
 
 /// The account's word at the row's end (AccountMark::Word, and Exceptions for all but the first
 /// account), or None.
-fn account_word(mail: &Mail, t: &Summary, marks: bool) -> Option<String> {
+pub(super) fn account_word(mail: &Mail, t: &Summary, marks: bool) -> Option<String> {
     if !marks {
         return None;
     }
@@ -362,7 +369,7 @@ fn subject_clearly_overflows(subject: &str, sz: f32, need_room: f32) -> bool {
 
 /// Strips invisible email preheader padding characters (e.g. `&#847;&zwnj;&nbsp;`) that marketing
 /// mail inserts into preview text and that trigger costly CoreText fallback font scans.
-fn clean_preview(s: &str) -> std::borrow::Cow<'_, str> {
+pub(super) fn clean_preview(s: &str) -> std::borrow::Cow<'_, str> {
     let is_pad = |c: char| matches!(c, '\u{00AD}' | '\u{034F}' | '\u{200B}' | '\u{200C}' | '\u{FEFF}');
     if !s.chars().any(is_pad) {
         return std::borrow::Cow::Borrowed(s);

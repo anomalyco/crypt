@@ -107,14 +107,16 @@ fn button<S: Host>(k: &Kit, key: &str, say: (&str, &[&str]), spoken: String, key
         .px(10.0)
         .gap(8.0)
         .center_y()
-        .radius(7.0)
+        .radius(theme::depth::inner(theme::craft::KEY, 2.0))
         .focusable(true)
         .focus_ring(2.0, 1.0, i.accent)
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
         .cursor(rune::Cursor::Pointer)
         .child(words_in(say.0, say.1, ink));
-    b = if primary { b.fill(i.primary).border(1.0, i.primary_edge) } else { b.border(1.0, i.edge) };
-    if let Some(h) = keys.filter(|_| !f::touch()) {
+    // Keys (theme::craft): the newest sign-in's own action the solid one.
+    b = theme::craft::press(if primary { theme::craft::primary(b, k.dark) } else { theme::craft::key(b, k.dark) });
+    // (Split view's column has room for the words alone.)
+    if let Some(h) = keys.filter(|_| !f::touch() && !f::split()) {
         b = b.child(text(caps(h)).font(ty::META).color(hint).a11y_hidden());
     }
     k.interactive(b.on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(event.clone(), tx)))
@@ -168,9 +170,12 @@ pub fn strip(s: &App, k: &Kit) -> Option<El> {
         .pr(8.0)
         .gap(10.0)
         .center_y()
-        .radius(10.0)
-        .fill(i.raised)
-        .border(1.0, i.edge);
+        // One quiet row at the tray's top: a tone of the tray's own ink with the rows' corners
+        // (concentric with the tray's), no edge and no light of its own. A second edged card
+        // 6 pt inside the tray's corner made two hairlines turn through it a hair apart, and the
+        // corner read as pinched.
+        .radius(theme::depth::row())
+        .fill(i.tray);
     if many {
         line = line.child(
             row()
@@ -179,14 +184,17 @@ pub fn strip(s: &App, k: &Kit) -> Option<El> {
                 .center_y()
                 .a11y_hidden()
                 .child(text(format!("{} sign-ins", all.len())).font(weight(ty::UI, 620.0)).color(i.text))
-                .child(text("· newest:").font(ty::UI).color(i.muted)),
+                // (Not in Split view's column: the newest's own name has what room there is.)
+                .children((!f::split()).then(|| text("· newest:").font(ty::UI).color(i.muted))),
         );
     }
     line = line.child(text(title(&f.sign)).key("signin-title").font(weight(ty::UI, if many { 540.0 } else { 620.0 })).color(i.text).truncate().shrink().min_w(0.0).a11y_hidden());
     if let Some(code) = &f.sign.code {
         line = line.child(text(words::shown(code)).key("signin-code").font(CODE).color(i.text).a11y_hidden());
     }
-    line = line.child(text(detail(mail, f)).key("signin-detail").font(ty::UI).color(i.muted).truncate().grow(1.0).shrink().min_w(0.0).a11y_hidden());
+    // (Split view's column keeps the name and its action; where it's from and how long it lasts
+    // are in its row.)
+    line = line.child(if f::split() { rune::el().key("signin-detail").grow(1.0).min_w(0.0).a11y_hidden() } else { text(detail(mail, f)).key("signin-detail").font(ty::UI).color(i.muted).truncate().grow(1.0).shrink().min_w(0.0).a11y_hidden() });
     line = line.children(actions::<App>(k, f));
     let keys: Vec<inbox_api::Key> = all.iter().map(|f| f.key.clone()).collect();
     let (put_away, label) = if many {
@@ -195,7 +203,10 @@ pub fn strip(s: &App, k: &Kit) -> Option<El> {
         ("Put this sign-in away".to_owned(), format!("Sign-in: {}", spoken_label(mail, f)))
     };
     line = line.child(close(k, put_away, keys));
-    Some(row().key("signin-strip").role("region").label(label).w_full().px(f::inset()).pb(8.0).child(line).transition(rune::Transition::none()))
+    // Inset from the tray's top as from its sides, so its corners turn about the tray's own
+    // (it stood flush against the tray's top edge, a row's inset in from its sides only). The
+    // list's own air over its first row follows it.
+    Some(row().key("signin-strip").role("region").label(label).w_full().px(f::inset()).pt(f::inset()).child(line).transition(rune::Transition::none()))
 }
 
 /// Puts the strip's sign-ins away: their mail stays where it is.

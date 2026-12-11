@@ -19,6 +19,7 @@ pub struct ArrivalRow {
     pub endpoint: Option<String>,
     pub subject: String,
     pub preview: String,
+    pub watched: bool,
 }
 impl Store {
     pub(crate) fn init_arrivals(&self) -> Result<()> {
@@ -47,14 +48,29 @@ impl Store {
     /// The downloader also prepares inbox messages that were already marked read on delivery.
     pub fn inbox_arrivals(&self, after: i64, limit: usize, unread_only: bool) -> Result<(Vec<ArrivalRow>, i64)> {
         let last = self.newest_arrival()?;
+        let has_watched: bool = self
+            .db
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='watched_conversation')")?
+            .query_row([], |r| r.get(0))?;
+        let watched_expr = if has_watched {
+            "EXISTS(SELECT 1 FROM watched_conversation wc WHERE (wc.a,wc.conversation)=(e.a,e.conversation))"
+        } else {
+            "0"
+        };
         let rows = self
             .db
             .prepare(&format!(
-                "SELECT v.seq,v.a,v.entry,v.conversation,v.at_ms,e.date_ms,e.author,e.endpoint,c.title,e.preview FROM arrival v
+                "SELECT v.seq,v.a,v.entry,v.conversation,v.at_ms,e.date_ms,e.author,e.endpoint,c.title,e.preview,{watched_expr} FROM arrival v
                  JOIN entries e ON (e.a,e.id)=(v.a,v.entry) JOIN conversations c ON (c.a,c.id)=(e.a,e.conversation)
                  WHERE v.seq>?1 AND (NOT ?3 OR e.unread)
-                   AND EXISTS(SELECT 1 FROM memberships m JOIN collections b ON (b.a,b.id)=(m.a,m.box) WHERE (m.a,m.entry)=(e.a,e.id) AND b.role='inbox')
-                   AND {}
+                   AND (
+                     {watched_expr}
+                     OR (
+                       EXISTS(SELECT 1 FROM memberships m JOIN collections b ON (b.a,b.id)=(m.a,m.box) WHERE (m.a,m.entry)=(e.a,e.id) AND b.role='inbox')
+                       AND {}
+                     )
+                   )
+                   AND NOT EXISTS(SELECT 1 FROM memberships m JOIN collections b ON (b.a,b.id)=(m.a,m.box) WHERE (m.a,m.entry)=(e.a,e.id) AND b.role IN ('junk','trash'))
                    AND NOT EXISTS(SELECT 1 FROM collections b WHERE b.a=e.a AND b.role IN ('junk','trash') AND (SELECT p.desired FROM write_job j JOIN write_group g ON g.id=j.op JOIN write_patch p ON p.j=j.j WHERE j.entry=e.id AND g.a=e.a AND p.field='box:'||b.id AND j.state IN ('queued','handed','sending','uncertain','waiting','accepted') ORDER BY j.j DESC LIMIT 1))
                  ORDER BY v.seq LIMIT ?2",
                 crate::screener::IN_INBOX
@@ -71,6 +87,7 @@ impl Store {
                     endpoint: r.get(7)?,
                     subject: r.get(8)?,
                     preview: r.get(9)?,
+                    watched: r.get(10)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;

@@ -75,6 +75,15 @@ impl Worker {
         let f = inbox_mail::freeze_at(d, &name, &addr, clock.now_ms, clock.offset_s, &files).ok_or(Fault::Invalid)?;
         self.check_raw(&d.account, f.raw.len())?;
         let id = self.store.hold(d, f, &name, &addr, now(), check, 10_000)?;
+        if check.is_none()
+            && matches!(d.mode, ComposeMode::Reply | ComposeMode::ReplyAll)
+            && let Some(thread) = d.thread.as_deref()
+        {
+            crate::log::ok_or_note(
+                "adaptive: record reply",
+                self.store.record_conversation_replied(&d.account, thread, now()),
+            );
+        }
         self.changed(vec![d.account.clone()], vec![], true, false, false, false)?;
         Ok(self.store.outgoing(id)?)
     }

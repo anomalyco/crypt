@@ -30,11 +30,14 @@ const QUERY: rune::TextStyle = rune::TextStyle::new(20.0, 400.0).lh(26.0);
 /// The conversation band's menu button.
 const MORE_KEY: &str = "conversation-more";
 
-/// A 32 point glyph button for a band, with its name and keys in the tooltip.
+/// A 32 point glyph button for a band or the bar at the foot, with its name and keys in the
+/// tooltip: a key (theme::craft) that gives under a press; the one that's on is latched into a
+/// well.
 pub fn glyph_button(k: &Kit, key: &str, glyph: &'static rune::Icon, label: &str, keys: Option<String>, on: bool, event: Event) -> El {
     let i = theme::ink(k.dark);
     let content = row().w(f::target()).h(f::target()).center().child(icon(glyph, 16.0).color(if on { i.text } else { i.muted }).a11y_hidden());
-    let b = bar::button::<App>(k, key, label, on, content, event).h(f::target()).help(label.to_owned());
+    let b = bar::button::<App>(k, key, label, false, content, event).h(f::target()).help(label.to_owned());
+    let b = if on { theme::craft::well(b, k.dark) } else { theme::craft::press(theme::craft::key(b, k.dark)) };
     match keys {
         Some(sc) => b.shortcut_hint(sc),
         None => b,
@@ -340,7 +343,7 @@ pub fn find_results(s: &App, k: &Kit) -> El {
                 .h(32.0)
                 .pl(f::text_x() - f::inset())
                 .center_y()
-                .radius(8.0)
+                .radius(theme::depth::row())
                 .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
                 .cursor(rune::Cursor::Pointer)
                 .child(text(shown.clone()).font(ty::ROW).color(i.text).truncate().a11y_hidden())
@@ -374,7 +377,7 @@ pub fn find_results(s: &App, k: &Kit) -> El {
                 .pl(f::dot_x() - f::inset() - 8.0)
                 .gap(f::dot() / 2.0 - 8.0)
                 .center_y()
-                .radius(8.0)
+                .radius(theme::depth::row())
                 .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
                 .cursor(rune::Cursor::Pointer)
                 .child(crate::parts::mark::avatar(k, &e.name, 16.0))
@@ -412,7 +415,7 @@ pub fn find_results(s: &App, k: &Kit) -> El {
                     .pl(f::text_x() - 26.0)
                     .gap(10.0)
                     .center_y()
-                    .radius(8.0)
+                    .radius(theme::depth::row())
                     .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
                     .cursor(rune::Cursor::Pointer)
                     .child(icon(&glyphs::SEARCH, 14.0).color(i.faint).a11y_hidden())
@@ -591,18 +594,17 @@ fn small_button(k: &Kit, key: String, words: &str, event: Event) -> El {
         .key(key)
         .role("button")
         .label(words.to_owned())
-        .h(28.0)
-        .px(10.0)
+        .h(f::target())
+        .px(12.0)
         .center_y()
-        .radius(7.0)
-        .fill(i.chip)
+        .radius(theme::craft::KEY)
         .focusable(true)
         .focus_ring(2.0, 1.0, i.accent)
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
         .cursor(rune::Cursor::Pointer)
         .child(text(words.to_owned()).font(weight(ty::UI, 520.0)).color(i.text).a11y_hidden())
         .on_press_tx(move |s: &mut App, tx: &mut Tx| s.send(event.clone(), tx));
-    k.interactive(b)
+    k.interactive(theme::craft::press(theme::craft::key(b, k.dark)))
 }
 
 /// Messages on their way or of unknown fate, as rows: to whom, the subject, where it stands
@@ -803,7 +805,7 @@ pub fn more_button(k: &Kit, key: inbox_api::Key) -> El {
         .on_press_tx(move |s: &mut App, tx: &mut Tx| {
             list::open_menu::<App>(&s.mail, &key, MORE_KEY.into(), tx);
         });
-    k.interactive(b)
+    k.interactive(theme::craft::press(theme::craft::key(b, k.dark)))
 }
 
 /// A problem with the mail coming in that lasts: an account's, or the Mac being offline.
@@ -888,7 +890,7 @@ pub fn selection_bar(s: &App, k: &Kit) -> Option<El> {
     let can = |f: fn(&crate::mail::dir::Rights) -> bool| mail.picked().iter().any(|key| !held(key) || f(&mail.rights(key)));
     let actions = row()
         .key("pick-actions")
-        .gap(2.0)
+        .gap(6.0)
         .center_y()
         .children(can(|r| r.archive).then(|| glyph_button(k, "pick-archive", &icons::ARCHIVE, &format!("{} ({n})", crate::words::ARCHIVE), Some("E".into()), false, Event::Archive).transition(super::dock::fade())))
         .children(can(|r| r.trash).then(|| glyph_button(k, "pick-delete", &icons::TRASH, &format!("Delete {n}"), Some("#".into()), false, Event::Delete).transition(super::dock::fade())))

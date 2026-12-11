@@ -13,6 +13,7 @@ use crate::host::Host;
 use crate::mail::rules::{self as m, Act, Field, Then, When};
 use crate::mail::{Event, Mail};
 use crate::theme::{self, ty, weight};
+use crate::theme::Craft as _;
 use crate::words as w;
 
 /// The kind choices' width, so the fields beside them start on one edge.
@@ -60,7 +61,7 @@ fn button<S: Host>(k: &Kit, key: &str, label: &str, strong: bool, enabled: bool,
                 .a11y_hidden(),
         );
     if strong {
-        b = b.fill(i.chip);
+        b = b.craft_key(k.dark);
     }
     if !enabled {
         return b.disabled(true).layer_opacity(0.5);
@@ -80,8 +81,7 @@ fn primary<S: Host>(k: &Kit, label: &str, enabled: bool) -> El {
         .px(14.0)
         .center()
         .radius(8.0)
-        .fill(i.primary)
-        .border(1.0, i.primary_edge)
+        .craft_primary(k.dark)
         .focusable(enabled)
         .focus_ring(2.0, 2.0, i.accent)
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
@@ -611,7 +611,7 @@ fn foot<S: Host>(k: &Kit, mail: &Mail, s: &m::Sheet) -> El {
             .px(12.0)
             .center()
             .radius(8.0)
-            .fill(i.chip)
+            .craft_key(k.dark)
             .focusable(true)
             .focus_ring(2.0, 1.0, i.accent)
             .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
@@ -687,15 +687,49 @@ pub fn section<S: Host>(k: &Kit, mail: &Mail) -> El {
     let Some(kept) = rules.kept.as_ref() else {
         return c;
     };
-    if kept.rules.is_empty() {
-        return c.child(note(
+    let cold_on = kept
+        .rules
+        .iter()
+        .find(|r| r.id == r::COLD_SALES_TEMPLATE_ID)
+        .is_some_and(|r| r.on);
+    let cold_row = row()
+        .key("rule-template-cold-sales")
+        .role("listitem")
+        .label("Quiet cold sales outreach")
+        .w_full()
+        .min_h(44.0)
+        .px(24.0)
+        .gap(12.0)
+        .center_y()
+        .justify_between()
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text("Quiet cold sales outreach").font(ty::CONTROL).color(i.text).a11y_hidden())
+                .child(text("Routes deterministic cold-sales mail to Other (never Spam or Trash).").font(ty::META).color(i.muted).wrap().a11y_hidden()),
+        )
+        .child(button::<S>(
+            k,
+            "rule-template-cold-sales-toggle",
+            if cold_on { "On · Turn off" } else { "Turn on" },
+            cold_on,
+            true,
+            Act::ToggleColdSales,
+        ));
+    c = c.child(cold_row);
+    let has_custom = kept.rules.iter().any(|r| r.id != r::COLD_SALES_TEMPLATE_ID);
+    if !has_custom {
+        c = c.child(note(
             k,
             "rules-none",
             "Rules act on new mail as it arrives. Anything one does can be undone here.",
         ));
     }
     let mut list = col().key("rule-list").w_full().px(12.0).role("list");
-    for rule in &kept.rules {
+    for rule in kept.rules.iter().filter(|r| r.id != r::COLD_SALES_TEMPLATE_ID) {
         let summary = r::summary(&rule.when, &rule.then);
         let id = rule.id.clone();
         let words = row()

@@ -70,6 +70,9 @@ pub enum Condition {
     List,
     /// It has a file attached.
     Attachment,
+    /// Deterministic cold-sales outreach (first-time external sender with 0 prior replies +
+    /// outreach opt-out phrase / tracking pixel / known outbound sales mailer header).
+    Outreach,
 }
 
 /// One thing a rule does, each of it undoable.
@@ -87,6 +90,8 @@ pub enum Action {
     /// Remind me: out of the inbox until this time, said as a person says it ("tomorrow 9", "in 3
     /// days", "monday"), read when the rule acts (`LocalClock::parse_when`).
     Remind(String),
+    /// Quiet to Other split (never Spam or Trash, so nothing is lost).
+    Quiet,
 }
 
 /// A rule as kept.
@@ -123,6 +128,8 @@ pub struct Facts {
     pub attachment: bool,
     /// The start of its text (up to 2,000 characters), or empty when it isn't here.
     pub text: String,
+    /// Deterministic cold-sales outreach heuristic verdict (zero AI).
+    pub cold_outreach: bool,
 }
 
 /// One time a rule acted, over one conversation or many.
@@ -295,7 +302,7 @@ fn verb_first(ws: &[String]) -> Option<(String, String)> {
     let verb = bare(ws.first()?);
     let rest = &ws[1..];
     match verb.as_str() {
-        "archive" | "star" => Some((rest.join(" "), verb)),
+        "archive" | "star" | "quiet" => Some((rest.join(" "), verb)),
         "mark" => {
             let last = bare(rest.last()?);
             if !matches!(last.as_str(), "read" | "done") {
@@ -398,8 +405,19 @@ fn flush(gap: &mut Vec<String>, unread: &mut Vec<String>) {
     }
 }
 
+/// "cold sales outreach", "cold outreach", "cold sales".
+const COLD_OUTREACH: [&[&str]; 4] = [
+    &["cold", "sales", "outreach"],
+    &["cold", "sales", "email"],
+    &["cold", "outreach"],
+    &["cold", "sales"],
+];
+
 /// What condition starts at this word, and how many words it takes.
 fn condition_at(words: &[String], at: usize) -> Option<(Condition, usize)> {
+    if let Some(used) = said_at(words, at, &COLD_OUTREACH) {
+        return Some((Condition::Outreach, used));
+    }
     // A list before "from": "from a list" is the list itself, not a sender called "a".
     if let Some(used) = said_at(words, at, &LISTS) {
         return Some((Condition::List, used));
@@ -760,6 +778,8 @@ fn action(phrase: &[String]) -> Option<Action> {
         "label" | "tag" => label(rest, &["as", "with"]),
         "file" => label(rest, &["under", "in", "into"]),
         "put" => label(rest, &["in", "into"]),
+        "quiet" if alone(phrase) => Some(Action::Quiet),
+        "move" if is_phrase(phrase, "move to other") || is_phrase(phrase, "move it to other") => Some(Action::Quiet),
         "move" => label(rest, &["to", "into"]),
         "archive" if alone(phrase) => Some(Action::Done),
         "star" | "flag" if alone(phrase) => Some(Action::Star),
@@ -873,6 +893,7 @@ pub fn matches(when: &[Condition], f: &Facts) -> bool {
             Condition::Kind(k) => f.kind == *k,
             Condition::List => f.list,
             Condition::Attachment => f.attachment,
+            Condition::Outreach => f.cold_outreach,
         })
 }
 
@@ -886,6 +907,7 @@ pub fn describe_when(c: &Condition) -> String {
         Condition::Kind(k) => k.name().to_owned(),
         Condition::List => "Sent to a mailing list".to_owned(),
         Condition::Attachment => "It has a file attached".to_owned(),
+        Condition::Outreach => "Cold sales outreach".to_owned(),
     }
 }
 
@@ -897,6 +919,7 @@ pub fn describe_action(a: &Action) -> String {
         Action::Star => "Star".to_owned(),
         Action::Read => "Mark as read".to_owned(),
         Action::Remind(x) => format!("Remind me {x}"),
+        Action::Quiet => "Move to Other".to_owned(),
     }
 }
 
@@ -908,6 +931,7 @@ pub fn describe_did(a: &Action) -> String {
         Action::Star => "Starred".to_owned(),
         Action::Read => "Marked as read".to_owned(),
         Action::Remind(x) => format!("Reminder {x}"),
+        Action::Quiet => "Moved to Other".to_owned(),
     }
 }
 
@@ -957,6 +981,146 @@ pub fn problem(rule: &Rule, when_ok: impl Fn(&str) -> bool) -> Option<RuleProble
         return Some(RuleProblem::NotATime);
     }
     None
+}
+
+/// Built-in Autopilot template id for the deterministic cold-sales outreach rule.
+pub const COLD_SALES_TEMPLATE_ID: &str = "builtin-quiet-cold-sales";
+
+/// Built-in toggleable Autopilot rule template that routes deterministic cold-sales outreach
+/// to `Other` (never Spam or Trash).
+pub fn cold_sales_template(on: bool) -> Rule {
+    Rule {
+        id: COLD_SALES_TEMPLATE_ID.to_owned(),
+        said: "Quiet cold sales outreach".to_owned(),
+        when: vec![Condition::Outreach],
+        then: vec![Action::Quiet],
+        account: None,
+        on,
+        revision: 1,
+        changed_ms: 0,
+    }
+}
+
+/// Deterministic signals extracted from headers, body and local history to detect cold sales
+/// outreach with zero AI / LLM involvement.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OutreachSignals {
+    /// True if the user has previously written to this sender or replied in this thread.
+    pub prior_reply: bool,
+    /// True if the sender is on the same non-freemail domain as the user's own account.
+    pub same_org: bool,
+    /// Lowercased sender address.
+    pub from_address: String,
+    /// Raw or concatenated header hints (X-Mailer, Message-ID, List-Unsubscribe, Return-Path, etc.).
+    pub headers: String,
+    /// Subject line.
+    pub subject: String,
+    /// Plain-text body or preview (first few KB).
+    pub text: String,
+    /// Whether the message HTML contains a tracking pixel or known open-tracker.
+    pub has_tracking_pixel: bool,
+}
+
+/// Known outbound sales sequencing mailers / header signatures.
+const SALES_MAILERS: &[&str] = &[
+    "apollo.io",
+    "apollomail",
+    "x-apollo-",
+    "outreach.io",
+    "x-outreach-",
+    "salesloft.com",
+    "x-salesloft-",
+    "instantly.ai",
+    "x-instantly-",
+    "smartlead.ai",
+    "x-smartlead-",
+    "lemlist.com",
+    "x-lemlist-",
+    "woodpecker.co",
+    "reply.io",
+    "mailshake.com",
+    "mixmax.com",
+    "x-mixmax-",
+    "yesware.com",
+    "x-yesware-",
+    "klenty.com",
+    "amplemarket.com",
+    "snov.io",
+    "x-hs-sales",
+    "sales.hubspot",
+];
+
+/// Explicit cold-outreach opt-out phrases in email bodies.
+const OUTREACH_OPT_OUT: &[&str] = &[
+    "opt out of future emails",
+    "opt-out of future emails",
+    "opt out of receiving",
+    "stop receiving these emails",
+    "stop receiving emails from me",
+    "stop receiving",
+    "unsubscribe from future emails",
+    "let me know if you'd rather not hear",
+    "let me know if you prefer not to hear",
+    "if you'd rather not hear from me",
+    "if you don't want to hear from me",
+    "reply stop",
+    "reply \"stop\"",
+    "reply 'stop'",
+    "remove me from your list",
+    "no longer want to receive",
+    "not the right person",
+    "click here to opt out",
+    "prefer not to be contacted",
+];
+
+/// Cold-outreach pitch phrases (only ever used alongside opt-out or tracking pixel, never alone).
+const COLD_PITCH_CUES: &[&str] = &[
+    "quick question",
+    "15 minutes",
+    "15-minute",
+    "quick call",
+    "quick chat",
+    "book a demo",
+    "schedule a quick",
+    "bumping this",
+    "circling back",
+    "just following up",
+    "reaching out because",
+    "worth a quick",
+    "open to a brief",
+];
+
+/// Pure deterministic cold-sales outreach classifier (zero AI).
+///
+/// Requires a first-time external sender (0 prior replies, not same org) PLUS either:
+/// - a known outbound sales sequencer header/mailer (Apollo, Outreach, Salesloft, Instantly, Smartlead, etc.), OR
+/// - an outreach opt-out phrase ("opt out of future emails", "stop receiving", etc.), OR
+/// - a tracking pixel combined with a cold-outreach pitch cue.
+pub fn is_cold_outreach(s: &OutreachSignals) -> bool {
+    if s.prior_reply || s.same_org {
+        return false;
+    }
+    let headers = s.headers.to_ascii_lowercase();
+    let from = s.from_address.to_ascii_lowercase();
+    let subject = s.subject.to_ascii_lowercase();
+    let text = s.text.to_ascii_lowercase();
+
+    let sales_mailer = SALES_MAILERS
+        .iter()
+        .any(|sig| headers.contains(sig) || from.contains(sig) || text.contains(sig));
+    if sales_mailer {
+        return true;
+    }
+
+    let opt_out = OUTREACH_OPT_OUT.iter().any(|p| text.contains(p));
+    if opt_out {
+        return true;
+    }
+
+    let pitch = COLD_PITCH_CUES
+        .iter()
+        .any(|p| subject.contains(p) || text.contains(p));
+    s.has_tracking_pixel && pitch
 }
 
 #[cfg(test)]
@@ -1066,5 +1230,66 @@ mod tests {
         for sentence in &said {
             let _ = read(sentence);
         }
+    }
+
+    #[test]
+    fn cold_outreach_heuristic_matches_sales_and_protects_known_senders() {
+        assert!(is_cold_outreach(&OutreachSignals {
+            prior_reply: false,
+            same_org: false,
+            from_address: "rep@outbound.example".into(),
+            headers: "X-Apollo-Sequence-Id: seq_123".into(),
+            subject: "Quick question about Crypt".into(),
+            text: "Hello, wanted to reach out.".into(),
+            has_tracking_pixel: false,
+        }));
+        assert!(is_cold_outreach(&OutreachSignals {
+            prior_reply: false,
+            same_org: false,
+            from_address: "sdr@vendor.example".into(),
+            headers: String::new(),
+            subject: "Scaling your outbound".into(),
+            text: "Hi there, if you want to opt out of future emails let me know.".into(),
+            has_tracking_pixel: false,
+        }));
+        assert!(is_cold_outreach(&OutreachSignals {
+            prior_reply: false,
+            same_org: false,
+            from_address: "rep@prospecting.example".into(),
+            headers: String::new(),
+            subject: "Quick question".into(),
+            text: "Do you have 15 minutes this week?".into(),
+            has_tracking_pixel: true,
+        }));
+        assert!(!is_cold_outreach(&OutreachSignals {
+            prior_reply: true,
+            same_org: false,
+            from_address: "rep@outbound.example".into(),
+            headers: "X-Outreach-Id: 999".into(),
+            subject: "Quick question".into(),
+            text: "opt out of future emails".into(),
+            has_tracking_pixel: true,
+        }));
+        assert!(!is_cold_outreach(&OutreachSignals {
+            prior_reply: false,
+            same_org: true,
+            from_address: "teammate@work.example".into(),
+            headers: String::new(),
+            subject: "Quick question".into(),
+            text: "Do you have 15 minutes?".into(),
+            has_tracking_pixel: true,
+        }));
+        assert!(!is_cold_outreach(&OutreachSignals {
+            prior_reply: false,
+            same_org: false,
+            from_address: "friend@example.org".into(),
+            headers: String::new(),
+            subject: "Loved Crypt!".into(),
+            text: "Just tried the beta and wanted to say thanks.".into(),
+            has_tracking_pixel: false,
+        }));
+        let tpl = cold_sales_template(true);
+        assert_eq!(tpl.when, vec![Condition::Outreach]);
+        assert_eq!(tpl.then, vec![Action::Quiet]);
     }
 }

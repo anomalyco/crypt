@@ -16,7 +16,7 @@ use crate::host::Host;
 use crate::layout::Layout;
 use crate::mail::{Event, Item, Mail, Overlay, row_item};
 use crate::parts::notice;
-use crate::parts::rows::{RowLook, RowState, column, placeholder};
+use crate::parts::rows::{RowLook, RowState, column, placeholder, split_row};
 use crate::theme::{self, frame};
 
 /// The list element's key.
@@ -29,7 +29,9 @@ pub const ROWS_KEY: &str = "message-rows";
 /// offscreen after going back (Density changed and back left the list 22 pt taller); a new key
 /// starts the heights afresh.
 pub fn rows_key(mail: &Mail) -> String {
-    format!("{ROWS_KEY}-{:?}-{:?}", mail.view().density, mail.settings().text_size)
+    // Split view's rows are another height again.
+    let split = if mail.split_on() { "-split" } else { "" };
+    format!("{ROWS_KEY}-{:?}-{:?}{split}", mail.view().density, mail.settings().text_size)
 }
 /// The row that stands in for an emptied list.
 const EMPTY_KEY: &str = "empty";
@@ -47,7 +49,7 @@ pub fn look(mail: &Mail) -> RowLook {
     let marks = !one && mail.directory().accounts.len() > 1;
     // Two lines a row on a phone's width.
     let narrow = frame::phone();
-    RowLook { layout, density: view.density, template: view.spec.template, marks, headings: true, narrow }
+    RowLook { layout, density: view.density, template: view.spec.template, marks, headings: true, narrow, split: mail.split_on() }
 }
 
 pub fn state_of(mail: &Mail, item: Option<&Item>) -> RowState {
@@ -121,7 +123,13 @@ fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
             column::set_joined(joined.0, joined.1);
             // A fresh sign-in's action on the row, and its spoken words (parts/signin.rs).
             let signin = mail.signin_row_state(&t.key);
-            let r = memo(key, (facts, state, look, style, draft, mail.directory().row_meta_rev, room, (mail.picking(), joined), signin), || column::thread_row::<S>(k, mail, t, look, state));
+            let r = if look.split {
+                // Split view's row, and whether its conversation is the one beside the list.
+                let beside = mail.split_key() == Some(&t.key);
+                memo(key, (facts, state, look, style, draft, mail.directory().row_meta_rev, beside, mail.picking(), signin), || split_row::thread_row::<S>(k, mail, t, look, state, beside))
+            } else {
+                memo(key, (facts, state, look, style, draft, mail.directory().row_meta_rev, room, (mail.picking(), joined), signin), || column::thread_row::<S>(k, mail, t, look, state))
+            };
             column::set_joined(false, false);
             if inside { col().w_full().pl(24.0).child(r) } else { r }
         }
@@ -191,6 +199,9 @@ fn build_row<S: Host>(k: &Kit, s: &S, i: usize, look: RowLook) -> El {
                     Event::PickTo(pick.clone())
                 } else if m.cmd || s.mail().picking() {
                     Event::TogglePickOf(pick.clone())
+                } else if s.mail().split_on() {
+                    // Split view: its conversation beside the list, the keys still the list's.
+                    Event::SplitShow(pick.clone())
                 } else {
                     Event::Activate(item.clone())
                 };
@@ -506,7 +517,7 @@ pub fn margin(look: RowLook, key: &str) -> f32 {
 }
 
 pub fn estimate(look: RowLook) -> f32 {
-    column::row_height(look.density, look.narrow)
+    if look.split { split_row::row_height(look.density) } else { column::row_height(look.density, look.narrow) }
 }
 
 /// How long the macOS display link stays warm after a trackpad/wheel scroll move so CoreVideo

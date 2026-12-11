@@ -415,7 +415,15 @@ pub(super) fn run(
                     }
                     // Cleanup's groups (inbox_store::senders).
                     Command::SenderGroups => Answer::SenderGroups(st.sender_groups(SENDER_GROUPS)?),
+                    Command::Recommendations { account, limit } => {
+                        Answer::Recommendations(st.recommendations(account.as_deref(), limit.clamp(1, 100), LocalClock::now().now_ms)?)
+                    }
+                    Command::SenderInsights { account, sender, limit } => {
+                        Answer::SenderInsights(st.sender_insights(account.as_deref(), sender.as_deref(), limit.clamp(1, 200), LocalClock::now().now_ms)?)
+                    }
                     Command::Quiet => Answer::Quiet(st.quiet()?),
+                    Command::Pinned => Answer::Pinned(st.pinned_keys()?.into_iter().map(|(a, id)| Key::new(a, id)).collect()),
+                    Command::WatchedThreads => Answer::Watched(st.watched_keys()?.into_iter().map(|(a, id)| Key::new(a, id)).collect()),
                     Command::Snoozes(account) => Answer::Snoozes(st.snoozes(account.as_deref())?),
                     Command::FollowUps(account) => Answer::FollowUps(st.followups(account.as_deref())?),
                     Command::NewMail { after, limit, .. } => Answer::Arrivals(new_mail(st, after, limit)?),
@@ -954,6 +962,7 @@ pub(super) fn new_mail(st: &Store, after: i64, limit: usize) -> Result<ArrivalPa
                 preview: inbox_store::text::preview(&v.preview, 200),
                 arrived_ms: v.at_ms,
                 date_ms: v.date_ms,
+                watched: v.watched,
             });
         }
         if complete || items.len() == limit {

@@ -727,13 +727,13 @@ pub(super) fn commands(s: &Mail) -> Vec<commands::Command> {
     if !s.browsing() {
         return Vec::new();
     }
-    let row = |group: Group, label: &str, act: Act, keys: &'static [Hotkey]| commands::Command { group, label: label.to_owned(), event: Event::Files(act), keys, chord: None, checked: None };
+    let row = |group: Group, label: &str, act: Act, keys: &'static [Hotkey]| commands::Command { group, label: label.to_owned(), event: Event::Files(act), keys: keys.to_vec(), chord: None, checked: None };
     let place = s.browse_place();
     let mut out = Vec::new();
     if place.is_some_and(|place| place.current().is_some()) {
         out.push(row(Group::Conversation, "Open file", Act::Open, OPEN));
         // Space is the grid's own key: the menu shows it as the chord.
-        out.push(commands::Command { group: Group::Conversation, label: "Quick Look".to_owned(), event: Event::Files(Act::Look), keys: &[], chord: Some("Space"), checked: None });
+        out.push(commands::Command { group: Group::Conversation, label: "Quick Look".to_owned(), event: Event::Files(Act::Look), keys: Vec::new(), chord: Some("Space"), checked: None });
         out.push(row(Group::Conversation, "Save file…", Act::Save, SAVE));
         out.push(row(Group::Conversation, "Open conversation", Act::Message, MESSAGE));
     }
@@ -754,7 +754,7 @@ pub(super) fn entries(s: &Mail) -> Vec<commands::Command> {
     if s.browsing() || s.composing_new() || *s.reply() != Reply::Closed {
         return Vec::new();
     }
-    let row = |group: Group, label: String, act: Act| commands::Command { group, label, event: Event::Files(act), keys: &[], chord: None, checked: None };
+    let row = |group: Group, label: String, act: Act| commands::Command { group, label, event: Event::Files(act), keys: Vec::new(), chord: None, checked: None };
     let mut out = Vec::new();
     let here = s.open_key().cloned().or_else(|| match s.cursor() {
         Some(Item::Thread(key)) if s.summary(&key).is_some_and(|summary| summary.facts.attachment) => Some(key),

@@ -91,6 +91,7 @@ async fn status(served: &Served, agents: &Agents, caller: &Caller) -> Result<Val
             "client": caller.client,
             "send": agents.clients.allows(&caller.client, Tier::Send),
             "manage": agents.clients.allows(&caller.client, Tier::Manage),
+            "limited": !caller.scope.is_open(),
         },
     });
     // A fault in either is this Mac's other business: status still answers without that part.

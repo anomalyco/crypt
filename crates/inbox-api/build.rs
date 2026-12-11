@@ -236,8 +236,8 @@ fn prepare(record: Record, trust_override: Option<Trust>, colored: bool, owners:
     }
     match record.kind {
         Kind::Imap if record.imap.is_none() || record.smtp.is_none() => refuse(problems, id, "kind imap needs both an imap and an smtp server"),
-        Kind::Google if record.imap.is_some() != record.smtp.is_some() => refuse(problems, id, "kind google has both servers or neither"),
-        Kind::Microsoft | Kind::Bridge | Kind::Unsupported if record.imap.is_some() || record.smtp.is_some() => {
+        Kind::Google | Kind::Bridge if record.imap.is_some() != record.smtp.is_some() => refuse(problems, id, format!("kind {} has both servers or neither", record.kind)),
+        Kind::Microsoft | Kind::Unsupported if record.imap.is_some() || record.smtp.is_some() => {
             refuse(problems, id, format!("kind {} has no servers", record.kind));
         }
         _ => {}

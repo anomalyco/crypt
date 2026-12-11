@@ -27,22 +27,23 @@ pub struct Action {
 /// can't-send account's conversations offer only what works.
 pub fn actions(t: &Summary, rights: Rights) -> Vec<Action> {
     let (starred, unread) = (t.facts.starred, t.facts.unread);
+    let pk = crate::keybindings::primary_key;
     let all = [
-        Action { word: "Reply", label: "Reply", icon: &icons::REPLY, key: Hotkey::plain(Key::Char('r')), event: Event::OpenReply },
-        Action { word: crate::words::DONE, label: crate::words::ARCHIVE, icon: &icons::ARCHIVE, key: Hotkey::plain(Key::Char('e')), event: Event::Archive },
-        Action { word: "Delete", label: "Delete", icon: &icons::TRASH, key: Hotkey::plain(Key::Char('#')), event: Event::Delete },
+        Action { word: "Reply", label: "Reply", icon: &icons::REPLY, key: pk("reply", Hotkey::plain(Key::Char('r'))), event: Event::OpenReply },
+        Action { word: crate::words::DONE, label: crate::words::ARCHIVE, icon: &icons::ARCHIVE, key: pk("archive", Hotkey::plain(Key::Char('e'))), event: Event::Archive },
+        Action { word: "Delete", label: "Delete", icon: &icons::TRASH, key: pk("delete", Hotkey::plain(Key::Char('#'))), event: Event::Delete },
         Action {
             word: "Star",
             label: if starred { "Unstar" } else { "Star" },
             icon: if starred { &glyphs::STAR_FILLED } else { &glyphs::STAR },
-            key: Hotkey::plain(Key::Char('s')),
+            key: pk("star", Hotkey::plain(Key::Char('s'))),
             event: Event::ToggleStar,
         },
         Action {
             word: "Unread",
             label: if unread { "Mark as read" } else { "Mark as unread" },
             icon: &icons::ENVELOPE,
-            key: Hotkey::plain(Key::Char('u')),
+            key: pk("read", Hotkey::plain(Key::Char('u'))),
             event: Event::ToggleRead,
         },
     ];
@@ -63,14 +64,14 @@ pub fn reading_actions(t: &Summary, rights: Rights, can_write: bool, group: bool
         if group {
             out.push(Action { word: "Reply all", label: "Reply all", icon: &REPLY_ALL, key: Hotkey::plain(Key::Enter), event: Event::Compose(crate::compose::Mode::ReplyAll) });
         }
-        out.push(Action { word: "Forward", label: "Forward", icon: &crate::parts::thread::FORWARD, key: Hotkey::plain(Key::Char('f')), event: Event::Compose(crate::compose::Mode::Forward) });
+        out.push(Action { word: "Forward", label: "Forward", icon: &crate::parts::thread::FORWARD, key: crate::keybindings::primary_key("forward", Hotkey::plain(Key::Char('f'))), event: Event::Compose(crate::compose::Mode::Forward) });
     } else if rights.reply {
         out.extend(rest.next());
     }
     out.extend(rest);
     // Labels or folders: the command menu, with the words for them typed.
     if rights.label {
-        out.push(Action { word: "Label", label: "Label…", icon: &crate::icons::TAG, key: Hotkey::plain(Key::Char('l')), event: Event::CommandsWith("Label as ".into()) });
+        out.push(Action { word: "Label", label: "Label…", icon: &crate::icons::TAG, key: crate::keybindings::primary_key("label", Hotkey::plain(Key::Char('l'))), event: Event::CommandsWith("Label as ".into()) });
     } else if rights.move_to {
         out.push(Action { word: "Move", label: "Move to…", icon: &glyphs::FOLDER, key: Hotkey::plain(Key::Char('v')), event: Event::CommandsWith("Move to ".into()) });
     }
@@ -107,7 +108,7 @@ pub fn position(mail: &Mail) -> Option<(usize, usize)> {
 fn step<S: Host>(k: &Kit, key: &str, glyph: &'static Icon, label: &str, keyname: &str, delta: i32) -> El {
     let i = theme::ink(k.dark);
     // A finger's target on a phone's width; the glyph stays its size.
-    let side = if theme::frame::touch() { theme::frame::target() } else { 30.0 };
+    let side = theme::frame::target();
     let b = row()
         .key(key.to_owned())
         .role("button")
@@ -122,7 +123,7 @@ fn step<S: Host>(k: &Kit, key: &str, glyph: &'static Icon, label: &str, keyname:
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
         .child(icon(glyph, 14.0).color(i.muted).a11y_hidden())
         .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(Event::Move(delta), tx));
-    k.interactive(b)
+    k.interactive(theme::craft::press(theme::craft::key(b, k.dark)))
 }
 
 /// Previous and next conversation, and where the open one stands among them ("Next
@@ -134,7 +135,7 @@ pub fn step_buttons<S: Host>(k: &Kit, mail: &Mail) -> Option<El> {
     let of = |label: &str, to: usize| if (1..=n).contains(&to) { format!("{label}, {} of {}", crate::mail::dir::grouped(to), crate::mail::dir::grouped(n)) } else { label.to_owned() };
     let previous = of("Previous conversation", at.saturating_sub(1));
     let next = of("Next conversation", at + 1);
-    Some(row().key("position").gap(2.0).center_y().child(step::<S>(k, "previous", &glyphs::CHEVRON_UP, &previous, "K", -1)).child(step::<S>(k, "next", &glyphs::CHEVRON_DOWN, &next, "J", 1)))
+    Some(row().key("position").gap(6.0).center_y().child(step::<S>(k, "previous", &glyphs::CHEVRON_UP, &previous, "K", -1)).child(step::<S>(k, "next", &glyphs::CHEVRON_DOWN, &next, "J", 1)))
 }
 
 /// Back, named for where it goes: "‹ Inbox", with Esc beside it where keys show.
@@ -155,7 +156,7 @@ pub fn back_glyph<S: Host>(k: &Kit, place: &str) -> El {
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
         .cursor(rune::Cursor::Pointer)
         .child(icon(&icons::BACK, 16.0).color(i.muted).a11y_hidden());
-    k.interactive(b).on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::Back, tx))
+    k.interactive(theme::craft::press(theme::craft::key(b, k.dark))).on_press_tx(|s: &mut S, tx: &mut Tx| s.send(Event::Back, tx))
 }
 
 fn quick<S: Host>(k: &Kit, key: &str, glyph: &'static Icon, label: &str, keyname: &str, events: Vec<Event>) -> El {

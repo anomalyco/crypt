@@ -33,7 +33,7 @@ pub(crate) fn definitions() -> Vec<Value> {
                     "dry_run": {"type":"boolean","default":false,"description":"Count and preview the selection without changing mail."},
                     "action": {
                         "type": "string",
-                        "enum": ["done", "inbox", "read", "unread", "star", "unstar", "trash", "spam", "not_spam", "untrash", "add_label", "remove_label", "move"],
+                        "enum": ["done", "inbox", "read", "unread", "star", "unstar", "pin", "unpin", "trash", "spam", "not_spam", "untrash", "add_label", "remove_label", "move"],
                         "description": "What to do with every one of them."
                     },
                     "label": {
@@ -136,10 +136,15 @@ async fn update_conversations(served: &Served, agents: &Agents, arguments: &Valu
     let args = object(arguments)?;
     let name = text(args, "action")?.ok_or_else(|| CallError::Invalid("action is needed.".into()))?;
     let label = text(args, "label")?;
+    let pin_action = match name {
+        "pin" => Some(true),
+        "unpin" => Some(false),
+        _ => None,
+    };
     // What every conversation gets; None for "inbox", which is each account's own inbox.
     let same = match name {
         "done" => Some(MailAction::Archive),
-        "inbox" | "untrash" => None,
+        "inbox" | "untrash" | "pin" | "unpin" => None,
         "read" => Some(MailAction::Read(true)),
         "unread" => Some(MailAction::Read(false)),
         "star" => Some(MailAction::Star(true)),
@@ -155,7 +160,7 @@ async fn update_conversations(served: &Served, agents: &Agents, arguments: &Valu
                 _ => MailAction::Move { collection: label.to_owned() },
             })
         }
-        _ => return Err(CallError::Invalid("action must be done, inbox, read, unread, star, unstar, trash, spam, not_spam, untrash, add_label, remove_label or move.".into())),
+        _ => return Err(CallError::Invalid("action must be done, inbox, read, unread, star, unstar, pin, unpin, trash, spam, not_spam, untrash, add_label, remove_label or move.".into())),
     };
     let query = text(args, "query")?;
     if query.is_some() == args.contains_key("conversations") {
@@ -216,6 +221,45 @@ async fn update_conversations(served: &Served, agents: &Agents, arguments: &Valu
         "untrash" => "@trash",
         _ => "@live",
     };
+    if let Some(pin_on) = pin_action {
+        let preview = match ask(
+            served,
+            Command::SubmitMailBatch {
+                preview: true,
+                scope: "@live".to_owned(),
+                conversations: conversations.clone(),
+                action: None,
+            },
+        )
+        .await
+        {
+            Ok(Answer::MailBatchPreview { count, rows }) => (count, rows),
+            Ok(_) => return Ok(refusal(fault_words(&Fault::Invalid))),
+            Err(fault) => return Ok(refusal(fault_words(&fault))),
+        };
+        if dry_run {
+            let items = preview.1.iter().map(|s| json!({
+                "id": s.key.id,
+                "from": s.facts.sender_address.as_ref().unwrap_or(&s.facts.sender),
+                "subject": s.facts.subject,
+                "date": iso(s.facts.date)
+            })).collect::<Vec<_>>();
+            return Ok(ok(json!({"count": preview.0, "preview": items})));
+        }
+        let keys: Vec<inbox_api::Key> = preview.1.iter().map(|s| s.key.clone()).collect();
+        if keys.is_empty() {
+            return Ok(ok(json!({"count": 0, "undo_id": null})));
+        }
+        return match ask(served, Command::Pin { keys: keys.clone(), on: pin_on }).await {
+            Ok(Answer::Action(op)) => {
+                let done: Vec<Value> = keys.iter().map(|k| json!({"id": k.id, "operation": op})).collect();
+                Ok(ok(json!({"count": done.len(), "undo_id": op, "done": done})))
+            }
+            Ok(Answer::NoChange) => Ok(ok(json!({"count": 0, "undo_id": null}))),
+            Ok(_) => Ok(refusal(fault_words(&Fault::Invalid))),
+            Err(fault) => Ok(refusal(fault_words(&fault))),
+        };
+    }
     // One durable transaction for the whole batch (one projection publish, one change notice),
     // including the durable undo bundle across accounts.
     let outcomes = match ask(
