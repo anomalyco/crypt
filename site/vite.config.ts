@@ -7,7 +7,7 @@ import { defineConfig, loadEnv, type Plugin } from "vite"
  * anoma.ly/crypt, so robots.txt belongs to anoma.ly's root and isn't shipped from here.
  */
 function crawlFiles(site: string, base: string, macChannel: string): Plugin {
-  const page = readFileSync(resolve(import.meta.dirname, "content/index.md"), "utf8").replaceAll("%VITE_MAC_CHANNEL%", macChannel)
+  const page = readFileSync(resolve(import.meta.dirname, "content/index.md"), "utf8").replaceAll("%VITE_MAC_CHANNEL%", macChannel).replaceAll("%VITE_SITE_URL%", site)
   const files: Record<string, string> = {
     "sitemap.xml": [
       `<?xml version="1.0" encoding="UTF-8"?>`,
@@ -35,6 +35,7 @@ function crawlFiles(site: string, base: string, macChannel: string): Plugin {
     ].join("\n"),
     "llms-full.txt": page,
     "index.md": page,
+    "install": readFileSync(resolve(import.meta.dirname, "../scripts/install/install-linux.sh"), "utf8"),
   }
   const type = (name: string) =>
     name.endsWith(".md") ? "text/markdown; charset=utf-8" : name.endsWith(".xml") ? "application/xml" : "text/plain; charset=utf-8"
