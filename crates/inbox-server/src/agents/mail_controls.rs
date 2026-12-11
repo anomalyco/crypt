@@ -316,6 +316,40 @@ pub(super) fn commands() -> Vec<Spec> {
         },
         Spec {
             group: "Mail",
+            name: "watch_thread",
+            description: "Watches or stops watching a conversation. Replies to a watched thread always notify, even when general notifications are muted or the thread is in Other.",
+            tier: Tier::Organize,
+            confirm: false,
+            schema: object(json!({
+                "account": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": ACCOUNT, "description": "The conversation's account id from list_accounts or list_mailboxes." },
+                "conversation": { "type": "string", "minLength": 1, "description": "A conversation id from list_conversations or search_mail." },
+                "on": { "type": "boolean", "default": true, "description": "true to watch the thread, false to stop watching." }
+            }), &["account", "conversation"]),
+            action: Action::Engine(|a| json!({ "WatchThread": {
+                "key": { "account": a["account"], "id": a["conversation"] },
+                "on": a["on"].as_bool().unwrap_or(true)
+            }})),
+        },
+        Spec {
+            group: "Mail",
+            name: "list_watched_threads",
+            description: "Lists all conversations currently marked as watched.",
+            tier: Tier::Read,
+            confirm: false,
+            schema: object(json!({}), &[]),
+            action: Action::Engine(|_| json!("WatchedThreads")),
+        },
+        Spec {
+            group: "Mail",
+            name: "list_pinned",
+            description: "Lists all conversations currently pinned to the top of their inbox/split.",
+            tier: Tier::Read,
+            confirm: false,
+            schema: object(json!({}), &[]),
+            action: Action::Engine(|_| json!("Pinned")),
+        },
+        Spec {
+            group: "Mail",
             name: "choose_sender",
             description: "Chooses what to do with a sender: keep (Cleanup leaves them out), yes (the screener lets their mail into the inbox), no (it keeps them out), or null to take the choice back.",
             tier: Tier::Manage,
@@ -323,11 +357,113 @@ pub(super) fn commands() -> Vec<Spec> {
             schema: object(json!({
                 "account": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": ACCOUNT, "description": "The sender's account id from list_accounts or list_mailboxes." },
                 "sender": { "type": "string", "minLength": 3, "maxLength": 320, "description": "The sender's address." },
-                "choice": { "type": ["string", "null"], "enum": ["keep", "yes", "no", null], "description": "keep leaves them out of Cleanup; yes lets the screener's held mail into the inbox; no keeps it out; null takes the choice back." }
+                "choice": { "type": ["string", "null"], "enum": ["keep", "yes", "no", "important", "feed", "other", null], "description": "keep leaves them out of Cleanup; yes/no answer the screener; important/feed/other route future mail to that inbox split; null takes the choice back." }
             }), &["account", "sender", "choice"]),
             action: Action::Engine(|a| json!({ "SenderChoice": {
                 "account": a["account"], "sender": a["sender"], "choice": a["choice"]
             }})),
         },
+        Spec {
+            group: "Mail",
+            name: "list_recommendations",
+            description: "On-device adaptive triage recommendations learned from interactive opens, replies, stars and unopened archives/deletes (zero LLMs). Each item has an id, kind, exact behavioral reason, engagement score, available actions and optional unsubscribe target.",
+            tier: Tier::Read,
+            confirm: false,
+            schema: object(json!({
+                "account": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": ACCOUNT, "description": "An account id from list_accounts; every account's when left out." },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20, "description": "Maximum recommendations to return; 1 to 100." }
+            }), &[]),
+            action: Action::Engine(|a| json!({ "Recommendations": {
+                "account": a["account"],
+                "limit": a["limit"].as_u64().unwrap_or(20)
+            }})),
+        },
+        Spec {
+            group: "Mail",
+            name: "sender_insights",
+            description: "Learned on-device behavioral engagement stats per sender: raw open/reply/star/unopened-archive/unopened-delete counts, time-decayed Beta-Binomial p_engage score, confidence, domain prior flag, current split and plain-English why.",
+            tier: Tier::Read,
+            confirm: false,
+            schema: object(json!({
+                "account": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": ACCOUNT, "description": "An account id from list_accounts; every account's when left out." },
+                "sender": { "type": "string", "minLength": 1, "maxLength": 320, "description": "Optional sender address or domain substring filter." },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50, "description": "Maximum senders to return; 1 to 200." }
+            }), &[]),
+            action: Action::Engine(|a| json!({ "SenderInsights": {
+                "account": a["account"],
+                "sender": a["sender"],
+                "limit": a["limit"].as_u64().unwrap_or(50)
+            }})),
+        },
+        Spec {
+            group: "Mail",
+            name: "apply_recommendation",
+            description: "Applies an adaptive triage recommendation by id: writes the sender's split choice immediately and refiles existing and future mail (move_to_feed, move_to_other, move_to_important, keep, or unsubscribe to file to Other when List-Unsubscribe exists).",
+            tier: Tier::Organize,
+            confirm: false,
+            schema: object(json!({
+                "id": { "type": "string", "minLength": 1, "maxLength": 512, "description": "A recommendation id from list_recommendations." },
+                "action": { "type": "string", "enum": ["move_to_feed", "move_to_other", "move_to_important", "unsubscribe", "keep"], "description": "Action to apply to the recommendation." }
+            }), &["id", "action"]),
+            action: Action::Engine(|a| json!({ "ApplyRecommendation": {
+                "id": a["id"],
+                "action": a["action"]
+            }})),
+        },
+        Spec {
+            group: "Mail",
+            name: "dismiss_recommendation",
+            description: "Dismisses an adaptive triage recommendation by id and records a 90-day cooldown so Crypt does not nag twice.",
+            tier: Tier::Organize,
+            confirm: false,
+            schema: object(json!({
+                "id": { "type": "string", "minLength": 1, "maxLength": 512, "description": "A recommendation id from list_recommendations." }
+            }), &["id"]),
+            action: Action::Engine(|a| json!({ "DismissRecommendation": {
+                "id": a["id"]
+            }})),
+        },
     ]
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use super::super::{Tier, tiers, tools};
+
+    #[test]
+    fn adaptive_mcp_tools_registered_with_expected_tiers_and_schemas() {
+        let all = tools::list();
+        let find = |name: &str| {
+            all.iter()
+                .find(|t| t["name"].as_str() == Some(name))
+                .cloned()
+                .unwrap_or_else(|| panic!("missing tool {name}"))
+        };
+
+        let list_recs = find("list_recommendations");
+        assert_eq!(list_recs["x-crypt-group"], "Mail");
+        assert_eq!(list_recs["x-crypt-tier"], "read");
+        assert_eq!(list_recs["annotations"]["readOnlyHint"], true);
+
+        let insights = find("sender_insights");
+        assert_eq!(insights["x-crypt-group"], "Mail");
+        assert_eq!(insights["x-crypt-tier"], "read");
+        assert!(insights["inputSchema"]["properties"]["sender"].is_object());
+
+        let apply = find("apply_recommendation");
+        assert_eq!(apply["x-crypt-group"], "Mail");
+        assert_eq!(apply["x-crypt-tier"], "organize");
+        assert_eq!(apply["inputSchema"]["required"], serde_json::json!(["id", "action"]));
+
+        let dismiss = find("dismiss_recommendation");
+        assert_eq!(dismiss["x-crypt-group"], "Mail");
+        assert_eq!(dismiss["x-crypt-tier"], "organize");
+        assert_eq!(dismiss["inputSchema"]["required"], serde_json::json!(["id"]));
+
+        assert_eq!(tiers::command_tier("Recommendations"), Tier::Read);
+        assert_eq!(tiers::command_tier("SenderInsights"), Tier::Read);
+        assert_eq!(tiers::command_tier("ApplyRecommendation"), Tier::Organize);
+        assert_eq!(tiers::command_tier("DismissRecommendation"), Tier::Organize);
+    }
 }

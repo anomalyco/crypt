@@ -38,6 +38,9 @@ secret-service = { version = "=5.2.0", default-features = false }
 zbus = { version = "=5.19.0", default-features = false }
 zbus-secret-service-keyring-store = { version = "=1.0.1", features = ["rt-async-io-crypto-rust"] }
 
+[dev-dependencies]
+rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "ring"] }
+
 [features]
 # Test mode: test profiles and what they relax, loopback servers, file credentials, INBOX_TEST_*
 # and INBOX_FIXTURE_*. On in every development build; scripts/bundle-mac.sh builds the release

@@ -646,6 +646,8 @@ struct Worker {
     requests: request::Requests,
     /// Arrival-time background remote-image prefetcher.
     image_prefetch: image_prefetch::ImagePrefetch,
+    /// Opt-in auto-archive for untouched sign-in codes older than 15 minutes.
+    auto_archive_signin: bool,
     arrivals: arrival::Arrivals,
     /// Pending coalesced Notice::Changed merged across back-to-back queued commands.
     pending_change: Option<PendingChange>,
@@ -747,7 +749,7 @@ attach::clean_partial(&o.profile);
     store.init_local_journal()?;
     let(push,incoming)=mpsc::channel(4);let mut w=Worker{link:Default::default(),server_searches:0,delivery_diagnostic:o.delivery_diagnostic,out_tx:outgoing.clone(),sending:Default::default(),sendoffs:Default::default(),send_setup:Default::default(),scanning:Default::default(),compacted:false,last_command:Instant::now(),transfers:transfers.clone(),fetching:Default::default(),checks:checks.clone(),sign_in:sign_in.clone(),google_port:Default::default(),google_generation:tokio::sync::watch::channel(0).0,check_steps:Default::default(),step_id:1<<63,snippets:Default::default(),repairs:Default::default(),cleaning:Default::default(),idlers:Default::default(),foreground:false,prepared:Default::default(),diagnostics:o.http_diagnostics,demo:o.demo,#[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]monitor:None,#[cfg(any(target_os="macos",target_os="windows",target_os="linux"))]native_network:o.automatic_sync&&o.network_path==NetworkPath::Unknown&&(!fixture||inbox_source::lab_var_os!("INBOX_TEST_NATIVE_PATH").is_some_and(|v|v=="1")),path:o.network_path,real_path:o.network_path,anyway:false,open_request:None,opened:None,scopes:Default::default(),in_view:Default::default(),skips:Default::default(),down:Default::default(),heads:Default::default(),flows:Default::default(),google_clients:Default::default(),meta:Arc::new(read::Meta{read_flags:read_flags.clone(),..Default::default()}),open:opencode::Open::load(&store),store,dir:o.profile.clone(),fixture,clock,poll:o.poll_interval.clamp(Duration::from_millis(100),Duration::from_secs(3600)),
       auto:o.automatic_sync,prefetch:o.prefetch,revision:1,epoch:0,accounts:Default::default(),hydrating:Default::default(),thread_bodies:Default::default(),thread_skip:Default::default(),adopt_waiting:Default::default(),snooze_waiting:Default::default(),rereading:Default::default(),reread_waiting:vec![],reread_fixed:0,
-      jobs:JoinSet::new(),push,events:events.clone(),notes:notes.clone(),wake:wake.clone(),repaired_in_session:false,drafts:Default::default(),draft_tx:drafts.clone(),repair_tx:repairs.clone(),peers:o.peers.clone().filter(|_|copy.is_none()),told:told.clone(),mesh:Default::default(),requests:Default::default(),arrivals:Default::default(),image_prefetch:image_prefetch::ImagePrefetch::new(&o.profile,fixture),pending_change:None,coalescing:false};
+      jobs:JoinSet::new(),push,events:events.clone(),notes:notes.clone(),wake:wake.clone(),repaired_in_session:false,drafts:Default::default(),draft_tx:drafts.clone(),repair_tx:repairs.clone(),peers:o.peers.clone().filter(|_|copy.is_none()),told:told.clone(),mesh:Default::default(),requests:Default::default(),arrivals:Default::default(),image_prefetch:image_prefetch::ImagePrefetch::new(&o.profile,fixture),auto_archive_signin:std::fs::read_to_string(o.profile.join("auto-archive-signin")).is_ok_and(|v|v.trim()=="1"),pending_change:None,coalescing:false};
     w.meta.told_path.store(read::path_code(o.network_path),std::sync::atomic::Ordering::Relaxed);
     // Copies of attached files nothing names any more (sent, discarded, removed).
     crate::log::ok_or_note("store: collect_blobs failed", w.store.collect_blobs(&w.dir));
@@ -1690,6 +1692,69 @@ impl Worker {
                 self.set_auto_images(on);
                 Answer::Configured
             }
+            Command::SetAutoArchiveSignin(on) => {
+                self.set_auto_archive_signin(on);
+                if on {
+                    let _swept = self.sweep_expired_signin();
+                }
+                Answer::Configured
+            }
+            Command::SweepExpiredSignin => Answer::Count(self.sweep_expired_signin()?),
+            Command::Pin { keys, on } => {
+                let pairs: Vec<(String, String)> = keys
+                    .iter()
+                    .map(|k| (k.account.clone(), k.id.clone()))
+                    .collect();
+                match self.store.pin_set(&pairs, on, submission::now())? {
+                    Some(op) => {
+                        let accounts: Vec<String> = keys
+                            .iter()
+                            .map(|k| k.account.clone())
+                            .collect::<BTreeSet<_>>()
+                            .into_iter()
+                            .collect();
+                        self.changed(accounts, keys, true, true, true, false)?;
+                        Answer::Action(op)
+                    }
+                    None => Answer::NoChange,
+                }
+            }
+            Command::UndoPin(op) => {
+                let keys: Vec<Key> = self
+                    .store
+                    .pin_undo(op)?
+                    .into_iter()
+                    .map(|(a, id)| Key::new(a, id))
+                    .collect();
+                let accounts: Vec<String> = keys
+                    .iter()
+                    .map(|k| k.account.clone())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                self.changed(accounts, keys, true, true, true, false)?;
+                Answer::Configured
+            }
+            Command::Pinned => Answer::Pinned(
+                self.store
+                    .pinned_keys()?
+                    .into_iter()
+                    .map(|(a, id)| Key::new(a, id))
+                    .collect(),
+            ),
+            Command::WatchThread { key, on } => {
+                if self.store.watch_set(&key.account, &key.id, on, submission::now())? {
+                    self.changed(vec![key.account.clone()], vec![key], true, true, true, false)?;
+                }
+                Answer::Configured
+            }
+            Command::WatchedThreads => Answer::Watched(
+                self.store
+                    .watched_keys()?
+                    .into_iter()
+                    .map(|(a, id)| Key::new(a, id))
+                    .collect(),
+            ),
             Command::Unsubscribe { key, message, how } => {
                 let a = key.account.clone();
                 if how == UnsubscribeHow::Mail && !self.store.transport_ready(&a)? {
@@ -1749,6 +1814,62 @@ impl Worker {
             // the lists read again.
             // Answered by the read pool (read.rs); here only if asked of the worker itself.
             Command::SenderGroups => Answer::SenderGroups(self.store.sender_groups(200)?),
+            Command::Recommendations { account, limit } => Answer::Recommendations(
+                self.store.recommendations(account.as_deref(), limit.clamp(1, 100), submission::now())?,
+            ),
+            Command::SenderInsights { account, sender, limit } => Answer::SenderInsights(
+                self.store.sender_insights(account.as_deref(), sender.as_deref(), limit.clamp(1, 200), submission::now())?,
+            ),
+            Command::ApplyRecommendation { id, action } => {
+                let Some((_kind, account, sender)) = inbox_api::parse_recommendation_id(&id) else {
+                    return Err(Fault::Invalid);
+                };
+                let account = account.to_owned();
+                if !self.store.catalog()?.accounts.iter().any(|a| a.id == account) {
+                    return Err(Fault::Invalid);
+                }
+                let sender = sender.trim().to_ascii_lowercase();
+                let now = submission::now();
+                let choice = match action {
+                    inbox_api::RecommendationAction::MoveToFeed => inbox_api::SenderChoiceKind::Feed,
+                    inbox_api::RecommendationAction::MoveToOther => inbox_api::SenderChoiceKind::Other,
+                    inbox_api::RecommendationAction::MoveToImportant => inbox_api::SenderChoiceKind::Important,
+                    inbox_api::RecommendationAction::Keep => {
+                        self.store.dismiss_recommendation(&id, now)?;
+                        inbox_api::SenderChoiceKind::Important
+                    }
+                    inbox_api::RecommendationAction::Unsubscribe => {
+                        if self.store.sender_unsubscribe(&account, &sender)?.is_none() {
+                            return Err(Fault::Provider(s::ProviderFailure::local(
+                                s::FailureKind::InvalidRequest,
+                                "unsubscribeUnavailable",
+                            )));
+                        }
+                        self.store.dismiss_recommendation(&id, now)?;
+                        inbox_api::SenderChoiceKind::Other
+                    }
+                };
+                self.store.set_sender_choice(&account, &sender, Some(choice), now)?;
+                crate::log::ok_or_note(
+                    "adaptive: record split move",
+                    self.store.record_sender_split_move(&account, &sender, choice, now),
+                );
+                let convs = self.store.refile_sender(&account, &sender)?;
+                let keys = convs.into_iter().map(|c| Key::new(&account, c)).collect();
+                self.changed(vec![account], keys, true, true, true, false)?;
+                Answer::Configured
+            }
+            Command::DismissRecommendation { id } => {
+                let Some((_, account, _)) = inbox_api::parse_recommendation_id(&id) else {
+                    return Err(Fault::Invalid);
+                };
+                if !self.store.catalog()?.accounts.iter().any(|a| a.id == account) {
+                    return Err(Fault::Invalid);
+                }
+                self.store.dismiss_recommendation(&id, submission::now())?;
+                self.changed(vec![], vec![], false, true, false, false)?;
+                Answer::Configured
+            }
             Command::ScreenedSenders => self.screener_senders()?,
             Command::NewMail { after, limit, for_notification } => {
                 let page = crate::read::new_mail(&self.store, after, limit)?;
@@ -1759,9 +1880,34 @@ impl Worker {
             }
             Command::Screener { on } => self.screener_set(on)?,
             Command::SenderChoice { account, sender, choice } => {
-                self.store.set_sender_choice(&account, &sender.trim().to_ascii_lowercase(), choice, submission::now())?;
-                self.screener_decided(&account, &sender, choice)?;
-                self.changed(vec![account], vec![], false, true, false, false)?;
+                let sender_norm = sender.trim().to_ascii_lowercase();
+                let now = submission::now();
+                let prev = self.store.sender_choice(&account, &sender_norm)?;
+                self.store.set_sender_choice(&account, &sender_norm, choice, now)?;
+                self.screener_decided(&account, &sender_norm, choice)?;
+                let split_choice = |c: Option<inbox_api::SenderChoiceKind>| {
+                    matches!(
+                        c,
+                        Some(
+                            inbox_api::SenderChoiceKind::Important
+                                | inbox_api::SenderChoiceKind::Feed
+                                | inbox_api::SenderChoiceKind::Other
+                        )
+                    )
+                };
+                if let Some(c) = choice.filter(|c| split_choice(Some(*c))) {
+                    crate::log::ok_or_note(
+                        "adaptive: record split move",
+                        self.store.record_sender_split_move(&account, &sender_norm, c, now),
+                    );
+                }
+                if split_choice(choice) || split_choice(prev) {
+                    let convs = self.store.refile_sender(&account, &sender_norm)?;
+                    let keys = convs.into_iter().map(|c| Key::new(&account, c)).collect();
+                    self.changed(vec![account], keys, true, true, true, false)?;
+                } else {
+                    self.changed(vec![account], vec![], false, true, false, false)?;
+                }
                 Answer::Configured
             }
             Command::SetMailboxRole { account, role, mailbox } => {
@@ -1913,6 +2059,10 @@ impl Worker {
                 view,
                 revision,
             } => {
+                crate::log::ok_or_note(
+                    "adaptive: record open",
+                    self.store.record_conversation_opened(&key.account, &key.id, submission::now()),
+                );
                 let undo = if self.accounts.contains_key(&key.account) {
                     None
                 } else {
@@ -1948,9 +2098,51 @@ impl Worker {
                 edit,
             } => {
                 self.space_ok()?;
-                self
-                .edit(target, view, revision, edit)?
-                .map_or(Answer::NoChange, Answer::Action)
+                let thread_key = match &target {
+                    Target::Thread(k) => Some(k.clone()),
+                    _ => None,
+                };
+                let unopened = if matches!(edit, Edit::Archive | Edit::Trash)
+                    && let Some(ref k) = thread_key
+                {
+                    self.store.unopened_unread_target(&k.account, &k.id).ok().flatten()
+                } else {
+                    None
+                };
+                match self.edit(target, view, revision, edit)? {
+                    Some(op) => {
+                        let now = submission::now();
+                        match edit {
+                            Edit::Archive => {
+                                if let Some(t) = unopened {
+                                    crate::log::ok_or_note(
+                                        "adaptive: record archived unopened",
+                                        self.store.record_unopened_dismissal(&t, false, now),
+                                    );
+                                }
+                            }
+                            Edit::Trash => {
+                                if let Some(t) = unopened {
+                                    crate::log::ok_or_note(
+                                        "adaptive: record deleted unopened",
+                                        self.store.record_unopened_dismissal(&t, true, now),
+                                    );
+                                }
+                            }
+                            Edit::Star(true) => {
+                                if let Some(ref k) = thread_key {
+                                    crate::log::ok_or_note(
+                                        "adaptive: record star",
+                                        self.store.record_conversation_starred(&k.account, &k.id, now),
+                                    );
+                                }
+                            }
+                            _ => {}
+                        }
+                        Answer::Action(op)
+                    }
+                    None => Answer::NoChange,
+                }
             }
             Command::Undo(op) => {
                 let keys = self
@@ -2426,14 +2618,45 @@ impl Worker {
                     return Err(Fault::Stale);
                 }
                 let ids = self.store.scoped_targets(&scope, &key.account, &key.id)?;
+                let unopened = if matches!(action, MailAction::Archive | MailAction::Trash) {
+                    self.store.unopened_unread_target(&key.account, &key.id).ok().flatten()
+                } else {
+                    None
+                };
+                let now = jiff::Timestamp::now().as_millisecond();
                 let op = self.store.queue_mail(
                     &key.account,
                     &key.id,
                     &ids,
                     &action,
-                    jiff::Timestamp::now().as_millisecond(),
+                    now,
                 )?;
                 if let Some(op) = op {
+                    match action {
+                        MailAction::Archive => {
+                            if let Some(t) = unopened {
+                                crate::log::ok_or_note(
+                                    "adaptive: record archived unopened",
+                                    self.store.record_unopened_dismissal(&t, false, now),
+                                );
+                            }
+                        }
+                        MailAction::Trash => {
+                            if let Some(t) = unopened {
+                                crate::log::ok_or_note(
+                                    "adaptive: record deleted unopened",
+                                    self.store.record_unopened_dismissal(&t, true, now),
+                                );
+                            }
+                        }
+                        MailAction::Star(true) => {
+                            crate::log::ok_or_note(
+                                "adaptive: record star",
+                                self.store.record_conversation_starred(&key.account, &key.id, now),
+                            );
+                        }
+                        _ => {}
+                    }
                     self.schedule_mail(&key.account)?;
                     self.changed(
                         vec![key.account.clone()],
@@ -2661,6 +2884,22 @@ impl Worker {
                     self.changed(accounts, keys, true, true, true, false)?;
                     Answer::Bulk { op: ops[0], conversations }
                 }
+            }
+            Command::UndoMail(op) if op >= inbox_store::pins::PIN_OP_BASE => {
+                let keys: Vec<Key> = self
+                    .store
+                    .pin_undo(op)?
+                    .into_iter()
+                    .map(|(a, id)| Key::new(a, id))
+                    .collect();
+                let accounts: Vec<String> = keys
+                    .iter()
+                    .map(|k| k.account.clone())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                self.changed(accounts, keys, true, true, true, false)?;
+                Answer::Configured
             }
             Command::UndoMail(op) if self.store.bundled(op)?.len() > 1 => {
                 // A bundled action (several accounts): one undo. Every account's part is undone
@@ -4182,11 +4421,21 @@ impl Worker {
         let waiting = self.thread_bodies.remove(&key).unwrap_or_default();
         let valid = self.accounts.get(&key.account).is_some_and(|w| w.epoch == epoch);
         let mut here = BTreeSet::new();
+        let mut evicted = Vec::new();
         if valid && let Ok(list) = result {
+            let keep = self
+                .opened
+                .as_ref()
+                .or(Some(&key))
+                .map(|k| (k.account.as_str(), k.id.as_str()));
             for (entry, r) in list {
                 if let Ok(parts) = r
-                    && crate::log::ok_or_note("store: google_manifest failed", self.store.google_manifest(&key.account, &entry, parts, None)).is_some()
+                    && let Some(gone) = crate::log::ok_or_note(
+                        "store: google_manifest failed",
+                        self.store.google_manifest(&key.account, &entry, parts, None, keep),
+                    )
                 {
+                    evicted.extend(gone);
                     here.insert(entry);
                 }
             }
@@ -4200,6 +4449,11 @@ impl Worker {
             }
         }
         crate::log::ok_or_note("change not announced", self.changed(vec![key.account.clone()], vec![key.clone()], false, true, true, false));
+        if !evicted.is_empty() {
+            let ev_accounts: Vec<String> = evicted.iter().map(|(a, _)| a.clone()).collect::<BTreeSet<_>>().into_iter().collect();
+            let ev_keys: Vec<Key> = evicted.into_iter().collect::<BTreeSet<_>>().into_iter().map(|(a, c)| Key::new(a, c)).collect();
+            crate::log::ok_or_note("eviction notice failed", self.changed(ev_accounts, ev_keys, false, false, true, false));
+        }
         if waiting.iter().any(|(_, m)| !here.contains(m)) {
             self.thread_skip.insert(key.clone());
         }
@@ -4627,26 +4881,40 @@ impl Worker {
                 if size_deferred && valid {
                     crate::log::ok_or_note("store: defer_warm_size failed", self.store.defer_warm_size(&key.account, &msg, &key.id, job.cap));
                 }
+                let mut evicted = Vec::new();
+                let keep = self
+                    .opened
+                    .as_ref()
+                    .or(Some(&key))
+                    .map(|k| (k.account.as_str(), k.id.as_str()));
                 let r = if !valid {
                     Err(Fault::Stale)
                 } else {
                     result.and_then(|parts| {
                         match parts {
                             Bodies::PrefetchLimit => return Err(Fault::Invalid),
-                            Bodies::Manifest(v) => self.store.google_manifest(
-                                &key.account,
-                                &msg,
-                                v,
-                                job.spec
-                                    .then_some((&key.id, &job.hint, scheduling::WARM_BYTES)),
-                            )?,
+                            Bodies::Manifest(v) => {
+                                evicted = self.store.google_manifest(
+                                    &key.account,
+                                    &msg,
+                                    v,
+                                    job.spec
+                                        .then_some((&key.id, &job.hint, scheduling::WARM_BYTES)),
+                                    keep,
+                                )?;
+                            }
                             Bodies::Parts(meta, p, cut) => {
-                                if !self
-                                    .store
-                                    .cache_message_parts(&key.account, &msg, meta, p)?
-                                {
+                                let Some(gone) = self.store.cache_message_parts(
+                                    &key.account,
+                                    &msg,
+                                    meta,
+                                    p,
+                                    keep,
+                                    job.spec,
+                                )? else {
                                     return Err(Fault::Storage);
-                                }
+                                };
+                                evicted = gone;
                                 self.store.mark_cut(&key.account, &msg, &cut)?;
                             }
                         }
@@ -4687,6 +4955,11 @@ impl Worker {
                     true,
                     false,
                 );
+                if !evicted.is_empty() {
+                    let ev_accounts: Vec<String> = evicted.iter().map(|(a, _)| a.clone()).collect::<BTreeSet<_>>().into_iter().collect();
+                    let ev_keys: Vec<Key> = evicted.into_iter().map(|(a, c)| Key::new(a, c)).collect();
+                    crate::log::ok_or_note("eviction notice failed", self.changed(ev_accounts, ev_keys, false, false, true, false));
+                }
                 for waiter in job.wait {
                     self.reply(waiter, notify.and(r).map(|_| Answer::Hydrated));
                 }

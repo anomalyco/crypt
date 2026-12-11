@@ -112,7 +112,7 @@ impl Store {
      WHERE v.seq>?2 AND v.seq<=?3 AND v.at_ms>=?1
        AND ac.kind IN ('google','imap')
        AND trim(coalesce(e.endpoint,''))<>''
-       AND NOT EXISTS(SELECT 1 FROM sender_choice s WHERE s.a=e.a AND s.sender=lower(trim(e.endpoint)) AND s.choice='yes')
+       AND NOT EXISTS(SELECT 1 FROM sender_choice s WHERE s.a=e.a AND s.sender=lower(trim(e.endpoint)) AND s.choice IN ('yes','important'))
        AND NOT EXISTS(SELECT 1 FROM blocked_sender k WHERE k.address=lower(trim(e.endpoint)))
        AND NOT EXISTS(SELECT 1 FROM muted_conversation k WHERE (k.a,k.conversation)=(e.a,e.conversation))
        AND NOT EXISTS(SELECT 1 FROM correspondent x WHERE x.a=e.a AND x.address=lower(trim(e.endpoint)) AND x.written)

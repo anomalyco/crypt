@@ -38,6 +38,14 @@ pub fn loopback(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost")
         || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
+
+/// Whether a connection may accept a local Bridge's self-signed TLS certificate:
+/// strictly limited to explicit loopback hosts (127.0.0.1 / ::1 / localhost) with
+/// no non-loopback pinned addresses, and never enabled for public hosts or test
+/// fixtures that verify against a test CA.
+pub fn allow_loopback_self_signed(host: &str, at: &[std::net::SocketAddr], fixture: bool) -> bool {
+    !fixture && loopback(host) && at.iter().all(|addr| addr.ip().is_loopback())
+}
 #[derive(Clone)]
 pub struct Config {
     pub name: String,

@@ -146,6 +146,9 @@ impl Store {
                     SenderChoiceKind::Keep => "keep",
                     SenderChoiceKind::Yes => "yes",
                     SenderChoiceKind::No => "no",
+                    SenderChoiceKind::Important => "important",
+                    SenderChoiceKind::Feed => "feed",
+                    SenderChoiceKind::Other => "other",
                 };
                 self.db.execute("INSERT OR REPLACE INTO sender_choice VALUES(?1,?2,?3,?4)", rusqlite::params![a, sender, c, now])?;
             }
@@ -168,7 +171,35 @@ impl Store {
             "keep" => Some(SenderChoiceKind::Keep),
             "yes" => Some(SenderChoiceKind::Yes),
             "no" => Some(SenderChoiceKind::No),
+            "important" => Some(SenderChoiceKind::Important),
+            "feed" => Some(SenderChoiceKind::Feed),
+            "other" => Some(SenderChoiceKind::Other),
             _ => None,
         }))
+    }
+    /// Mark every conversation from `sender` in account `a` dirty and republish so an updated
+    /// split override (`important`, `feed`, `other`, or cleared) takes effect immediately.
+    pub fn refile_sender(&mut self, a: &str, sender: &str) -> Result<Vec<String>> {
+        let sender = sender.trim().to_ascii_lowercase();
+        let tx = self.db.transaction()?;
+        let convs: Vec<String> = tx
+            .prepare(
+                "SELECT DISTINCT conversation FROM entries WHERE a=?1 AND lower(trim(endpoint))=?2",
+            )?
+            .query_map(rusqlite::params![a, &sender], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if !convs.is_empty() {
+            for c in &convs {
+                tx.execute(
+                    "INSERT OR IGNORE INTO projection_dirty(a,id) VALUES(?1,?2)",
+                    rusqlite::params![a, c],
+                )?;
+            }
+            if self.indexed {
+                Self::publish(&tx, true)?;
+            }
+        }
+        tx.commit()?;
+        Ok(convs)
     }
 }

@@ -11,6 +11,7 @@ use crate::native::{MacChange, MacState};
 use crate::remote::{Act, Copied, Remote, State};
 use crate::servers::Servers;
 use crate::theme::{self, ty};
+use crate::theme::Craft as _;
 use crate::words as w;
 
 /// An on or off choice, and a field's width on this page: its labels are sentences.
@@ -36,7 +37,7 @@ pub(super) fn button<S: Host>(k: &Kit, key: &str, label: &str, strong: bool, act
         .child(text(label.to_owned()).font(if strong { ty::UI_MEDIUM } else { ty::UI }).color(i.text).a11y_hidden())
         .on_press_tx(move |s: &mut S, tx: &mut Tx| s.remote_act(act.clone(), tx));
     if strong {
-        b = b.fill(i.chip);
+        b = b.craft_key(k.dark);
     }
     k.interactive(b)
 }

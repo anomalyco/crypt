@@ -35,7 +35,8 @@ pub struct Arrangement {
 }
 
 pub fn arrange(_s: &App, width: f32) -> Arrangement {
-    Arrangement { side: 0.0, main: width }
+    // The tray: the window less the canvas's gutter either side (theme::depth).
+    Arrangement { side: 0.0, main: (width - 2.0 * theme::depth::gutter()).max(0.0) }
 }
 
 /// A conversation, a new message or a scheduled one takes the list's place.
@@ -56,22 +57,13 @@ pub fn reader_visible(s: &App) -> bool {
     thread::ready_to_show(mail, &s.html, key, look)
 }
 
-/// The band's height, and how far down its row of controls sits: under the traffic lights'
-/// strip, on one row with them where the window is short.
-#[cfg_attr(target_os = "linux", allow(unused_variables))]
+/// The band's height, and how far down its row of controls sits.
 pub fn head(height: f32) -> (f32, f32) {
-    // Linux's window draws the decorations itself, outside the client area: no strip to keep.
-    #[cfg(target_os = "linux")]
-    let (h, top) = if f::phone() { (56.0, 4.0) } else { (theme::BAND, 0.0) };
-    // Full screen on a Mac has no traffic lights over the content: one row, as a short window's.
-    #[cfg(not(target_os = "linux"))]
-    let (h, top) = if height < SHORT || !f::lights() {
-        (theme::BAND, 0.0)
-    } else if f::phone() {
-        (56.0, 4.0)
-    } else {
-        (theme::HEAD, theme::HEAD - 52.0)
-    };
+    // One row on the canvas, in a Mac's window, a browser's tab and full screen alike: a control
+    // with the frame's gutter over and under it (theme::BAND). The traffic lights stand in it at
+    // its start where the window has them, on the controls' own centre line, and nothing else
+    // changes (theme::depth). A phone's page keeps its taller row.
+    let (h, top) = if f::phone() && height >= SHORT { (56.0, 4.0) } else { (theme::BAND, 0.0) };
     // Under a phone's status bar.
     let safe = f::safe()[0];
     (h + safe, top + safe)
@@ -81,8 +73,8 @@ pub fn head(height: f32) -> (f32, f32) {
 fn band(key: &str, chrome: Chrome, last: bool) -> (El, f32) {
     let (h, top) = head(chrome.height);
     // On one row with the traffic lights the controls start past them.
-    let lead = if top < 20.0 { chrome.lights } else { 0.0 };
-    let trail = if top < 20.0 && last { chrome.trailing } else { 0.0 };
+    let lead = if top < 20.0 { lights_lead(chrome) } else { 0.0 };
+    let trail = if top < 20.0 && last { caption_trail(chrome) } else { 0.0 };
     // The glyph stands over the rows' unread dots, the first word over their senders.
     let x = (f::dot_x() - f::target() / 2.0).max(lead);
     let b = row().key(key.to_owned()).transition(rune::Transition::none()).instant_changes().w_full().h(h).pt(top).pl(x).pr(f::end() - 8.0 + trail).center_y().window_drag();
@@ -90,27 +82,35 @@ fn band(key: &str, chrome: Chrome, last: bool) -> (El, f32) {
     (b, (f::text_x().max(x + f::target()) - x - f::target()).max(0.0))
 }
 
-fn folders_button(k: &Kit, mail: &Mail, troubled: Option<bool>) -> El {
-    let open = matches!(mail.overlay(), Overlay::Switcher { .. });
-    let name = match troubled {
-        Some(_) if !open => "Folders, an account needs attention",
-        _ if open => "Close folders",
-        _ => "Folders",
-    };
-    let b = glyph_button(k, FOLDERS_KEY, &icons::MENU, name, Some(if open { "Esc" } else { "←" }.into()), false, Event::ToggleSwitcher);
-    // An account's problem that lasts, where the window has no right column to show it in: a
-    // quiet dot on the glyph whose drawer holds the account's line and its action (the notice
-    // said it once; this stays while it lasts, over nothing in the list).
-    let b = match troubled.filter(|_| !open) {
-        Some(needs) => {
-            let i = theme::ink(k.dark);
-            let tone = if needs { k.c.danger.icon } else { k.c.warning.icon };
-            b.child(el().key("folders-mark").size(7.0, 7.0).radius(3.5).fill(tone).border(1.5, i.page).pin(None, Some(6.0), Some(5.0), None).a11y_hidden())
-        }
-        None => b,
-    };
-    // Open, its name would stand over the first place; a finger has nowhere to rest for one.
-    if open || f::touch() { b.help(String::new()) } else { b }
+/// The traffic lights' room at the band's start, from the tray's edge (the band is laid out on
+/// the tray's edges, a gutter in from the window's), with air after them.
+fn lights_lead(chrome: Chrome) -> f32 {
+    if chrome.lights > 0.0 { (chrome.lights + LIGHTS_AIR - theme::depth::gutter()).max(0.0) } else { 0.0 }
+}
+
+/// Between the traffic lights and the band's first control: a hair over the 9 pt the lights keep
+/// between themselves, so a well (search's field) stands off them as one more of the group. The
+/// first words start a control's 8 pt padding further on, 18 pt from the lights: the same 18 pt
+/// the lights keep from the window's top and side.
+const LIGHTS_AIR: f32 = 10.0;
+
+/// Whether the band's start is held off by the traffic lights (a Mac's window): its first words
+/// then follow the lights, where in a browser's tab or full screen they stand on the rows' text.
+fn lit(chrome: Chrome) -> bool {
+    let (_, top) = head(chrome.height);
+    top < 20.0 && lights_lead(chrome) > f::dot_x() - f::target() / 2.0
+}
+
+/// How far the band's first words start past its leading edge: on the rows' text column where
+/// nothing holds the band off, at once where the traffic lights do (the old room before them was
+/// the folders glyph's, and left the words stranded a glyph's width from the lights).
+fn words_lead(chrome: Chrome, gap: f32) -> f32 {
+    if lit(chrome) { 0.0 } else { (gap + f::target() - 8.0).max(0.0) }
+}
+
+/// The caption buttons' room at the band's end (Windows), from the tray's edge.
+fn caption_trail(chrome: Chrome) -> f32 {
+    (chrome.trailing - theme::depth::gutter()).max(0.0)
 }
 
 /// Where the folders' glyph was at the band's start, in the inbox: how many are unread there, in
@@ -159,10 +159,12 @@ fn unread_button(k: &Kit, mail: &Mail) -> El {
     k.interactive(b)
 }
 
-/// The drawer's own band: its glyph where the list's is, closing it.
-pub fn drawer_band(k: &Kit, mail: &Mail, chrome: Chrome) -> El {
-    let (b, _) = band("drawer-band", chrome, false);
-    b.child(folders_button(k, mail, None).key("close-folders"))
+/// Where the folders' sheet starts: under the band, on the tray's own top edge, so it floats over
+/// the tray alone and its corners register with the tray's. The band, a Mac's traffic lights in
+/// it, stays clear above it. (The sheet used to start a gutter from the window's top with a
+/// glyph of its own in the band's row, a point under its top edge and beside the lights.)
+pub fn drawer_top(chrome: Chrome) -> f32 {
+    head(chrome.height).0
 }
 
 /// A place's name in the band, and how many in it are unread.
@@ -203,7 +205,7 @@ fn measure_wide(words: &str, font: rune::TextStyle) -> f32 {
 }
 
 /// The pills' track: its inset round the pills, and a pill's height and side padding.
-const TRACK_INSET: f32 = 3.0;
+const TRACK_INSET: f32 = theme::craft::WELL_INSET;
 const PILL_H: f32 = 28.0;
 const PILL_GAP: f32 = 2.0;
 fn pill_pad() -> f32 {
@@ -220,8 +222,8 @@ fn pill_wide(name: &str) -> f32 {
 
 /// The inbox's splits and the pinned labels as one centred control: a recessed track with a
 /// pill a tab, the one on screen raised out of it (Ryan, 2026-12-02: "centered… like little
-/// pods, like inset tabs"). The track and the raised pill are the segmented controls' colours
-/// (`Ink::track`, `chosen`, `chosen_edge`, theme.rs). Their names and unread counts as before;
+/// pods, like inset tabs"). The track is a well and the raised pill a key in it, as every
+/// segmented control's are (`theme::craft`). Their names and unread counts as before;
 /// where they're more than the band's room they scroll sideways.
 ///
 /// The raised pill is one element in the track, under every name, that slides to the chosen
@@ -235,7 +237,9 @@ fn tabs(k: &Kit, mail: &Mail) -> Option<El> {
     }
     let i = theme::ink(k.dark);
     let widths: Vec<f32> = tabs.iter().map(|t| pill_wide(&t.name)).collect();
-    let mut r = row().key("tabs-row").h(PILL_H + 2.0 * TRACK_INSET).padding(TRACK_INSET).gap(PILL_GAP).center_y().radius(PILL_H / 2.0 + TRACK_INSET).fill(i.track);
+    // A well cut into the canvas; the chosen split is a key in it (theme::craft), its corners
+    // concentric with the well's.
+    let mut r = theme::craft::well(row().key("tabs-row").h(PILL_H + 2.0 * TRACK_INSET).padding(TRACK_INSET).gap(PILL_GAP).center_y().radius(theme::craft::WELL), k.dark);
     if let Some(at) = tabs.iter().position(|t| t.active) {
         let x = TRACK_INSET + widths[..at].iter().sum::<f32>() + PILL_GAP * at as f32;
         r = r.child(turn::tab_pill(k, [x, TRACK_INSET, widths[at], PILL_H]));
@@ -257,7 +261,7 @@ fn tabs(k: &Kit, mail: &Mail) -> Option<El> {
                 .w(w)
                 .h(PILL_H)
                 .center()
-                .radius(PILL_H / 2.0)
+                .radius(theme::craft::CELL)
                 .focusable(true)
                 .focus_ring(2.0, 1.0, i.accent)
                 .hover_group()
@@ -294,11 +298,21 @@ fn tabs(k: &Kit, mail: &Mail) -> Option<El> {
     Some(row().key("tabs").role("tablist").label("Inbox").min_w(0.0).shrink().scroll_x().scroll_edge_fade(16.0).child(r))
 }
 
+/// The band's end, clipped to its region beside the pills so nothing in it runs under them. The
+/// clip stands a gutter clear of the region above and below and 6 pt either side, in room the
+/// band already has (the gutter over and under its controls, the pills' margin): a key's shadow
+/// reaches past its edge, and a clip on the row's own box cut it off flat under the keys.
+fn clip_side(end: El, side: f32) -> El {
+    const AIR: f32 = 6.0;
+    let g = theme::depth::GUTTER;
+    end.w(side + 2.0 * AIR).mx(-AIR).px(AIR).h(f::target() + 2.0 * g).my(-g).py(g).min_w(0.0).clip_rounded(0.0)
+}
+
 /// Each side's region of the band beside the centred pills: half of what the pills and their
 /// 12 pt margins leave of the band's inner width.
 fn side_room(mail: &Mail, chrome: Chrome) -> f32 {
     let (_, top) = head(chrome.height);
-    let (lead, trail) = if top < 20.0 { (chrome.lights, chrome.trailing) } else { (0.0, 0.0) };
+    let (lead, trail) = if top < 20.0 { (lights_lead(chrome), caption_trail(chrome)) } else { (0.0, 0.0) };
     let x = (f::dot_x() - f::target() / 2.0).max(lead);
     let inner = f::width() - x - (f::end() - 8.0 + trail);
     ((inner - tabs_wide(mail)) / 2.0 - 12.0).floor().max(0.0)
@@ -373,7 +387,7 @@ pub fn settings_glyph(k: &Kit, mail: &Mail, update: bool) -> El {
     let i = theme::ink(k.dark);
     b.label(format!("Settings. {}", crate::words::UPDATE_READY))
         .help(format!("Settings · {}", crate::words::UPDATE_READY))
-        .child(el().key("settings-mark").size(7.0, 7.0).radius(3.5).fill(i.accent).border(1.5, i.page).pin(None, Some(6.0), Some(5.0), None).transition(crate::parts::bar::update_fade()).a11y_hidden())
+        .child(el().key("settings-mark").size(7.0, 7.0).radius(3.5).fill(i.accent).border(1.5, i.canvas).pin(None, Some(6.0), Some(5.0), None).transition(crate::parts::bar::update_fade()).a11y_hidden())
 }
 
 /// The service is away (more than 3 s): said in the band, before what ends it.
@@ -389,12 +403,12 @@ fn line_room(s: &App, a: Arrangement, chrome: Chrome) -> f32 {
     let mail = &s.mail;
     let wide = |words: &str, font: rune::TextStyle| measure_wide(words, font);
     let (_, top) = head(chrome.height);
-    let (lead, trail) = if top < 20.0 { (chrome.lights, if a.side == 0.0 { chrome.trailing } else { 0.0 }) } else { (0.0, 0.0) };
+    let (lead, trail) = if top < 20.0 { (lights_lead(chrome), if a.side == 0.0 { caption_trail(chrome) } else { 0.0 }) } else { (0.0, 0.0) };
     let x = (f::dot_x() - f::target() / 2.0).max(lead);
     let inner = f::width() - x - (f::end() - 8.0 + trail);
     let away = s.link_line().map_or(0.0, |w| wide(w, ty::META) + 10.0);
     // The pills stand where cleanup and the screener don't put their names (parts/clean.rs title).
-    if !(mail.cleaning() || mail.screening()) && !mail.tabs().is_empty() {
+    if !mail.sender_overlay() && !mail.tabs().is_empty() {
         return (inner - tabs_wide(mail)) / 2.0 - 12.0 - away;
     }
     let words = wide(&mail.title(), ty::TAB_ON) + if mail.band_unread() > 0 { 8.0 + wide(&crate::mail::dir::grouped(mail.band_unread()), ty::META) } else { 0.0 };
@@ -427,10 +441,13 @@ fn list_band(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
         // engine's numbers).
         .children(crate::onboard::backfill(s).map(|b| crate::onboard::kit::backfill(k, b)))
         // A scene's demo mail: what it is, and Add your mail.
-        .children(s.onboard.demo.then(|| crate::onboard::kit::demo_band(k)));
+        .children(s.onboard.demo.then(|| crate::onboard::kit::demo_band(k)))
+        // Split view's conversation's actions, and the view button (shell/split.rs).
+        .children(super::split::band_tail(s, k));
     let title = crate::parts::clean::title(k, mail);
-    // The words at the band's start sit on the rows' text, as the glyph's first word did.
-    let lead = (gap + f::target() - 8.0).max(0.0);
+    // The words at the band's start sit on the rows' text, as the glyph's first word did; past
+    // a Mac's traffic lights they follow the lights.
+    let lead = words_lead(chrome, gap);
     match tabs(k, mail).filter(|_| title.is_none()) {
         // The pills stand on the band's centre, on top. Each side has its own fixed region, the
         // half of the band the pills leave, and what's in it is clipped and truncated inside it:
@@ -439,7 +456,7 @@ fn list_band(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
         Some(tabs) => {
             let side = side_room(mail, chrome);
             let start = row().key("band-start").w(side).min_w(0.0).center_y().clip_rounded(0.0).pl(lead).child(turn::lead_slot(unread_button(k, mail).shrink().min_w(0.0))).children(arrived(k, mail).map(|e| e.ml(14.0).shrink().min_w(0.0)));
-            let end = end.w(side).min_w(0.0).clip_rounded(0.0);
+            let end = clip_side(end, side);
             b.child(start).child(el().grow(1.0).min_w(0.0).a11y_hidden()).child(tabs.mx(12.0)).child(el().grow(1.0).min_w(0.0).a11y_hidden()).child(end)
         }
         // Elsewhere (Sent, a label, cleanup) the place's name opens the drawer, in the glyph's
@@ -484,11 +501,16 @@ fn find_band(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
     let i = theme::ink(k.dark);
     let (b, gap) = band("search-bar", chrome, a.side == 0.0);
     // It goes at once as search closes, with the results under it.
-    b.transition(rune::Transition::none())
+    // The field is a well in the canvas, as the splits' track is, at the same height and with
+    // the same corners: its glyph over the rows' unread dots and its words on their text
+    // (theme::craft).
+    let well = theme::craft::well(row().key("search-well").h(PILL_H + 2.0 * TRACK_INSET).grow(1.0).min_w(0.0).center_y().radius(theme::craft::WELL).pr(14.0), k.dark)
         .child(row().size(f::target(), f::target()).center().child(icon(&glyphs::SEARCH, 16.0).color(i.muted)).a11y_hidden())
         .child(el().w(gap).a11y_hidden())
-        .child(places::find_field(s, k))
-        .child(el().w(12.0).a11y_hidden())
+        .child(places::find_field(s, k));
+    b.transition(rune::Transition::none())
+        .child(well)
+        .child(el().w(10.0).a11y_hidden())
         .children(away(s, k))
         .child(glyph_button(k, "find-close", &icons::CLOSE, "Close search", Some("Esc".into()), false, Event::FindClose))
 }
@@ -507,7 +529,7 @@ fn files_band(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
 
 /// The list's band for what's on screen: search's field while searching, the attachment
 /// browser's while it's open, else the list's own.
-fn list_band_for(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
+pub(super) fn list_band_for(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
     let mail = &s.mail;
     if mail.browse_place().is_some() {
         files_band(s, k, a, chrome)
@@ -522,7 +544,7 @@ fn list_band_for(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
 /// it stays as it was, out of reach of the keys, the pointer and assistive technology; under a
 /// conversation it has faded out, its rows sunk a few points behind it (turn::list_fade, slot),
 /// and they slot back up into their places once the conversation has gone.
-fn list_pane(s: &App, k: &Kit, chrome: Chrome, covered: bool) -> El {
+pub(super) fn list_pane(s: &App, k: &Kit, chrome: Chrome, covered: bool) -> El {
     let mail = &s.mail;
     // A split of the person's own is a page of its own, its results over the whole of it: the
     // mailbox's list isn't built under them (it comes back with its own page).
@@ -546,7 +568,7 @@ fn list_pane(s: &App, k: &Kit, chrome: Chrome, covered: bool) -> El {
         body = body.child(places::scheduled_list(s, k));
     }
     // Cleanup or the screener over the inbox (parts/clean.rs).
-    if mail.cleaning() || mail.screening() {
+    if mail.sender_overlay() {
         body = body.child(crate::parts::clean::layer(s, k));
     }
     if mail.finder().is_some() {
@@ -563,11 +585,15 @@ fn list_pane(s: &App, k: &Kit, chrome: Chrome, covered: bool) -> El {
     let page = turn::page(&page, &tabs, crate::parts::brief::page(s, k, body));
     // The main landmark: F6 goes from the list to the morning brief and the panes beside it, and
     // comes back to the list it left. The band stands over its top (view), in its own layer.
-    let (head, _) = head(chrome.height);
-    let pane = col().key("list-pane").role("main").label("Mail").w_full().h_full().min_h(0.0).transition(rune::Transition::none()).child(el().key("band-room").w_full().h(head).a11y_hidden()).child(turn::pages(page));
+    let _ = chrome;
+    let pane = col().key("list-pane").role("main").label("Mail").w_full().h_full().min_h(0.0).transition(rune::Transition::none()).child(turn::pages(page));
     let pane = turn::list_fade(pane, covered);
     if covered { pane.inert().a11y_hidden() } else { pane }
 }
+
+/// Between the band's keys, and before the pair of steps at its end.
+pub(super) const KEY_GAP: f32 = 6.0;
+pub(super) const STEP_GAP: f32 = 14.0;
 
 /// What the conversation's actions take at the band's end, near enough: its agents' commands
 /// (OpenCode), Done, Remind me and More, a gap, and Previous and Next.
@@ -575,7 +601,9 @@ fn actions_wide(mail: &Mail) -> f32 {
     let t = f::target();
     let agents: f32 = crate::contributed::hovering(mail).iter().map(|e| measure_wide(e.hover.as_deref().unwrap_or(""), ty::META) + 16.0).sum();
     let agents = if agents > 0.0 { agents + 4.0 } else { 0.0 };
-    agents + 3.0 * t + 8.0 + 2.0 * t + 2.0
+    // Keys, 6 pt apart (reader_actions), a wider gap, and the pair of steps; then the view key
+    // after another (shell/split.rs).
+    agents + 3.0 * t + 2.0 * KEY_GAP + STEP_GAP + 2.0 * t + KEY_GAP + STEP_GAP + t
 }
 
 /// Whether the band over a conversation keeps the pills, centred, with the conversation's actions
@@ -583,12 +611,12 @@ fn actions_wide(mail: &Mail) -> f32 {
 /// gives the pills' place up to its actions, as it did before).
 fn pills_stay(s: &App, chrome: Chrome) -> bool {
     let mail = &s.mail;
-    !mail.tabs().is_empty() && mail.finder().is_none() && !(mail.cleaning() || mail.screening()) && side_room(mail, chrome) >= actions_wide(mail)
+    !mail.tabs().is_empty() && mail.finder().is_none() && !mail.sender_overlay() && side_room(mail, chrome) >= actions_wide(mail)
 }
 
 /// Back, where the unread count was and in its words' type: "‹ Important", the list's name,
 /// the chevron over the rows' unread dots and the name where the count's first figure stood.
-fn back_button(k: &Kit, mail: &Mail) -> El {
+fn back_button(k: &Kit, mail: &Mail, lit: bool) -> El {
     let i = theme::ink(k.dark);
     let place = mail.list_name();
     // The chevron's room before the name, beyond the 8 pt the count's button has.
@@ -604,7 +632,9 @@ fn back_button(k: &Kit, mail: &Mail) -> El {
         .h(f::target())
         .pl(PAD)
         .pr(8.0)
-        .ml(8.0 - PAD - CHEVRON - GAP)
+        // The chevron hangs out over the rows' unread dots; past the traffic lights it has no
+        // room to, and the button starts where the band does.
+        .ml(if lit { 0.0 } else { 8.0 - PAD - CHEVRON - GAP })
         .gap(GAP)
         .min_w(0.0)
         .center_y()
@@ -626,13 +656,20 @@ fn back_button(k: &Kit, mail: &Mail) -> El {
 fn reader_actions(s: &App, k: &Kit) -> Option<El> {
     let mail = &s.mail;
     let key = mail.open_key().filter(|_| !mail.composing_new())?;
+    reader_actions_for(s, k, key, true)
+}
+
+/// The actions of conversation `key`, as the band ends with them. `steps`: Previous and Next
+/// after them (not in Split view, where the list they step through is beside it).
+pub(super) fn reader_actions_for(s: &App, k: &Kit, key: &inbox_api::Key, steps: bool) -> Option<El> {
+    let mail = &s.mail;
     let summary = mail.summary(key)?;
     let can_write = crate::compose::can_compose(mail.directory(), &key.account) != crate::compose::Can::No;
     let acts = actions::reading_actions(summary, mail.rights(key), can_write, thread::reaches_others(mail, key));
-    let mut b = row().key("reader-bar").role("toolbar").label("Conversation").center_y().transition(turn::reader_actions());
+    let mut b = row().key("reader-bar").role("toolbar").label("Conversation").gap(KEY_GAP).center_y().transition(turn::reader_actions());
     // The agents' commands for this conversation (OpenCode), where the list's rows laid them
     // over their time under the pointer.
-    b = b.children(crate::parts::agents::hover_buttons::<App>(k, mail, key).map(|e| e.mr(4.0)));
+    b = b.children(crate::parts::agents::hover_buttons::<App>(k, mail, key));
     // What's dealt with at a glance; everything else is a key, ⌘K or More.
     for a in acts.iter().filter(|a| matches!(a.event, Event::Archive)) {
         b = b.child(glyph_button(k, "reader-archive", a.icon, a.label, Some(keys::label(&a.key)), false, a.event.clone()));
@@ -641,10 +678,13 @@ fn reader_actions(s: &App, k: &Kit) -> Option<El> {
     if f::width() >= 440.0 && mail.can_remind(key) {
         b = b.child(glyph_button(k, "reader-remind", &icons::CLOCK, crate::words::REMIND, Some("H".into()), false, Event::CommandsWith(crate::mail::commands::REMIND_VERB.into())));
     }
-    b = b.child(places::more_button(k, key.clone())).child(el().w(8.0).a11y_hidden());
+    b = b.child(places::more_button(k, key.clone()));
     // Previous and next; where it stands ("7 of 30") is in their names, not beside them.
-    if let Some(p) = actions::step_buttons::<App>(k, mail) {
-        b = b.child(p);
+    if steps {
+        b = b.child(el().w(STEP_GAP - 2.0 * KEY_GAP).a11y_hidden());
+        if let Some(p) = actions::step_buttons::<App>(k, mail) {
+            b = b.child(p);
+        }
     }
     Some(b)
 }
@@ -658,14 +698,14 @@ fn reading_band(s: &App, k: &Kit, a: Arrangement, chrome: Chrome) -> El {
     let mail = &s.mail;
     let i = theme::ink(k.dark);
     let (b, gap) = band("list-bar", chrome, a.side == 0.0);
-    let lead = (gap + f::target() - 8.0).max(0.0);
-    let back = back_button(k, mail);
-    let end = row().key("band-end").center_y().justify_end().animated_changes().children(away(s, k)).children(reader_actions(s, k));
+    let lead = words_lead(chrome, gap);
+    let back = back_button(k, mail, lit(chrome));
+    let end = row().key("band-end").center_y().justify_end().animated_changes().children(away(s, k)).children(reader_actions(s, k)).children(super::split::toggle(s, k).map(|b| b.ml(STEP_GAP)));
     match tabs(k, mail).filter(|_| pills_stay(s, chrome)) {
         Some(tabs) => {
             let side = side_room(mail, chrome);
             let start = row().key("band-start").w(side).min_w(0.0).center_y().clip_rounded(0.0).pl(lead).child(turn::lead_slot(back.shrink().min_w(0.0)));
-            b.child(start).child(el().grow(1.0).min_w(0.0).a11y_hidden()).child(tabs.mx(12.0)).child(el().grow(1.0).min_w(0.0).a11y_hidden()).child(end.w(side).min_w(0.0).clip_rounded(0.0))
+            b.child(start).child(el().grow(1.0).min_w(0.0).a11y_hidden()).child(tabs.mx(12.0)).child(el().grow(1.0).min_w(0.0).a11y_hidden()).child(clip_side(end, side))
         }
         None => {
             let subject = mail.open_key().filter(|_| chrome.height < SHORT && !mail.composing_new()).map(|key| thread::conversation_title(mail, key, mail.summary(key)));
@@ -697,7 +737,6 @@ fn reader_pane(s: &App, k: &Kit, chrome: Chrome) -> El {
     } else {
         el()
     };
-    let (head, _) = head(chrome.height);
     // It fades in whole as it comes, and out as it goes; inside it, the next conversation and
     // everything else are cuts (shell/turn.rs).
     turn::page_fade(col().key("reader-pane"))
@@ -706,7 +745,6 @@ fn reader_pane(s: &App, k: &Kit, chrome: Chrome) -> El {
         .w_full()
         .h_full()
         .min_h(0.0)
-        .child(el().key("band-room").w_full().h(head).a11y_hidden())
         .child(col().key("reader-body").w_full().grow(1.0).min_h(0.0).child(body))
 }
 
@@ -716,6 +754,10 @@ pub fn view(s: &App, k: &Kit, chrome: Chrome) -> El {
     if let Some(page) = crate::onboard::view(s, k, chrome) {
         return page;
     }
+    // Split view: the list in a column, the conversation beside it (shell/split.rs).
+    if super::split::active(s) {
+        return super::split::view(s, k, chrome);
+    }
     let a = arrange(s, chrome.width);
     // The reader is laid out for the width it has this frame, not the last one's.
     thread::set_pane_now(Some(a.main));
@@ -724,11 +766,21 @@ pub fn view(s: &App, k: &Kit, chrome: Chrome) -> El {
     // conversation opens and closes (reading_band). First in the tree, for the keys, and
     // painted over the panes.
     let band = if shown { reading_band(s, k, a, chrome) } else { list_band_for(s, k, a, chrome) };
-    let mut main = el().key("main").w(a.main).h_full().min_w(0.0).child(band.absolute(0.0, 0.0).paint_order(1)).child(list_pane(s, k, chrome, shown).absolute(0.0, 0.0));
+    let (head, _) = head(chrome.height);
+    let gutter = theme::depth::gutter();
+    // The tray (tier 1): its ground and hairline, then what it holds, clipped a hair inside the
+    // hairline so nothing in it (a day's heading held at the top, a designed message's own
+    // ground) ever paints over the edge. The list and the conversation are both in it, so the
+    // frame stays still as one takes the other's place.
+    let ground = theme::depth::tray(el().key("tray").pin(Some(0.0), Some(head), Some(0.0), Some(0.0)), k.dark).a11y_hidden();
+    let mut held = el().key("tray-held").pin(Some(1.0), Some(head + 1.0), Some(1.0), Some(1.0)).clip_rounded(theme::depth::TRAY - 1.0).child(list_pane(s, k, chrome, shown).absolute(0.0, 0.0));
     if shown {
-        main = main.child(reader_pane(s, k, chrome));
+        held = held.child(reader_pane(s, k, chrome));
     }
-    let split = row().key("split").w_full().h_full().child(main);
+    let main = el().key("main").w(a.main).h_full().min_w(0.0).child(band.absolute(0.0, 0.0).paint_order(1)).child(ground).child(held);
+    // The canvas (tier 0) is the window's own fill (shell/mod.rs): the tray stands a gutter in
+    // from its sides and foot, under the band.
+    let split = row().key("split").w_full().h_full().px(gutter).pb(gutter + f::safe()[2].min(gutter)).child(main);
     // Arriving from the first run's last step: the inbox rises in as the page lifts away.
     if s.onboard.arriving {
         return split.transition(rune::Transition::offset(0.0, 22.0).combined(rune::Transition::opacity()).springs(rune::SpringPair::new(rune::Spring::new(0.6, 0.0), rune::Spring::NONE))).enter_delay(0.2);

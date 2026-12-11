@@ -17,6 +17,7 @@ use crate::mail::{Event, Mail};
 use crate::icons;
 use crate::parts::keycap;
 use crate::theme::{self, measured, ty, weight};
+use crate::theme::Craft as _;
 
 /// The body's field key, which takes focus when the composer opens.
 pub const BODY_KEY: &str = "compose-body";
@@ -526,7 +527,7 @@ fn button<S: Host>(k: &Kit, key: &str, label: &str, strong: bool, hint: Option<&
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
         .child(text(label.to_owned()).font(if strong { ty::UI_MEDIUM } else { ty::UI }).color(if strong { i.text } else { i.muted }).a11y_hidden());
     if strong {
-        b = b.fill(i.chip);
+        b = b.craft_key(k.dark);
     }
     if let Some(h) = hint.filter(|_| !theme::frame::touch()) {
         b = b.child(keycap::chip(k, h));
@@ -550,15 +551,16 @@ fn send_button<S: Host>(k: &Kit) -> El {
         .pr(if theme::frame::touch() { 18.0 } else { 14.0 })
         .gap(10.0)
         .center_y()
-        .radius(9.0)
+        .radius(theme::craft::KEY)
         // The surface's one solid action, the same design in both themes (100): ink in light,
-        // a raised surface with full-ink words in dark (`Ink::primary`).
-        .fill(i.primary)
+        // a raised surface with full-ink words in dark (`Ink::primary`), a key that gives
+        // under a press (theme::craft).
+        .craft_primary(k.dark)
         .focusable(true)
         .focus_ring(2.0, 2.0, i.accent)
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
         .child(text("Send").font(weight(ty::CONTROL, 600.0)).color(i.on_primary).a11y_hidden())
-        .children((!theme::frame::touch()).then(|| text(crate::words::send_key_hint()).font(ty::META).color(k.alpha(i.on_primary, 0.62)).a11y_hidden()))
+        .children((!theme::frame::touch()).then(|| text(crate::words::send_key_hint()).font(ty::META).color(k.alpha(i.on_primary, 0.72)).a11y_hidden()))
         .on_press_tx(|s: &mut S, tx: &mut Tx| {
             s.send(Event::SendMessage, tx)
         });
@@ -1419,7 +1421,7 @@ fn small_button<S: Host>(k: &Kit, key: &str, label: &str, act: impl Fn(&mut S, &
             .px(10.0)
             .center()
             .radius(7.0)
-            .fill(i.chip)
+            .craft_key(k.dark)
             .focusable(true)
             .focus_ring(2.0, 1.0, i.accent)
             .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)

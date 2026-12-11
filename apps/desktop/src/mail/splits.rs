@@ -468,7 +468,7 @@ impl Mail {
 
     /// The command menu's rows for the split on screen, and for a search that could be one.
     pub(super) fn split_commands(&self) -> Vec<Command> {
-        let row = |label: &str, event: Event| Command { group: Group::Layout, label: label.to_owned(), event, keys: &[], chord: None, checked: None };
+        let row = |label: &str, event: Event| Command { group: Group::Layout, label: label.to_owned(), event, keys: Vec::new(), chord: None, checked: None };
         let mut out = Vec::new();
         if let Some(s) = self.split_shown() {
             out.push(row("Remove this split", Event::Split(Act::Remove(s.id.clone()))));
@@ -486,7 +486,7 @@ impl Mail {
             return Vec::new();
         }
         let q = query.trim();
-        vec![Command { group: Group::Mail, label: format!("New split: “{q}”"), event: Event::Split(Act::New(q.to_owned())), keys: &[], chord: None, checked: None }]
+        vec![Command { group: Group::Mail, label: format!("New split: “{q}”"), event: Event::Split(Act::New(q.to_owned())), keys: Vec::new(), chord: None, checked: None }]
     }
 
     /// "Rename this split": the words typed after the verb as the one command, or nothing yet.
@@ -499,6 +499,6 @@ impl Mail {
         if name.is_empty() {
             return Some(Vec::new());
         }
-        Some(vec![Command { group: Group::Layout, label: format!("Rename this split “{name}”"), event: Event::Split(Act::Rename(s.id.clone(), name.to_owned())), keys: &[], chord: None, checked: None }])
+        Some(vec![Command { group: Group::Layout, label: format!("Rename this split “{name}”"), event: Event::Split(Act::Rename(s.id.clone(), name.to_owned())), keys: Vec::new(), chord: None, checked: None }])
     }
 }

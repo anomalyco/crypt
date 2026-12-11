@@ -37,6 +37,10 @@ pub(super) enum Action {
     Themes {
         install: bool,
     },
+    /// Read or write `<profile>/keys.json` keybindings (preset + per-command overrides).
+    Keybindings {
+        write: bool,
+    },
     /// A fixed native UI action on the open desktop (OS dialogs keep their own consent).
     Desktop,
     /// The feedback message Help › Send Feedback… opens, as text, or (issue) the GitHub link Report
@@ -262,6 +266,7 @@ pub(super) fn definition(spec: &Spec) -> Value {
 fn valid_pattern(text: &str, pattern: &str) -> bool {
     let hex = |s: &str| s.len() == 16 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
     match pattern {
+        "^(crypt|gmail|superhuman)$" => matches!(text, "crypt" | "gmail" | "superhuman"),
         "^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,127}$" | "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$" => {
             let punctuation = if pattern.contains(':') { "_.:@-" } else { "_-" };
             text.len() <= 128
@@ -345,10 +350,78 @@ pub(super) async fn call(served: &Served, agents: &Agents, caller: &Caller, spec
         Action::Preference { key, default, write } => {
             let result =
                 if *write { agents.preferences.update(&json!({*key: arguments["value"]}), false).await } else { agents.preferences.snapshot().await };
+            if *write && result.is_ok() {
+                if *key == "auto_archive_signin_codes"
+                    && let Some(on) = arguments["value"].as_bool()
+                {
+                    let _synced = ask(served, Command::SetAutoArchiveSignin(on)).await;
+                }
+                if *key == "keybindings_preset"
+                    && let Some(name) = arguments["value"].as_str()
+                    && let Some(preset) = inbox_core::KeymapPreset::from_id(name)
+                {
+                    let mut cfg = load_keybindings(&agents.profile);
+                    cfg.preset = preset;
+                    let _saved = save_keybindings(&agents.profile, &cfg);
+                }
+            }
             Ok(match result {
                 Ok(snapshot) => ok(json!({"value":snapshot["values"].get(*key).unwrap_or(default), "revision":snapshot["revision"]})),
                 Err(why) => refusal(why),
             })
+        }
+        Action::Keybindings { write } => {
+            if !*write {
+                let cfg = load_keybindings(&agents.profile);
+                return Ok(ok(json!({
+                    "preset": cfg.preset.id(),
+                    "overrides": cfg.overrides,
+                    "resolved": cfg.resolved(),
+                })));
+            }
+            let mut cfg = load_keybindings(&agents.profile);
+            if arguments.get("reset").and_then(Value::as_bool) == Some(true) {
+                cfg.overrides.clear();
+            }
+            if let Some(p) = arguments.get("preset").and_then(Value::as_str) {
+                let Some(preset) = inbox_core::KeymapPreset::from_id(p) else {
+                    return Ok(refusal("Unknown keybindings preset; use crypt, gmail, or superhuman."));
+                };
+                cfg.preset = preset;
+            }
+            if let Some(map) = arguments.get("overrides").and_then(Value::as_object) {
+                for (cmd, val) in map {
+                    let parsed = match val {
+                        Value::Null => None,
+                        Value::Array(items) => {
+                            let mut list = Vec::with_capacity(items.len());
+                            for item in items {
+                                let Some(s) = item.as_str() else {
+                                    return Ok(refusal("Shortcut values must be strings."));
+                                };
+                                list.push(s.to_owned());
+                            }
+                            Some(list)
+                        }
+                        _ => return Ok(refusal("Override must be an array of shortcut strings or null.")),
+                    };
+                    if !cfg.set_override(cmd, parsed) {
+                        return Ok(refusal(format!("Invalid command id or shortcut for {cmd:?}.")));
+                    }
+                }
+            }
+            if let Err(err) = save_keybindings(&agents.profile, &cfg) {
+                return Ok(refusal(format!("Could not save keys.json: {err}")));
+            }
+            let _bumped = agents
+                .preferences
+                .update(&json!({"keybindings_preset": cfg.preset.id()}), false)
+                .await;
+            Ok(ok(json!({
+                "preset": cfg.preset.id(),
+                "overrides": cfg.overrides,
+                "resolved": cfg.resolved(),
+            })))
         }
         Action::Account => {
             let answer = match ask(served, Command::Directory).await {
@@ -476,4 +549,56 @@ async fn read_attachment(served: &Served, args: &Value) -> Result<Value, CallErr
         Ok(Ok(value)) => ok(value),
         _ => refusal("Couldn't read this part at that offset."),
     })
+}
+
+pub(crate) fn load_keybindings(profile: &std::path::Path) -> inbox_core::KeybindingsConfig {
+    let path = inbox_core::keybindings::file_path(profile);
+    match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice::<inbox_core::KeybindingsConfig>(&bytes)
+            .map(inbox_core::keybindings::into_clean)
+            .unwrap_or_default(),
+        Err(_) => inbox_core::KeybindingsConfig::default(),
+    }
+}
+
+pub(crate) fn save_keybindings(
+    profile: &std::path::Path,
+    cfg: &inbox_core::KeybindingsConfig,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(profile)?;
+    let path = inbox_core::keybindings::file_path(profile);
+    let tmp = profile.join(format!(".{}.tmp", inbox_core::keybindings::FILE_NAME));
+    let bytes = serde_json::to_vec_pretty(cfg)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    std::fs::write(&tmp, bytes)?;
+    inbox_platform::atomic_replace(&tmp, &path)
+}
+
+#[cfg(test)]
+mod keybindings_persistence_tests {
+    use super::*;
+    use inbox_core::{Hotkey, Key, KeybindingsConfig, KeymapPreset};
+
+    #[test]
+    fn keys_json_persists_preset_and_overrides_on_disk() {
+        let dir = std::env::temp_dir().join(format!(
+            "crypt-server-keys-test-{}",
+            std::process::id()
+        ));
+        let _cleaned = std::fs::remove_dir_all(&dir);
+        let mut cfg = KeybindingsConfig {
+            preset: KeymapPreset::Superhuman,
+            overrides: Default::default(),
+        };
+        assert!(cfg.set_override("pin", Some(vec!["shift+p".into()])));
+        assert!(cfg.set_override("watch", Some(vec!["cmd+w".into()])));
+        save_keybindings(&dir, &cfg).expect("save keys.json");
+        let loaded = load_keybindings(&dir);
+        assert_eq!(loaded, cfg);
+        assert_eq!(loaded.preset, KeymapPreset::Superhuman);
+        assert_eq!(loaded.keys_for("pin"), vec![Hotkey::shift(Key::Char('p'))]);
+        assert_eq!(loaded.keys_for("watch"), vec![Hotkey::primary(Key::Char('w'))]);
+        assert_eq!(loaded.keys_for("remind"), vec![Hotkey::plain(Key::Char('h'))]);
+        let _cleaned = std::fs::remove_dir_all(&dir);
+    }
 }

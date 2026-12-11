@@ -218,10 +218,10 @@ pub fn sheet<S: Host>(k: &Kit, mail: &Mail, height: f32, layer: &mut Vec<El>) {
         .label(title)
         .w_full()
         .max_w(if two { TWO_W } else { SHEET_W })
-        .radius(14.0)
+        .radius(theme::depth::SHEET)
         .fill(i.raised)
         .border(1.0, i.edge)
-        .clip_rounded(14.0)
+        .clip_rounded(theme::depth::SHEET)
         // Shown whole in one frame and gone in one; only the scrim under it fades.
         .transition(rune::Transition::none())
         .instant_changes()

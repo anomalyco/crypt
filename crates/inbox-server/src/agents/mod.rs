@@ -31,6 +31,7 @@ pub mod clients;
 mod hooks;
 pub mod mcp;
 pub mod run;
+mod scope;
 mod setup;
 mod signin;
 pub mod stdio;
@@ -76,6 +77,10 @@ pub struct Agents {
     pub sessions: mcp::Sessions,
     pub(crate) desktop: native_controls::Desktop,
     pub(crate) preferences: desktop_preferences::Preferences,
+    /// What each client with a data scope wrote and did since the service started (`scope`).
+    pub(crate) owned: scope::Owned,
+    /// The hooks' log and the runs under way (`hooks`).
+    pub(crate) hooks: hooks::Shared,
 }
 
 static AGENTS: OnceLock<Arc<Agents>> = OnceLock::new();
@@ -83,7 +88,15 @@ static AGENTS: OnceLock<Arc<Agents>> = OnceLock::new();
 /// Opens the agents' state for the profile and starts watching for mail the hooks want; once per
 /// process (a second call keeps the first).
 pub fn start(served: &Arc<Served>, profile: &Path) {
-    let agents = Arc::new(Agents { profile: profile.to_path_buf(), clients: clients::Clients::open(profile), sessions: mcp::Sessions::default(), desktop: native_controls::Desktop::default(), preferences: desktop_preferences::Preferences::open(profile) });
+    let agents = Arc::new(Agents {
+        profile: profile.to_path_buf(),
+        clients: clients::Clients::open(profile),
+        sessions: mcp::Sessions::default(),
+        desktop: native_controls::Desktop::default(),
+        preferences: desktop_preferences::Preferences::open(profile),
+        owned: scope::Owned::default(),
+        hooks: hooks::Shared::open(profile),
+    });
     if AGENTS.set(agents.clone()).is_ok() {
         hooks::start(served.clone(), agents);
     }
@@ -126,7 +139,7 @@ async fn agents_get(State(served): State<Arc<Served>>, method: Method, headers: 
         return response;
     }
     let Some(agents) = agents() else { return empty(StatusCode::NOT_FOUND) };
-    json(StatusCode::OK, &AgentsView { clients: agents.clients.list(), hooks: hooks::view(&agents) })
+    json(StatusCode::OK, &AgentsView { clients: agents.clients.list(), hooks: hooks::view(&agents, None) })
 }
 
 #[derive(Deserialize)]
@@ -135,9 +148,14 @@ struct Allow {
     send: Option<bool>,
     #[serde(default)]
     manage: Option<bool>,
+    /// The client's whole data scope, in place of the one it has; {} is all mail.
+    #[serde(default)]
+    scope: Option<inbox_core::scope::Scope>,
 }
 
-/// PUT /api/agents/clients/{id} `{"send":bool,"manage":bool}` (either may be left out): the row.
+/// PUT /api/agents/clients/{id} `{"send":bool,"manage":bool,"scope":{…}}` (any may be left out):
+/// the row. The person's own route (Settings › Agents, `inboxctl agents`), never a tool: here a
+/// scope may be widened as well as narrowed.
 async fn client_put(State(served): State<Arc<Served>>, method: Method, headers: HeaderMap, Extension(at): Extension<Arrival>, UrlPath(id): UrlPath<String>, body: Body) -> Response {
     if let Err(response) = http::allow_local(&served, &method, &headers, &at).await {
         return response;
@@ -149,6 +167,23 @@ async fn client_put(State(served): State<Arc<Served>>, method: Method, headers: 
     };
     let Ok(allow) = serde_json::from_slice::<Allow>(&bytes) else { return empty(StatusCode::BAD_REQUEST) };
     let mut row = None;
+    if let Some(scope) = allow.scope {
+        if !agents.clients.list().iter().any(|c| c.id == id) {
+            return empty(StatusCode::NOT_FOUND);
+        }
+        // Checked whole before anything is kept: a mistyped account would hide all mail.
+        let scope = match scope.normalized() {
+            Ok(scope) => scope,
+            Err(why) => return json(StatusCode::BAD_REQUEST, &serde_json::json!({ "error": why })),
+        };
+        if let Err(why) = scope::known(&served, &agents, &scope).await {
+            return json(StatusCode::BAD_REQUEST, &serde_json::json!({ "error": why }));
+        }
+        row = agents.clients.set_scope(&id, scope);
+        if row.is_none() {
+            return json(StatusCode::INTERNAL_SERVER_ERROR, &serde_json::json!({ "error": "The agent's access couldn't be saved on this Mac." }));
+        }
+    }
     if let Some(send) = allow.send {
         row = agents.clients.set(&id, Tier::Send, send);
     }

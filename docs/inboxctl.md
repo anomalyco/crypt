@@ -437,8 +437,9 @@ For Ryan, after round 9's adoption left items in the keychain (quit Crypt first)
 |---|---|
 | `mcp [--client ID]` | MCP over stdio for an agent that starts it as its server, carried to the running service (docs/api.md "Agents (MCP)") |
 | `tool NAME [JSON\|-]` | one MCP tool, as the client "inboxctl"; prints its structured answer, or why it was refused (exit 1) |
-| `agents` | the clients that have connected: `client= name= send= manage= seen_ms=` |
-| `agents allow CLIENT send\|manage` | lets one send mail, or change the setup; only at a terminal, where it asks you to type the client's name |
+| `agents` | the clients that have connected: `client= name= send= manage= scope= seen_ms=` |
+| `agents scope CLIENT [JSON\|all\|-]` | which mail one may see (docs/api.md "Data scopes"): shows it, or sets the whole scope; showing it more mail asks you to type the client's name at a terminal |
+| `agents allow CLIENT send\|manage` | lets one send mail, or change the setup (hooks that run commands as you included); only at a terminal, where it asks you to type the client's name |
 | `agents stop CLIENT send\|manage` · `agents forget CLIENT --confirm` | takes it back; forgets the client |
 
 
@@ -465,10 +466,10 @@ Reading and organizing need no additional grant. A desktop, view or account chan
 | General | `status`, `get_notify`, `set_notify`, `get_badge`, `set_badge`, `get_keep_running`, `set_keep_running`, `get_spellcheck`, `set_spellcheck`, `get_system_settings`, `set_open_at_login`, `request_default_mail_app`, `feedback_draft`, `issue_url` |
 | Advanced | `run_command`, `service` |
 | Accounts | `add_account`, `sign_in_status`, `list_accounts`, `account_state`, `set_account_role`, `rename_account`, `remove_account`, `sync_account`, `allow_account_writes`, `set_imap_password`, `add_imap_account`, `sign_in_again`, `list_sign_in_clients`, `move_google_account`, `set_imap_identity` |
-| Agents | `list_hooks`, `set_hooks`, `list_actions`, `set_actions`, `list_agents` |
+| Agents | `list_hooks`, `set_hooks`, `upsert_hook`, `remove_hook`, `test_hook`, `hook_runs`, `get_agent_scope`, `set_agent_scope`, `list_actions`, `set_actions`, `list_agents` |
 | Appearance | `get_appearance`, `set_appearance`, `get_theme`, `set_theme`, `list_themes`, `install_theme`, `get_accent`, `set_accent`, `get_text_size`, `set_text_size`, `reset_appearance` |
 | Inbox | `get_done_after_copy`, `set_done_after_copy`, `get_morning_brief`, `set_morning_brief` |
-| Views | `get_reader`, `set_reader`, `get_open_motion`, `set_open_motion`, `get_contact_pictures`, `set_contact_pictures`, `get_gravatar`, `set_gravatar`, `get_density`, `set_density`, `get_bundles`, `set_bundles`, `get_splits`, `set_splits`, `get_tab`, `set_tab`, `get_nav_hidden`, `set_nav_hidden`, `current_mailbox`, `open_mailbox`, `list_views`, `get_pinned_labels`, `set_pinned_labels`, `open_split` |
+| Views | `get_reader`, `set_reader`, `get_open_motion`, `set_open_motion`, `get_view_layout`, `set_view_layout`, `get_split_width`, `set_split_width`, `get_contact_pictures`, `set_contact_pictures`, `get_gravatar`, `set_gravatar`, `get_density`, `set_density`, `get_bundles`, `set_bundles`, `get_splits`, `set_splits`, `get_tab`, `set_tab`, `get_nav_hidden`, `set_nav_hidden`, `current_mailbox`, `open_mailbox`, `list_views`, `get_pinned_labels`, `set_pinned_labels`, `open_split` |
 | Addresses you send from | `get_signatures`, `set_signatures` |
 | Snippets | `get_snippets`, `set_snippets` |
 | Rules | `list_rules`, `dry_run_rule`, `put_rule`, `delete_rule`, `run_rule`, `undo_rule_run`, `parse_rule` |

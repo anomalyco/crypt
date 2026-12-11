@@ -17,7 +17,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const STDIN_LIMIT: u64 = 4 * 1024 * 1024;
 
 pub fn handles(c: &[&str]) -> bool {
-    matches!(c, ["mcp"] | ["help"] | ["help", _] | ["help", _, "--json"] | ["tool", _] | ["tool", _, _] | ["control", _] | ["control", _, _] | ["agents"] | ["agents", "allow" | "stop", _, "send" | "manage"] | ["agents", "forget", _] | ["agents", "forget", _, "--confirm"])
+    matches!(c, ["mcp"] | ["help"] | ["help", _] | ["help", _, "--json"] | ["tool", _] | ["tool", _, _] | ["control", _] | ["control", _, _] | ["agents"] | ["agents", "allow" | "stop", _, "send" | "manage"] | ["agents", "scope", _] | ["agents", "scope", _, _] | ["agents", "forget", _] | ["agents", "forget", _, "--confirm"])
 }
 
 pub fn run(profile: &Path, c: &[&str]) -> Result<()> {
@@ -34,7 +34,7 @@ pub fn run(profile: &Path, c: &[&str]) -> Result<()> {
             for client in &clients {
                 let word = |k: &str| client.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
                 let on = |k: &str| client.get(k).and_then(Value::as_bool).unwrap_or(false);
-                println!("client={} name={:?} send={} manage={} seen_ms={}", word("id"), word("name"), on("send"), on("manage"), client.get("seen_ms").and_then(Value::as_i64).unwrap_or(0));
+                println!("client={} name={:?} send={} manage={} scope={} seen_ms={}", word("id"), word("name"), on("send"), on("manage"), scope_of(client).map_or_else(|| "unreadable".to_owned(), |scope| format!("{:?}", scope.summary())), client.get("seen_ms").and_then(Value::as_i64).unwrap_or(0));
             }
             if clients.is_empty() {
                 println!("none");
@@ -47,23 +47,68 @@ pub fn run(profile: &Path, c: &[&str]) -> Result<()> {
             let row = call(profile, "PUT", &format!("/api/agents/clients/{id}"), Some(&json!({ *tier: *verb == "allow" })))?;
             println!("client={} send={} manage={}", row.get("id").and_then(Value::as_str).unwrap_or(id), row.get("send").and_then(Value::as_bool).unwrap_or(false), row.get("manage").and_then(Value::as_bool).unwrap_or(false));
         }
+        ["agents", "scope", id] => {
+            let client = client_row(profile, id)?;
+            let scope = scope_of(&client).ok_or("the service's answer couldn't be read")?;
+            println!("client={id} scope={:?}", scope.summary());
+            println!("{}", serde_json::to_string_pretty(&scope)?);
+        }
+        ["agents", "scope", id, wanted] => {
+            let client = client_row(profile, id)?;
+            let had = scope_of(&client).ok_or("the service's answer couldn't be read")?;
+            let text = if *wanted == "-" { from_stdin()? } else { (*wanted).to_owned() };
+            // "all" is the whole mail again; anything else is the scope's JSON, whole.
+            let wanted: inbox_core::scope::Scope = if text.trim() == "all" {
+                inbox_core::scope::Scope::default()
+            } else {
+                serde_json::from_str(&text).map_err(|e| format!("the scope isn't JSON like {{\"allowed_accounts\":[\"ID\"],\"allowed_splits\":[\"feed\"],\"blocked_senders\":[\"hr@example.com\"],\"exclude_queries\":[\"subject:payroll\"]}} (or the word all): {e}"))?
+            };
+            let wanted = wanted.normalized()?;
+            // Showing an agent more is the person's to do, typed at a terminal; less needs no asking.
+            if !wanted.narrows(&had) {
+                confirm_words(id, &format!("Let {id} see more mail on this Mac ({})?", wanted.summary()))?;
+            }
+            let row = call(profile, "PUT", &format!("/api/agents/clients/{id}"), Some(&json!({ "scope": wanted })))?;
+            let now = scope_of(&row).ok_or("the service's answer couldn't be read")?;
+            println!("client={id} scope={:?}", now.summary());
+            println!("{}", serde_json::to_string_pretty(&now)?);
+        }
         ["agents", "forget", id] => return Err(format!("forgetting {id} removes it and what it was allowed: run \"inboxctl agents forget {id} --confirm\" if that is what you mean. Nothing was changed.").into()),
         ["agents", "forget", id, "--confirm"] => {
             call(profile, "DELETE", &format!("/api/agents/clients/{id}"), None)?;
             println!("forgot client={id}");
         }
-        _ => return Err("agents | agents allow|stop CLIENT send|manage | agents forget CLIENT --confirm | help [GROUP] | control NAME [JSON|-] | tool NAME [JSON|-] | mcp".into()),
+        _ => return Err("agents | agents allow|stop CLIENT send|manage | agents scope CLIENT [JSON|all|-] | agents forget CLIENT --confirm | help [GROUP] | control NAME [JSON|-] | tool NAME [JSON|-] | mcp".into()),
     }
     Ok(())
 }
 
+/// One client's row from the service, by its id.
+fn client_row(profile: &Path, id: &str) -> Result<Value> {
+    let view = call(profile, "GET", "/api/agents", None)?;
+    view.get("clients").and_then(Value::as_array).and_then(|clients| clients.iter().find(|client| client.get("id").and_then(Value::as_str) == Some(id)).cloned()).ok_or_else(|| format!("no agent {id:?} has connected to this Mac; \"inboxctl agents\" lists the ones that have").into())
+}
+
+/// A client row's data scope; all mail when the row names none.
+fn scope_of(client: &Value) -> Option<inbox_core::scope::Scope> {
+    match client.get("scope") {
+        None | Some(Value::Null) => Some(inbox_core::scope::Scope::default()),
+        Some(scope) => serde_json::from_value(scope.clone()).ok(),
+    }
+}
+
 /// The person, at a terminal, types the client's name: nothing else allows it here.
 fn confirm(id: &str, tier: &str) -> Result<()> {
+    let what = if tier == "send" { "send mail" } else { "change your setup (accounts, other Macs, remote access, and hooks that run commands as you)" };
+    confirm_words(id, &format!("Allow {id} to {what} from this Mac?"))
+}
+
+/// The question, answered by typing the client's name at a terminal.
+fn confirm_words(id: &str, question: &str) -> Result<()> {
     if !std::io::stdin().is_terminal() {
         return Err("allowing an agent is yours to do: run this yourself in Terminal (it asks you to confirm), or use Crypt › Settings › Agents. Nothing was changed.".into());
     }
-    let what = if tier == "send" { "send mail" } else { "change your setup (accounts, other Macs, remote access)" };
-    eprint!("Allow {id} to {what} from this Mac? Type {id} to confirm: ");
+    eprint!("{question} Type {id} to confirm: ");
     std::io::stderr().flush()?;
     let mut typed = String::new();
     std::io::stdin().lock().read_line(&mut typed)?;

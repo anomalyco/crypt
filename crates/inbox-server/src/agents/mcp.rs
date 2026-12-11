@@ -162,7 +162,9 @@ pub(crate) async fn post(State(served): State<Arc<Served>>, method: Method, head
         return failure(StatusCode::NOT_FOUND, &id, -32001, "Session not found; initialize again.");
     }
     let row = agents.clients.seen(client);
-    let caller = tools::Caller { client: bound.map_or_else(String::new, |_| row.id), name: row.name };
+    // What it may do is its bound id's (none when unbound); what mail it may see is its row's,
+    // an unbound client's included.
+    let caller = tools::Caller { client: bound.map_or_else(String::new, |_| row.id.clone()), row: row.id, name: row.name, scope: row.scope };
     let result = match method {
         "server/discover" => serde_json::json!({
             "supportedVersions": SUPPORTED,

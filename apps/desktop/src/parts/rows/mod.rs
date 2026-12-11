@@ -2,6 +2,7 @@
 //! the template is `column`'s.
 
 pub mod column;
+pub mod split_row;
 
 use inbox_core::{Density, RowTemplate};
 use inbox_api::Summary;
@@ -24,6 +25,8 @@ pub struct RowLook {
     pub headings: bool,
     /// The list has less room than the full row wants: three lines a row.
     pub narrow: bool,
+    /// The list is Split view's column: its rows are `split_row`'s.
+    pub split: bool,
 }
 
 /// Where the row is with the list's cursor.
@@ -70,6 +73,12 @@ pub fn thread_label(mail: &crate::mail::Mail, s: &Summary, marks: bool) -> Strin
     let mut parts: Vec<String> = vec![if n > 1 { format!("{who}, {n} messages") } else { who }, crate::words::subject(&s.facts.subject), clock.list_date(s.facts.date)];
     if s.facts.unread {
         parts.push("unread".into());
+    }
+    if s.pinned {
+        parts.push("pinned".into());
+    }
+    if s.watched {
+        parts.push("watched".into());
     }
     if s.facts.starred {
         parts.push("starred".into());

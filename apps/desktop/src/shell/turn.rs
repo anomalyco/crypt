@@ -43,7 +43,7 @@ pub const TURN: Spring = Spring::new(0.18, 0.0);
 /// How far it comes from (points).
 const TURN_BY: f32 = 24.0;
 /// The tab pill's travel.
-pub const MARK: Spring = Spring::new(0.18, 0.0);
+pub const MARK: Spring = crate::theme::craft::DETENT;
 /// How the command palette comes in at the window's top (Ryan, 2026-12-02: "a generic ⌘K
 /// palette at the top, maybe with a nice animation where it swoops down or morphs from another
 /// component"): a short fall into place (`Swoop`), or growing out of the split pills' track
@@ -199,8 +199,10 @@ pub fn begin(cx: &rune::Cx<crate::app::App>, motion: inbox_core::settings::OpenM
 /// conversation in both. Whether the view needs drawing again.
 pub fn tend_reader(s: &crate::app::App, tx: &mut Tx) -> bool {
     let mail = &s.mail;
-    let shown = super::zen::reader_visible(s);
-    let key = mail.open_key().filter(|_| !mail.composing_new()).cloned();
+    // Split view's reader stands beside the list and never covers it: nothing opens or closes.
+    let split = super::split::active(s);
+    let shown = !split && super::zen::reader_visible(s);
+    let key = mail.open_key().filter(|_| !split && !mail.composing_new()).cloned();
     let now = tx.clock();
     let fade = crossfades(mail.settings().open_motion);
     CROSSFADING.with(|c| c.set(fade));
@@ -427,17 +429,9 @@ pub fn pages(page: El) -> El {
 /// through: Ryan, 2026-12-02). The segmented controls' chosen cell
 /// (theme.rs `Segmented`): `chosen` edged with `chosen_edge`, a small flat shadow under it.
 pub fn tab_pill(k: &rune_kit::Kit, rect: [f32; 4]) -> El {
-    let i = crate::theme::ink(k.dark);
     let [x, y, w, h] = rect;
-    let shade: Color = rune::oklcha(0.0, 0.0, 0.0, if k.dark { 0.32 } else { 0.08 });
-    el().key("tab-pill")
-        .absolute(x, y)
-        .w(w)
-        .h(h)
-        .radius(h / 2.0)
-        .fill(i.chosen)
-        .border(1.0, i.chosen_edge)
-        .shadow(1.0, 3.0, shade)
+    // A key in the splits' well: it slides to each tab's place and stops dead (theme::craft).
+    crate::theme::craft::cell(el().key("tab-pill").absolute(x, y).w(w).h(h).radius(crate::theme::craft::CELL), k.dark)
         .motion(MARK)
         .transition(Transition::none())
         .a11y_hidden()
@@ -489,7 +483,9 @@ pub fn row() -> Transition {
 /// The folders drawer: out of the leading edge its control is on, and gone at once as it closes
 /// (a place chosen shows under it in the same frame: acceptance O9).
 pub fn drawer() -> Transition {
-    Transition::asymmetric(Transition::move_edge(rune::Edge::Leading), Transition::none()).springs(SpringPair::new(DRAWER_IN, Spring::NONE))
+    // A floating sheet (theme::depth): it slides out of the leading edge and fades in on the same
+    // curve, so its shadow never pops in ahead of it.
+    Transition::asymmetric(Transition::move_edge(rune::Edge::Leading).combined(Transition::opacity()), Transition::none()).springs(SpringPair::new(DRAWER_IN, Spring::NONE))
 }
 
 /// The scrim under the drawer, coming with it and gone with it (acceptance O9).

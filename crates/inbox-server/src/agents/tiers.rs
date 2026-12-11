@@ -8,14 +8,14 @@ use super::Tier;
 
 /// Commands that only read.
 const READ: &[&str] = &[
-    "Files", "FollowUps", "Quiet", "Rules", "DryRunRule", "ScreenedSenders", "SenderGroups", "ProviderFacts", "People", "Mesh", "OpenCodeStatus", "LabelImpact", "Discover", "DiscoverAccount", "ListGoogleClients", "SignInClients", "CheckGoogleClient", "Invitation", "CheckStep", "Unreadable", "Snoozes", "ImageSenders", "GetDraft",
+    "Files", "FollowUps", "Quiet", "Rules", "DryRunRule", "ScreenedSenders", "SenderGroups", "Recommendations", "SenderInsights", "ProviderFacts", "People", "Mesh", "OpenCodeStatus", "LabelImpact", "Discover", "DiscoverAccount", "ListGoogleClients", "SignInClients", "CheckGoogleClient", "Invitation", "CheckStep", "Unreadable", "Snoozes", "ImageSenders", "GetDraft",
     "ListDrafts", "Attachment", "DraftRows", "Outgoing", "ListOutgoing", "MailReceipt", "MailSummary", "BulkParts", "SentCounts", "Directory", "View", "InboxSplits", "StackPreview", "Search", "SearchMail", "SearchMessages", "WatchEvents", "SearchServer", "Locate", "Reader", "ListChanges",
     "FindInConversation", "Summaries", "ConversationTriage", "MonthCounts", "ReaderTail", "ReaderEarlier", "ReaderWithBodies", "Hydrate", "RichBody", "Body", "NewMail", "Probe", "Open",
 ];
 
 /// Changes undo takes back, drafts, and what only steers this Mac's own work.
 const ORGANIZE: &[&str] = &[
-    "FollowUp", "Unfollow", "Mute", "BeginDraft", "PutDraft", "ContinueDraft", "AttachBytes", "AttachPart", "RemoveAttachment", "ReorderAttachments", "DismissRepair", "RefreshIdentities",
+    "FollowUp", "Unfollow", "Mute", "ApplyRecommendation", "DismissRecommendation", "BeginDraft", "PutDraft", "ContinueDraft", "AttachBytes", "AttachPart", "RemoveAttachment", "ReorderAttachments", "DismissRepair", "RefreshIdentities",
     "RetryUnreadable", "Snooze", "Unsnooze", "CancelSend", "SaveDraftParts", "UndoDiscardDraft", "SaveDraft", "CancelAttachment", "DiscardDraft", "UndoSend", "DiscardHeldSend", "SubmitMail",
     "UndoMail", "SubmitMailAll", "SubmitMailKeys", "SubmitMailBatch", "Sync", "CheckNow", "CheckNew", "FlushDraft", "ResolveDraft", "Act", "Undo", "CloseReader", "CloseReaderFor", "VisibleScope", "RowsInView", "SetForeground", "SyncPages",
 ];

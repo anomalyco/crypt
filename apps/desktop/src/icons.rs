@@ -119,3 +119,23 @@ pub static MENU: Icon = Icon {
     view: 16.0,
     body: r#"<path d="M2 5H14M2 11H14" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/>"#,
 };
+
+pub static PIN: Icon = Icon {
+    name: "inbox-pin",
+    view: 16.0,
+    body: r#"<path d="M5.5 2.5H10.5L9.5 6.5L12 8.5V10H8.75V14L8 14.5L7.25 14V10H4V8.5L6.5 6.5L5.5 2.5Z" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linejoin="round" stroke-linecap="round"/>"#,
+};
+
+pub static BELL: Icon = Icon {
+    name: "inbox-bell",
+    view: 16.0,
+    body: r#"<path d="M8 2.25C5.65 2.25 4 4.1 4 6.5V9.5L2.75 11.25H13.25L12 9.5V6.5C12 4.1 10.35 2.25 8 2.25Z" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linejoin="round"/><path d="M6.5 11.75C6.75 12.8 7.3 13.5 8 13.5C8.7 13.5 9.25 12.8 9.5 11.75" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/>"#,
+};
+
+/// Split view: the window as a list's column and a conversation beside it (the band's view
+/// button, shell/split.rs).
+pub static SPLIT_VIEW: Icon = Icon {
+    name: "inbox-split-view",
+    view: 16.0,
+    body: r#"<path d="M2 3.5H14V12.5H2Z" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linejoin="round"/><path d="M6.5 3.5V12.5" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linecap="round"/>"#,
+};

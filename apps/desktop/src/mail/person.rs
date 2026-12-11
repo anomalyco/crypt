@@ -375,7 +375,7 @@ impl Mail {
     /// no sender is called that.
     pub(super) fn named_mail(&self) -> Vec<Command> {
         let Some((words, hits)) = self.named_rows() else { return Vec::new() };
-        let row = |label: String, event: Event| Command { group: inbox_core::Group::Mail, label, event, keys: &[], chord: None, checked: None };
+        let row = |label: String, event: Event| Command { group: inbox_core::Group::Mail, label, event, keys: Vec::new(), chord: None, checked: None };
         let mut out: Vec<Command> = hits.iter().take(NAMED).map(|s| row(s.facts.subject.clone(), Event::Activate(Item::Thread(s.key.clone())))).collect();
         // Whose mail it is, where every result is one person's; the words, where it isn't.
         let whose = |s: &Summary| self.others(s).into_iter().find(|n| called(n, &words));

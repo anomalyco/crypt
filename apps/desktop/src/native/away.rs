@@ -222,7 +222,7 @@ mod mac {
             // test log's word for it, `why` the one INBOX_METRICS prints.
             let (why, logged) = if running {
                 ("the app runs", "app running")
-            } else if prefs.notify == Notify::Off {
+            } else if prefs.notify == Notify::Off && !arrivals.iter().any(|a| a.watched) {
                 ("notifications off", "off")
             } else if !prefs.asked {
                 ("notifications not asked for yet", "not asked")
@@ -266,11 +266,7 @@ mod mac {
                 let category = page.get(&key).or_else(|| self.seen.get(&key)).map_or("", |(c, _)| c.as_str());
                 // Read here already (the page says so): nothing to tell.
                 let unread = page.get(&key).is_none_or(|(_, u)| *u);
-                let wanted = match notify {
-                    Notify::All => !bulk(category),
-                    Notify::People => category == "People",
-                    Notify::Off => false,
-                };
+                let wanted = if a.watched { true } else { match notify { Notify::All => !bulk(category), Notify::People => category == "People", Notify::Watched | Notify::Off => false } };
                 if metrics && own && unread {
                     let why = if !wanted { "its kind doesn't notify" } else { "notifies" };
                     eprintln!("inbox: away: new mail in {}:{} ({category}): {why}", key.account, key.id);

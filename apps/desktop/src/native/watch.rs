@@ -57,9 +57,23 @@ pub struct Watch {
     posted: HashMap<Key, String>,
 }
 
-/// Bundles that never notify.
+/// Bundles that never notify (unless the thread is explicitly watched).
 pub(super) fn bulk(category: &str) -> bool {
     matches!(category, "Promotions" | "Notifications" | "Updates" | "Newsletters" | "Social")
+}
+
+/// Whether an arriving unread message should post a system notification.
+/// Watched threads ALWAYS notify — even when general notifications are muted (Off / Watched only)
+/// or when the thread lives in Other / Feed / Promotions / Newsletters.
+pub(crate) fn should_notify(notify: Notify, category: &str, watched: bool) -> bool {
+    if watched {
+        return true;
+    }
+    match notify {
+        Notify::All => !bulk(category),
+        Notify::People => category == "People",
+        Notify::Watched | Notify::Off => false,
+    }
 }
 
 /// After any change: the badge, the first ask for notifications, and a look at what arrived
@@ -100,7 +114,8 @@ pub(super) fn tend(s: &mut App) {
         }
     }
     // New mail could notify from here on (the frame's signal): ask then, and start watching.
-    if s.native.prefs.notify == Notify::Off || !s.mail.ready_to_notify() {
+    // Even when general notifications are Off, watched threads still monitor arrivals.
+    if (s.native.prefs.notify == Notify::Off && !s.mail.has_watched_threads()) || !s.mail.ready_to_notify() {
         return;
     }
     if !s.native.prefs.asked {
@@ -229,11 +244,8 @@ fn look(s: &mut App, page: HashMap<Key, (String, bool)>, feed: Option<(Vec<Arriv
         let category = page.get(&key).or_else(|| w.seen.get(&key)).map_or("", |(c, _)| c.as_str());
         // Read here already (the page says so): nothing to tell.
         let unread = page.get(&key).is_none_or(|(_, u)| *u);
-        let wanted = match notify {
-            Notify::All => !bulk(category),
-            Notify::People => category == "People",
-            Notify::Off => false,
-        };
+        let watched = a.watched || s.mail.is_watched(&key);
+        let wanted = should_notify(notify, category, watched);
         if metrics && own && unread {
             let why = if !wanted { "its kind doesn't notify" } else if !allowed { "notifications refused" } else if in_front { "the window is in front" } else { "notifies" };
             eprintln!("inbox: new mail in {}:{} ({category}): {why}", key.account, key.id);
@@ -387,5 +399,31 @@ pub(super) fn clicked_linux(s: &mut App, click: inbox_platform::NotifyClick, tx:
             }
             s.send(Event::ActivateNewest(key), tx);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watched_threads_always_notify_even_when_muted_or_in_other() {
+        // Watched threads ALWAYS fire across every notification mode and category (including Other/Promotions/Newsletters)
+        for mode in Notify::ALL {
+            for cat in ["People", "Promotions", "Newsletters", "Notifications", "Social", ""] {
+                assert!(
+                    should_notify(mode, cat, true),
+                    "watched thread must notify under mode={mode:?}, cat={cat:?}"
+                );
+            }
+        }
+        // Unwatched threads follow the selected mode strictly
+        assert!(!should_notify(Notify::Watched, "People", false));
+        assert!(!should_notify(Notify::Watched, "Newsletters", false));
+        assert!(!should_notify(Notify::Off, "People", false));
+        assert!(should_notify(Notify::People, "People", false));
+        assert!(!should_notify(Notify::People, "Promotions", false));
+        assert!(should_notify(Notify::All, "Receipts", false));
+        assert!(!should_notify(Notify::All, "Promotions", false));
     }
 }

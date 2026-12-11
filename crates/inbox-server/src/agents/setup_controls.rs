@@ -322,14 +322,16 @@ fn rule() -> Value {
         { "type": "object", "properties": { "is": { "const": "words" }, "value": { "type": "string" } }, "required": ["is", "value"], "additionalProperties": false },
         { "type": "object", "properties": { "is": { "const": "kind" }, "value": { "enum": ["person", "receipt", "delivery", "newsletter", "notification", "promotion", "social"] } }, "required": ["is", "value"], "additionalProperties": false },
         { "type": "object", "properties": { "is": { "const": "list" } }, "required": ["is"], "additionalProperties": false },
-        { "type": "object", "properties": { "is": { "const": "attachment" } }, "required": ["is"], "additionalProperties": false }
+        { "type": "object", "properties": { "is": { "const": "attachment" } }, "required": ["is"], "additionalProperties": false },
+        { "type": "object", "properties": { "is": { "const": "outreach" } }, "required": ["is"], "additionalProperties": false }
     ] });
     let action = json!({ "oneOf": [
         { "type": "object", "properties": { "do": { "const": "label" }, "value": { "type": "string" } }, "required": ["do", "value"], "additionalProperties": false },
         { "type": "object", "properties": { "do": { "const": "done" } }, "required": ["do"], "additionalProperties": false },
         { "type": "object", "properties": { "do": { "const": "star" } }, "required": ["do"], "additionalProperties": false },
         { "type": "object", "properties": { "do": { "const": "read" } }, "required": ["do"], "additionalProperties": false },
-        { "type": "object", "properties": { "do": { "const": "remind" }, "value": { "type": "string" } }, "required": ["do", "value"], "additionalProperties": false }
+        { "type": "object", "properties": { "do": { "const": "remind" }, "value": { "type": "string" } }, "required": ["do", "value"], "additionalProperties": false },
+        { "type": "object", "properties": { "do": { "const": "quiet" } }, "required": ["do"], "additionalProperties": false }
     ] });
     json!({
         "type": "object",

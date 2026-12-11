@@ -188,7 +188,7 @@ pub(crate) async fn run_route(State(served): State<Arc<Served>>, method: Method,
         return crate::http::json(StatusCode::OK, &Ran { ok: false, result: CONNECT.to_owned(), copy: None });
     }
     // The same reader the agents' own read_conversation tool goes through: one answer for both.
-    let caller = Caller { client: "inbox".into(), name: "Crypt".into() };
+    let caller = Caller { client: "inbox".into(), row: "inbox".into(), name: "Crypt".into(), scope: inbox_core::scope::Scope::default() };
     let mut conversations = Vec::new();
     for conversation in &pressed.conversations {
         let answer = match tool_call(&served, &agents, &caller, "read_conversation", json!({ "conversation": conversation, "max_chars": 20000 })).await {

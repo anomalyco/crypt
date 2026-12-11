@@ -267,6 +267,19 @@ mod samples {
     }
 }
 
+/// Split view chosen, and the keys moved `rows` conversations down the list (none: nothing chosen).
+fn split_view(s: &mut App, rows: usize) {
+    preset(s, PresetId::Column);
+    // The first frame says whether the window has Split's room; the keys before it count as if
+    // it had.
+    s.mail.set_split_wide(true);
+    s.step(Event::SetViewLayout(inbox_core::settings::ViewLayout::Split));
+    if rows > 0 {
+        // The first press shows the cursor where it rests.
+        moves(s, rows + 1);
+    }
+}
+
 /// A named change to the initial state.
 type Scene = (&'static str, fn(&mut App));
 
@@ -305,6 +318,18 @@ pub const SCENES: &[Scene] = &[
     }),
     ("zen-thread", |s| {
         preset(s, PresetId::Column);
+        open_longest(s);
+    }),
+    // Split view (shell/split.rs), as Settings › Appearance › View chooses it: the keys on the
+    // third conversation, which reads beside the list. A window narrower than Split's width
+    // draws the same state as Zen (split-view-narrow is for capturing at such a size).
+    ("split-view", |s| split_view(s, 2)),
+    ("split-view-narrow", |s| split_view(s, 2)),
+    // Nothing chosen yet: the reader's quiet line.
+    ("split-view-empty", |s| split_view(s, 0)),
+    // Its longest conversation read beside the list, the keys in it (Return's open).
+    ("split-view-thread", |s| {
+        split_view(s, 0);
         open_longest(s);
     }),
     ("zen-menu", |s| {
@@ -742,7 +767,7 @@ pub const SCENES: &[Scene] = &[
         preset(s, PresetId::Column);
         s.remote.available = true;
         let (tonight, yesterday) = (s.mail.clock().at(0, 21, 41), s.mail.clock().at(-1, 10, 12));
-        let client = |id: &str, name: &str, send: bool, manage: bool, seen: i64| crate::agents::Client { id: id.to_owned(), name: name.to_owned(), send, manage, first_ms: Some(seen - 86_400_000), seen_ms: Some(seen) };
+        let client = |id: &str, name: &str, send: bool, manage: bool, seen: i64| crate::agents::Client { id: id.to_owned(), name: name.to_owned(), send, manage, first_ms: Some(seen - 86_400_000), seen_ms: Some(seen), scope: inbox_core::scope::Scope::default() };
         s.agents = crate::agents::Agents::sample(vec![client("opencode", "OpenCode", true, false, tonight), client("claude-code", "Claude Code", false, false, yesterday)]);
         s.step(Event::OpenSettingsAt("agents-heading"));
         s.step(Event::DismissNotice);
@@ -751,8 +776,21 @@ pub const SCENES: &[Scene] = &[
         preset(s, PresetId::Column);
         s.remote.available = true;
         let (tonight, earlier) = (s.mail.clock().at(0, 21, 41), s.mail.clock().at(0, 18, 5));
-        let client = |id: &str, name: &str, send: bool, manage: bool, seen: i64| crate::agents::Client { id: id.to_owned(), name: name.to_owned(), send, manage, first_ms: Some(seen - 86_400_000), seen_ms: Some(seen) };
+        let client = |id: &str, name: &str, send: bool, manage: bool, seen: i64| crate::agents::Client { id: id.to_owned(), name: name.to_owned(), send, manage, first_ms: Some(seen - 86_400_000), seen_ms: Some(seen), scope: inbox_core::scope::Scope::default() };
         s.agents = crate::agents::Agents::sample(vec![client("opencode", "OpenCode", true, false, tonight), client("codex", "Codex", false, false, earlier)]);
+        s.step(Event::OpenSettingsAt("agents-heading"));
+        s.step(Event::DismissNotice);
+    }),
+    // One agent limited to an account and the Feed, its mail access open.
+    ("settings-agents-scope", |s| {
+        preset(s, PresetId::Column);
+        s.remote.available = true;
+        let tonight = s.mail.clock().at(0, 21, 41);
+        let first = s.mail.directory().accounts.first().map(|a| a.info.id.to_string());
+        let scope = inbox_core::scope::Scope { allowed_accounts: first.map(|id| vec![id]), allowed_splits: Some(vec!["feed".to_owned()]), ..inbox_core::scope::Scope::default() };
+        let opencode = crate::agents::Client { id: "opencode".to_owned(), name: "OpenCode".to_owned(), send: true, manage: false, first_ms: Some(tonight - 86_400_000), seen_ms: Some(tonight), scope };
+        s.agents = crate::agents::Agents::sample(vec![opencode]);
+        s.agents.access = Some("opencode".to_owned());
         s.step(Event::OpenSettingsAt("agents-heading"));
         s.step(Event::DismissNotice);
     }),
@@ -761,7 +799,7 @@ pub const SCENES: &[Scene] = &[
         s.remote.available = true;
         let clock = s.mail.clock();
         let (tonight, failed) = (clock.at(0, 21, 41), clock.at(0, 21, 12));
-        let opencode = crate::agents::Client { id: "opencode".to_owned(), name: "OpenCode".to_owned(), send: true, manage: false, first_ms: Some(tonight - 86_400_000), seen_ms: Some(tonight) };
+        let opencode = crate::agents::Client { id: "opencode".to_owned(), name: "OpenCode".to_owned(), send: true, manage: false, first_ms: Some(tonight - 86_400_000), seen_ms: Some(tonight), scope: inbox_core::scope::Scope::default() };
         let rfc3339 = |ms: i64| jiff::Timestamp::from_millisecond(ms).map(|t| t.to_string()).ok();
         let run = |state, at: Option<String>, result: Option<&str>| Some(crate::agents::Run { state, at, result: result.map(str::to_owned) });
         let hook = |name: &str, last| crate::agents::Hook { name: name.to_owned(), off: false, last };
@@ -801,7 +839,7 @@ pub const SCENES: &[Scene] = &[
         preset(s, PresetId::Column);
         s.remote.available = true;
         let tonight = s.mail.clock().at(0, 21, 41);
-        let opencode = crate::agents::Client { id: "opencode".to_owned(), name: "OpenCode".to_owned(), send: true, manage: false, first_ms: Some(tonight - 86_400_000), seen_ms: Some(tonight) };
+        let opencode = crate::agents::Client { id: "opencode".to_owned(), name: "OpenCode".to_owned(), send: true, manage: false, first_ms: Some(tonight - 86_400_000), seen_ms: Some(tonight), scope: inbox_core::scope::Scope::default() };
         s.agents = crate::agents::Agents::sample(vec![opencode]);
         s.agents.set_actions(crate::agents::Agents::sample_hover_actions());
     }),
@@ -811,7 +849,7 @@ pub const SCENES: &[Scene] = &[
         preset(s, PresetId::Column);
         s.remote.available = true;
         let tonight = s.mail.clock().at(0, 21, 41);
-        let opencode = crate::agents::Client { id: "opencode".to_owned(), name: "OpenCode".to_owned(), send: true, manage: false, first_ms: Some(tonight - 86_400_000), seen_ms: Some(tonight) };
+        let opencode = crate::agents::Client { id: "opencode".to_owned(), name: "OpenCode".to_owned(), send: true, manage: false, first_ms: Some(tonight - 86_400_000), seen_ms: Some(tonight), scope: inbox_core::scope::Scope::default() };
         s.agents = crate::agents::Agents::sample(vec![opencode]);
         s.agents.set_actions(crate::agents::Agents::sample_hover_actions());
         moves(s, 2);

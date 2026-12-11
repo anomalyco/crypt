@@ -194,7 +194,7 @@ impl Worker {
     }
 
     fn rule_matches(&self, rule: &Rule) -> Result<(Vec<RuleMail>, usize)> {
-        let text = rule.when.iter().any(|c| matches!(c, Condition::Words(_)));
+        let text = rule.when.iter().any(|c| matches!(c, Condition::Words(_) | Condition::Outreach));
         let mut mails =
             self.store
                 .rule_candidates(rule.account.as_deref(), rules::DRY_RUN_SCAN, text)?;
@@ -311,7 +311,12 @@ impl Worker {
         };
         let mut moved = false;
         for action in &rule.then {
-            let result = if provider {
+            let result = if matches!(action, Action::Quiet) {
+                self.store
+                    .set_filing_override(&run.key.account, &run.key.id, Some("Promotions"), submission::now())
+                    .map(|prev| Some(RunOp::Filing { prev }))
+                    .map_err(Fault::from)
+            } else if provider {
                 if moved && matches!(action, Action::Done) {
                     continue;
                 }
@@ -321,7 +326,7 @@ impl Worker {
                     Action::Done => Edit::Archive,
                     Action::Star => Edit::Star(true),
                     Action::Read => Edit::Read(true),
-                    Action::Label(_) | Action::Remind(_) => continue,
+                    Action::Label(_) | Action::Remind(_) | Action::Quiet => continue,
                 };
                 self.store
                     .local_edit(&local, INBOXES, edit)
@@ -401,6 +406,7 @@ impl Worker {
                     }
                 }
             }
+            Action::Quiet => return Ok(None),
             Action::Remind(words) => {
                 // An earlier rule in this pass may have taken it out of the inbox already: a
                 // reminder would bring it back when undone, so it is not set.
@@ -473,6 +479,18 @@ impl Worker {
                 Ok(_) | Err(Fault::Stale) => {}
                 Err(f) => return Err(f),
             },
+            RunOp::Filing { prev } => {
+                self.store
+                    .set_filing_override(&key.account, &key.id, prev.as_deref(), now)?;
+                self.changed(
+                    vec![key.account.clone()],
+                    vec![key.clone()],
+                    true,
+                    true,
+                    true,
+                    false,
+                )?;
+            }
         }
         Ok(())
     }

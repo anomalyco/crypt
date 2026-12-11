@@ -225,6 +225,8 @@ fn summary_in(st: &Store, mut c: Card, now_ms: i64, fresh: bool, a: p::Addresses
     c.preview = text::preview(&c.preview, 300);
     let impostor = impostor_of(st, &c, now_ms, owners)?;
     let signin = signin_of(st, &c, now_ms, impostor.is_some())?;
+    let pinned = st.is_pinned(&c.account, &c.id)?;
+    let watched = st.is_watched(&c.account, &c.id)?;
     Ok(Summary {
         key: Key::new(&c.account, &c.id),
         facts: c,
@@ -235,6 +237,8 @@ fn summary_in(st: &Store, mut c: Card, now_ms: i64, fresh: bool, a: p::Addresses
         mailboxes: a.boxes,
         impostor,
         signin,
+        pinned,
+        watched,
     })
 }
 #[allow(clippy::large_enum_variant, reason = "short-lived values of a list page, built and consumed once")]
@@ -489,8 +493,28 @@ fn view_page(st: &Store, q: &ViewQuery, clock: LocalClock, revision: u64, flat_s
     let inbox = sc.id == p::INBOXES || mailbox.as_ref().is_some_and(|(_, _, role)| role == "inbox");
     let plain = !inbox || q.route.all;
     let by_day = q.preset.spec().group_by == GroupBy::Date;
-    let dated = |seg: &mut Vec<Segment>| {
-        for b in buckets(st, sc, None, &clock, &g.days)? {
+    let prepend_pinned = |sc: &mut p::ListScope<'_>, seg: &mut Vec<Segment>, f: Option<&[Facet]>| -> Result<bool, Fault> {
+        if !inbox || flat_split || q.unread_only {
+            return Ok(false);
+        }
+        let pinned = st.pinned_in_scope(*sc, f, false)?;
+        if pinned.is_empty() {
+            return Ok(false);
+        }
+        sc.exclude_pinned = true;
+        seg.push(heading("Pinned", pinned.len()));
+        let n = pinned.len();
+        seg.push(Segment::Many {
+            preview: Some(pinned),
+            filter: None,
+            span: None,
+            n,
+            member: None,
+        });
+        Ok(true)
+    };
+    let dated = |sc: p::ListScope<'_>, days: &BTreeMap<i64, Count>, seg: &mut Vec<Segment>| {
+        for b in buckets(st, sc, None, &clock, days)? {
             seg.push(day_heading(&b, b.n));
             seg.push(many(None, Some((b.from, b.to)), b.n, None));
         }
@@ -514,46 +538,72 @@ fn view_page(st: &Store, q: &ViewQuery, clock: LocalClock, revision: u64, flat_s
                 }
                 // The tab asked for; where none was and the tabs are by day (the inbox's
                 // splits), the first that holds anything.
-                let x = g
+                let tab_idx = g
                     .groups
                     .iter()
-                    .find(|x| Some(x.spec.id) == q.route.tab)
-                    .or_else(|| g.groups.iter().find(|x| by_day && x.count.total > 0))
-                    .unwrap_or(&g.groups[0]);
+                    .position(|x| Some(x.spec.id) == q.route.tab)
+                    .or_else(|| g.groups.iter().position(|x| by_day && x.count.total > 0))
+                    .unwrap_or(0);
+                let x = &g.groups[tab_idx];
                 active_tab = Some(x.spec.id);
                 count = x.count.clone();
                 let f = filter(&x.facets, &g.all);
                 if flat_split {
                     seg.push(many(f, None, if q.unread_only { count.unread } else { count.total }, None));
-                } else if by_day {
-                    for b in buckets(st, sc, f.as_deref(), &clock, &x.days)? {
-                        seg.push(day_heading(&b, b.n));
-                        seg.push(many(f.clone(), Some((b.from, b.to)), b.n, None));
-                    }
                 } else {
-                    seg.push(many(f, None, x.count.total, None));
+                    let has_pinned = prepend_pinned(&mut sc, &mut seg, f.as_deref())?;
+                    let body_groups = if has_pinned { Some(groups(st, q, sc)?) } else { None };
+                    let bx = body_groups.as_ref().map_or(x, |bg| &bg.groups[tab_idx]);
+                    if by_day {
+                        for b in buckets(st, sc, f.as_deref(), &clock, &bx.days)? {
+                            seg.push(day_heading(&b, b.n));
+                            seg.push(many(f.clone(), Some((b.from, b.to)), b.n, None));
+                        }
+                    } else if bx.count.total > 0 {
+                        seg.push(many(f, None, bx.count.total, None));
+                    }
                 }
             } else if by_day {
-                dated(&mut seg)?;
+                let has_pinned = prepend_pinned(&mut sc, &mut seg, None)?;
+                let body_groups = if has_pinned { Some(groups(st, q, sc)?) } else { None };
+                let days = body_groups.as_ref().map_or(&g.days, |bg| &bg.days);
+                dated(sc, days, &mut seg)?;
             } else {
-                seg.push(many(None, None, g.total.total, None));
+                let has_pinned = prepend_pinned(&mut sc, &mut seg, None)?;
+                let total = if has_pinned {
+                    groups(st, q, sc)?.total.total
+                } else {
+                    g.total.total
+                };
+                if total > 0 {
+                    seg.push(many(None, None, total, None));
+                }
             }
         }
         Presentation::Stacked => {
-            let chosen = q
+            let chosen_idx = q
                 .route
                 .stack
-                .and_then(|id| g.groups.iter().find(|x| x.spec.id == id));
-            if chosen.is_some() || plain {
-                let (days, f) = if let Some(x) = chosen {
+                .and_then(|id| g.groups.iter().position(|x| x.spec.id == id));
+            if chosen_idx.is_some() || plain {
+                let f = if let Some(idx) = chosen_idx {
+                    let x = &g.groups[idx];
                     count = x.count.clone();
                     title = x.spec.name.into();
-                    (&x.days, filter(&x.facets, &g.all))
+                    filter(&x.facets, &g.all)
                 } else {
                     if q.route.all && inbox {
                         title = "All".into();
                     }
-                    (&g.days, None)
+                    None
+                };
+                let has_pinned = prepend_pinned(&mut sc, &mut seg, f.as_deref())?;
+                let body_groups = if has_pinned { Some(groups(st, q, sc)?) } else { None };
+                let days = match (chosen_idx, body_groups.as_ref()) {
+                    (Some(idx), Some(bg)) => &bg.groups[idx].days,
+                    (Some(idx), None) => &g.groups[idx].days,
+                    (None, Some(bg)) => &bg.days,
+                    (None, None) => &g.days,
                 };
                 for b in buckets(st, sc, f.as_deref(), &clock, days)? {
                     seg.push(day_heading(&b, b.n));
@@ -613,7 +663,12 @@ fn view_page(st: &Store, q: &ViewQuery, clock: LocalClock, revision: u64, flat_s
                 }
             }
         }
-        Presentation::Shelf if plain => dated(&mut seg)?,
+        Presentation::Shelf if plain => {
+            let has_pinned = prepend_pinned(&mut sc, &mut seg, None)?;
+            let body_groups = if has_pinned { Some(groups(st, q, sc)?) } else { None };
+            let days = body_groups.as_ref().map_or(&g.days, |bg| &bg.days);
+            dated(sc, days, &mut seg)?;
+        }
         Presentation::Shelf => {
             let mut days = BTreeMap::new();
             let mut people = BTreeSet::new();
@@ -842,7 +897,9 @@ fn view_page(st: &Store, q: &ViewQuery, clock: LocalClock, revision: u64, flat_s
             i = j;
             continue;
         }
-        if let Piece::Deferred { filter, span, skip, take, member, total_n } = std::mem::replace(&mut pieces[i], Piece::One(Box::new(Row::Heading { key: String::new(), label: String::new(), count: 0 }))) {
+        if matches!(pieces[i], Piece::Deferred { .. })
+            && let Piece::Deferred { filter, span, skip, take, member, total_n } = std::mem::replace(&mut pieces[i], Piece::One(Box::new(Row::Heading { key: String::new(), label: String::new(), count: 0 })))
+        {
             let cards = st.segment(sc, filter.as_deref(), span, skip, take, q.unread_only)?;
             if cards.len() != take {
                 return Err(Fault::Stale);

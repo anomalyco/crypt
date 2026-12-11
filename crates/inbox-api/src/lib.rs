@@ -6,6 +6,7 @@
 //! process says is kept once (inbox_domain::statics). Bytes travel as base64. A password typed in
 //! a client travels as a string and is never in a Debug.
 mod accounts;
+pub mod adaptive;
 mod answer;
 pub mod bytes;
 mod command;
@@ -27,6 +28,7 @@ pub mod state;
 pub mod wire;
 pub mod rules;
 pub use accounts::*;
+pub use adaptive::*;
 pub use answer::*;
 pub use command::*;
 pub use fault::*;

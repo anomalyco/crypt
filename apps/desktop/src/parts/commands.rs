@@ -32,6 +32,23 @@ const QUERY: rune::TextStyle = rune::TextStyle::new(20.0, 400.0).lh(26.0);
 
 /// The dark look's kit, for the panel in either appearance (kept while the look stays), and for
 /// the floating bar it rises out of (shell/dock.rs).
+/// The window's own look's kit, kept between frames as `dark_kit` is (for layers built without
+/// the view's kit in hand: the bar at the list's foot).
+pub fn look_kit() -> Kit {
+    thread_local! {
+        static KIT: RefCell<Option<(theme::Look, Kit)>> = const { RefCell::new(None) };
+    }
+    let look = theme::look();
+    KIT.with_borrow_mut(|cached| match cached {
+        Some((l, kit)) if *l == look => kit.clone(),
+        _ => {
+            let kit = theme::kit(look);
+            *cached = Some((look, kit.clone()));
+            kit
+        }
+    })
+}
+
 pub fn dark_kit() -> Kit {
     thread_local! {
         static DARK: RefCell<Option<(theme::Look, Kit)>> = const { RefCell::new(None) };
@@ -122,7 +139,7 @@ fn command_row<S: Host>(k: &Kit, mail: &Mail, index: usize, item_key: &str, c: &
         .px(16.0)
         .gap(10.0)
         .center_y()
-        .radius(8.0)
+        .radius(theme::depth::inner(theme::depth::SHEET, theme::depth::SHEET_INSET))
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
         // Under a verb standing before the field ("Label as"), each row is the name alone (65).
         .child(text(named.to_owned()).key("cmd-label").font(weight(ty::ROW, 400.0)).color(ink).truncate().grow(1.0).shrink().min_w(0.0).a11y_hidden());
@@ -145,7 +162,7 @@ fn command_row<S: Host>(k: &Kit, mail: &Mail, index: usize, item_key: &str, c: &
             .px(16.0)
             .gap(10.0)
             .center_y()
-            .radius(8.0)
+            .radius(theme::depth::inner(theme::depth::SHEET, theme::depth::SHEET_INSET))
             .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
             .child(text(who).key("conv-who").font(weight(ty::ROW, 400.0)).color(ink).truncate().max_w(200.0).a11y_hidden())
             .child(text(subject).key("conv-subject").font(weight(ty::ROW, 400.0)).color(i.muted).truncate().grow(1.0).shrink().min_w(0.0).a11y_hidden())
@@ -173,7 +190,8 @@ fn command_row<S: Host>(k: &Kit, mail: &Mail, index: usize, item_key: &str, c: &
     }
     r = k.interactive(r);
     if active {
-        r = r.fill(i.cursor);
+        // The row under the keys is lifted, as the list's cursor row is (theme::craft).
+        r = theme::craft::lift(r, k.dark, i.cursor);
     }
     r.on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(Event::CommandPick(index), tx))
 }
@@ -248,7 +266,7 @@ pub fn command_menu<S: Host>(kit: &Kit, mail: &Mail, query: &TextEdit, layer: &m
         row().key("command-verb-field").w_full().gap(8.0).center_y().pl(16.0).child(text(verb).font(QUERY).color(i.muted).a11y_hidden()).child(field.grow(1.0).shrink().min_w(0.0))
     };
     // The row under the keys moves at once, as Superhuman's (its fill doesn't fade across).
-    let mut list = col().key("command-list").role("listbox").label("Commands").w_full().px(8.0).pb(8.0).motion(theme::motion::INSTANT);
+    let mut list = col().key("command-list").role("listbox").label("Commands").w_full().px(theme::depth::SHEET_INSET).pb(theme::depth::SHEET_INSET).motion(theme::motion::INSTANT);
     let mut group = None;
     for (n, c) in commands.iter().enumerate() {
         // A time's verb is the heading of its choices.
@@ -383,10 +401,10 @@ pub fn command_menu<S: Host>(kit: &Kit, mail: &Mail, query: &TextEdit, layer: &m
         .label("Command menu")
         .w_full()
         .max_w(PANEL_W)
-        .radius(14.0)
+        .radius(theme::depth::SHEET)
         .fill(i.raised)
         .border(1.0, i.edge)
-        .clip_rounded(14.0)
+        .clip_rounded(theme::depth::SHEET)
         .modal(true, close)
         .modal_click_outside(true);
     // Its rows land at once as it's typed in (acceptance O8). Morphing, it grows out of the split
@@ -398,7 +416,8 @@ pub fn command_menu<S: Host>(kit: &Kit, mail: &Mail, query: &TextEdit, layer: &m
         panel.transition(rune::Transition::none()).child(content)
     };
     let panel = k.elevate(panel, &k.elevation.overlay);
-    // Nothing dimmed behind it: the mail stays in view.
+    // Tier 3 takes the keys: the tiers under it step back one clear tone, the mail still in view.
+    layer.push(el().key("command-scrim").absolute(0.0, 0.0).w_full().h_full().fill(theme::depth::scrim(k.dark)).transition(rune::Transition::opacity().springs(rune::SpringPair::new(crate::shell::turn::SWOOP_IN, crate::shell::turn::SWOOP_OUT))).a11y_hidden());
     let layer_el = col().key("command-layer").absolute(0.0, 0.0).w_full().h_full().px(16.0).pt(top).items_center();
     let layer_el = if morph { layer_el.transition(rune::Transition::none()) } else { layer_el.transition(crate::shell::turn::swoop()) };
     layer.push(layer_el.child(panel));

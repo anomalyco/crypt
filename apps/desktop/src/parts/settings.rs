@@ -24,6 +24,7 @@ use crate::native::{MacChange, MacState, Notify};
 use crate::parts::accounts;
 use crate::parts::keycap;
 use crate::theme::{self, chosen_style, ty, weight};
+use crate::theme::Craft as _;
 
 /// Every setting's control is this wide, so they form one column: nine accents at a full
 /// target each and the current one's name.
@@ -43,7 +44,7 @@ const TARGET: f32 = 32.0;
 pub(super) fn setting(k: &Kit, key: &str, label: &str, control: El) -> El {
     let i = theme::ink(k.dark);
     // A phone's sheet hasn't the width for a label and a wide control side by side.
-    if theme::frame::phone() && matches!(key, "mode" | "theme" | "accent" | "density" | "text-size" | "conversations" | "bundles" | "codes-done" | "morning-brief" | "auto-images" | "contact-pictures" | "gravatar") {
+    if theme::frame::phone() && matches!(key, "mode" | "theme" | "accent" | "density" | "text-size" | "conversations" | "bundles" | "codes-done" | "auto-archive-signin" | "morning-brief" | "keymap-preset" | "auto-images" | "contact-pictures" | "gravatar") {
         return col()
             .key(key.to_owned())
             .role("presentation")
@@ -407,7 +408,7 @@ fn preview(k: &Kit) -> El {
         .gap(6.0)
         .center_y()
         .radius(7.0)
-        .fill(i.chip)
+        .craft_key(k.dark)
         .outline(2.0, 2.0, i.accent)
         .child(text("Reply").font(weight(ty::UI, 520.0)).color(i.text));
     col()
@@ -474,7 +475,7 @@ pub fn delete_label_dialog<S: Host>(k: &Kit, mail: &Mail, height: f32, layer: &m
             .focus_ring(2.0, 1.0, i.accent)
             .cursor(rune::Cursor::Pointer)
             .child(text(label.to_owned()).font(if danger { ty::UI_MEDIUM } else { ty::UI }).color(if danger { rune::Color::WHITE } else { i.text }).a11y_hidden());
-        b = if danger { b.fill(k.c.danger.icon) } else { b.fill(i.chip) };
+        b = if danger { b.fill(k.c.danger.icon).press_scale(theme::craft::TRAVEL) } else { b.craft_key(k.dark) };
         k.interactive(b).on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(event.clone(), tx))
     };
     let top = if height < 760.0 { 24.0 } else { 120.0 };
@@ -487,10 +488,10 @@ pub fn delete_label_dialog<S: Host>(k: &Kit, mail: &Mail, height: f32, layer: &m
         .min_w(0.0)
         .padding(20.0)
         .gap(8.0)
-        .radius(14.0)
+        .radius(theme::depth::SHEET)
         .fill(i.raised)
         .border(1.0, i.edge)
-        .clip_rounded(14.0)
+        .clip_rounded(theme::depth::SHEET)
         .transition(rune::Transition::none())
         .instant_changes()
         .modal(true, |s: &mut S| s.send_quiet(Event::CloseOverlay))
@@ -543,6 +544,10 @@ fn settings_body<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, composer: &
     use inbox_core::settings::ReaderStyle;
     let style = segments::<S, ReaderStyle>(k, "Conversations", &[ReaderStyle::Turns, ReaderStyle::Classic], settings.reader, |r| if r == ReaderStyle::Turns { "Turns" } else { "Classic" }, Event::SetReaderStyle);
     body = body.child(setting(k, "conversations", "Conversations", style));
+    // How the window lays out the list and a conversation (shell/split.rs): Zen, or Split.
+    use inbox_core::settings::ViewLayout;
+    let layout = segments::<S, ViewLayout>(k, crate::words::VIEW, &ViewLayout::ALL, settings.view_layout, ViewLayout::name, Event::SetViewLayout);
+    body = body.child(setting(k, "view-layout", crate::words::VIEW, layout));
     // How a conversation opens and closes (shell/turn.rs): a cut, or a cross-fade.
     use inbox_core::settings::OpenMotion;
     let opening = segments::<S, OpenMotion>(k, crate::words::OPENING, &OpenMotion::ALL, settings.open_motion, OpenMotion::name, Event::SetOpenMotion);
@@ -560,9 +565,19 @@ fn settings_body<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, composer: &
         let label = crate::parts::glance::DONE_AFTER_COPY;
         let codes = segments::<S, bool>(k, label, &[false, true], crate::mail::smart::done_after_copy(), crate::parts::glance::done_after_copy_word, |b| Event::Glance(crate::mail::smart::Act::DoneAfterCopy(b)));
         body = body.child(setting(k, "codes-done", label, codes));
+        let auto_signin = segments::<S, bool>(
+            k,
+            "Auto-archive sign-in codes",
+            &[false, true],
+            settings.auto_archive_signin_codes,
+            |b| if b { "After 15 min" } else { "Off" },
+            Event::SetAutoArchiveSignin,
+        );
+        body = body.child(setting(k, "auto-archive-signin", "Auto-archive sign-in codes", auto_signin));
         let brief = segments::<S, bool>(k, crate::words::MORNING_BRIEF, &[false, true], settings.morning_brief, |b| if b { "On" } else { "Off" }, Event::SetMorningBrief);
         body = body.child(setting(k, "morning-brief", crate::words::MORNING_BRIEF, brief));
     }
+    body = body.child(keyboard::<S>(k, mail));
     body = body.child(crate::parts::rules::section::<S>(k, mail));
 
     body = body.child(images::<S>(k, mail, composer));
@@ -577,6 +592,76 @@ fn settings_body<S: Host>(k: &Kit, mail: &Mail, accounts: &Accounts, composer: &
     body
 }
 
+
+/// Keyboard shortcuts: built-in presets (Crypt, Gmail, Superhuman) and quick per-command overrides,
+/// saved in `<profile>/keys.json`.
+fn keyboard<S: Host>(k: &Kit, _mail: &Mail) -> El {
+    let i = theme::ink(k.dark);
+    let cfg = crate::keybindings::current();
+    let preset = segments::<S, inbox_core::KeymapPreset>(
+        k,
+        "Shortcut preset",
+        &inbox_core::KeymapPreset::ALL,
+        cfg.preset,
+        inbox_core::KeymapPreset::name,
+        Event::SetKeymapPreset,
+    );
+    let mut section = col()
+        .key("keyboard")
+        .w_full()
+        .pb(8.0)
+        .child(heading(k, "keyboard-heading", "Keyboard"))
+        .child(setting(k, "keymap-preset", "Shortcut preset", preset));
+    let editable: &[(&str, &str)] = &[
+        ("pin", "Pin / Unpin"),
+        ("watch", "Watch thread"),
+        ("archive", "Archive / Done"),
+        ("remind", "Remind me"),
+        ("read", "Mark read / unread"),
+        ("mute", "Mute"),
+        ("star", "Star / Unstar"),
+        ("delete", "Delete"),
+    ];
+    let mut list = col().key("keymap-overrides").w_full().role("list");
+    for &(id, label) in editable {
+        let shown = crate::keybindings::display_primary(id);
+        let cmd_id = id.to_owned();
+        let pill = row()
+            .key(format!("keybind-{id}"))
+            .role("button")
+            .label(format!("Change {label} shortcut, currently {shown}"))
+            .h(28.0)
+            .px(10.0)
+            .center()
+            .radius(theme::craft::KEY)
+            .craft_key(k.dark)
+            .focusable(true)
+            .focus_ring(2.0, 1.0, i.accent)
+            .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
+            .cursor(rune::Cursor::Pointer)
+            .child(text(shown).font(ty::UI_MEDIUM).color(i.text).a11y_hidden())
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| s.send(Event::CycleKeyOverride(cmd_id.clone()), tx));
+        list = list.child(
+            row()
+                .key(format!("keybind-row-{id}"))
+                .role("listitem")
+                .label(label.to_owned())
+                .w_full()
+                .h(34.0)
+                .px(24.0)
+                .gap(12.0)
+                .center_y()
+                .justify_between()
+                .child(text(label.to_owned()).font(ty::UI).color(i.muted).a11y_hidden())
+                .child(k.interactive(pill)),
+        );
+    }
+    section = section.child(list);
+    if !cfg.overrides.is_empty() {
+        section = section.child(reset::<S>(k, "reset-keybindings", "Reset shortcuts".to_owned(), Event::ResetKeybindings));
+    }
+    section
+}
 
 /// Pictures beside people's names in a conversation's turns (mail/faces.rs): from Contacts
 /// (macOS asks once, when it's turned on here, never before) and from Gravatar, both off by
@@ -878,7 +963,8 @@ pub(super) fn signatures<S: Host>(k: &Kit, mail: &Mail, composer: &crate::compos
                 })
                 // A signature in Arabic or Hebrew lines up on the right, paragraph by paragraph.
                 .dir_by_paragraph();
-            let boxed = col().w_full().px(12.0).py(8.0).radius(8.0).border(1.0, i.edge).fill(i.page).child(field);
+            // A well: where the signature is typed (theme::craft).
+            let boxed = col().w_full().px(12.0).py(8.0).radius(theme::craft::KEY).craft_well(k.dark).child(field);
             let done = row()
                 .key(format!("signature-done-{key}"))
                 .role("button")
@@ -887,7 +973,7 @@ pub(super) fn signatures<S: Host>(k: &Kit, mail: &Mail, composer: &crate::compos
                 .px(12.0)
                 .center()
                 .radius(8.0)
-                .fill(i.chip)
+                .craft_key(k.dark)
                 .focusable(true)
                 .focus_ring(2.0, 1.0, i.accent)
                 .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
@@ -1043,10 +1129,10 @@ fn sheet<S: Host>(k: &Kit, title: &str, body: El, settings: bool, page: bool, he
         .label(title.to_owned())
         .w_full()
         .max_w(SHEET_W)
-        .radius(14.0)
+        .radius(theme::depth::SHEET)
         .fill(fill)
         .border(1.0, edge)
-        .clip_rounded(14.0)
+        .clip_rounded(theme::depth::SHEET)
         // The sheet shows whole in one frame and goes in one; only the scrim under it fades,
         // so its text is never drawn through the page's (appearance 14).
         .transition(rune::Transition::none())

@@ -4,7 +4,7 @@
 //! is where the link really goes, as the reader's foot shows it and a click opens it: a known
 //! redirector's link at the address it names (`trackers::unwrap`), nothing else changed.
 
-use inbox_core::{Group, Hotkey};
+use inbox_core::Group;
 use rune::{PopupItem, PopupMenu};
 
 use super::{Command, Effect, Effects, Event, Mail, NoticeKind, UndoRef};
@@ -147,8 +147,7 @@ pub(super) fn commands(s: &Mail, out: &mut Vec<Command>) {
 }
 
 fn row(label: String, event: Event) -> Command {
-    const NONE: &[Hotkey] = &[];
-    Command { group: Group::Conversation, label, event, keys: NONE, chord: None, checked: None }
+    Command { group: Group::Conversation, label, event, keys: Vec::new(), chord: None, checked: None }
 }
 
 /// Copy link…: the message's links whose words or host hold every word typed after the verb.

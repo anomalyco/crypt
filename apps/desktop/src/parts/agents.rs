@@ -63,8 +63,97 @@ fn agent<S: Host>(k: &Kit, mail: &Mail, agents: &Agents, client: &Client) -> El 
     r
 }
 
+/// One checkbox of an agent's mail access.
+fn check<S: Host>(k: &Kit, key: String, label: &str, said: String, on: bool, act: Option<Act>) -> El {
+    let i = theme::ink(k.dark);
+    Checkbox::new(on)
+        .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+            // The last one checked stays: there is nothing to press it into.
+            if let Some(act) = act.clone() {
+                s.agents_act(act, tx);
+            }
+        })
+        .build(k)
+        .key(key)
+        .label(said)
+        .cursor(rune::Cursor::Pointer)
+        .child(text(label.to_owned()).font(ty::UI).color(i.text).a11y_hidden())
+}
+
+/// Which mail one agent may see and change, under its row: a line saying it (a button that opens
+/// it), then, open, the accounts and the inbox splits as boxes. All are checked while nothing is
+/// kept from it; unchecking one keeps that account's or split's mail from the agent at once.
+fn access<S: Host>(k: &Kit, mail: &Mail, agents: &Agents, client: &Client) -> El {
+    use inbox_core::scope::Scope;
+    let i = theme::ink(k.dark);
+    let key = format!("agent-{}-access", client.id);
+    let scope = agents.scope(client);
+    let open = agents.access.as_deref() == Some(client.id.as_str());
+    let summary = if scope.is_open() { w::ALL_MAIL.to_owned() } else { scope.summary() };
+    // Under the agent's name, past its logo.
+    const INSET: f32 = 24.0 + 28.0 + 12.0;
+    let line = |key: String, label: &str, control: El| row().key(key).w_full().min_h(36.0).pr(24.0).gap(16.0).center_y().flex_wrap().child(text(label.to_owned()).font(ty::UI).color(i.muted).pl(INSET).w(INSET + 96.0).a11y_hidden()).child(control);
+    let toggle = button::<S>(k, &format!("{key}-toggle"), &summary, None, Act::Access(client.id.clone())).label(format!("{}, {}, {summary}", w::MAIL_ACCESS, client.name));
+    let mut c = col().key(key.clone()).w_full().child(line(format!("{key}-line"), w::MAIL_ACCESS, toggle));
+    if !open {
+        return c;
+    }
+    let set = |scope: Scope| Act::Scope(client.id.clone(), scope);
+    // The accounts there are, each by its name (its address when two share one).
+    let accounts = &mail.directory().accounts;
+    let all: Vec<String> = accounts.iter().map(|a| a.info.id.clone()).collect();
+    let mut boxes = row().gap(16.0).center_y().flex_wrap().role("group").label(w::ACCESS_ACCOUNTS);
+    for a in accounts {
+        let shared = accounts.iter().filter(|x| x.info.name.trim().eq_ignore_ascii_case(a.info.name.trim())).count() > 1;
+        let name = if shared { a.info.address.clone().unwrap_or_else(|| a.info.name.clone()) } else { a.info.name.clone() };
+        let on = scope.allows_account(&a.info.id);
+        let act = Scope::toggled(scope.allowed_accounts.as_ref(), &all, &a.info.id).map(|allowed| set(Scope { allowed_accounts: allowed, ..scope.clone() }));
+        boxes = boxes.child(check::<S>(k, format!("{key}-account-{}", a.info.id), &name, format!("{name}, {}", client.name), on, act));
+    }
+    // Nothing to choose between while no account is here.
+    if !accounts.is_empty() {
+        c = c.child(line(format!("{key}-accounts"), w::ACCESS_ACCOUNTS, boxes));
+    }
+    let splits: Vec<String> = inbox_core::hooks::SPLITS.iter().map(|s| (*s).to_owned()).collect();
+    let mut boxes = row().gap(16.0).center_y().flex_wrap().role("group").label(w::ACCESS_SPLITS);
+    for (id, name) in [("important", w::SPLIT_IMPORTANT), ("feed", w::SPLIT_FEED), ("other", w::SPLIT_OTHER)] {
+        let on = scope.allowed_splits.as_ref().is_none_or(|allowed| allowed.iter().any(|s| s == id));
+        let act = Scope::toggled(scope.allowed_splits.as_ref(), &splits, id).map(|allowed| set(Scope { allowed_splits: allowed, ..scope.clone() }));
+        boxes = boxes.child(check::<S>(k, format!("{key}-split-{id}"), name, format!("{name}, {}", client.name), on, act));
+    }
+    c = c.child(line(format!("{key}-splits"), w::ACCESS_SPLITS, boxes));
+    let note = |key: String, words: &str| row().key(key).w_full().pr(24.0).pb(4.0).child(text(words.to_owned()).font(ty::META).color(i.muted).pl(INSET).wrap().shrink());
+    if scope.allowed_splits.is_some() {
+        c = c.child(note(format!("{key}-splits-note"), w::ACCESS_SPLITS_NOTE));
+    }
+    if !scope.blocked_senders.is_empty() || !scope.exclude_queries.is_empty() {
+        c = c.child(note(format!("{key}-hidden-note"), w::ACCESS_HIDDEN_NOTE));
+    }
+    if !scope.is_open() {
+        c = c.child(row().key(format!("{key}-reset-line")).w_full().min_h(36.0).pr(24.0).center_y().child(el().w(INSET)).child(button::<S>(k, &format!("{key}-reset"), w::ACCESS_RESET, None, set(Scope::default())).label(format!("{}, {}", w::ACCESS_RESET, client.name))));
+    }
+    c
+}
+
+/// "Copy a prompt for your agent": what to paste into OpenCode, Claude Code or Codex so it sets
+/// Crypt up itself (`inbox_core::agent_prompts`). Each row copies one; nothing here runs anything.
+fn prompts<S: Host>(k: &Kit, agents: &Agents) -> El {
+    let i = theme::ink(k.dark);
+    let mut c = col().key("agents-prompts").w_full();
+    c = c.child(row().key("agents-prompts-heading").w_full().px(24.0).pt(12.0).pb(2.0).child(text(w::PROMPTS_HEADING).font(ty::META).color(i.muted).role("heading")));
+    c = c.child(row().key("agents-prompts-note").w_full().px(24.0).pb(4.0).child(text(w::PROMPTS_NOTE).font(ty::UI).color(i.muted).wrap().shrink()));
+    for prompt in inbox_core::agent_prompts::PROMPTS {
+        let copied = agents.copied_prompt(prompt.id);
+        let words = col().grow(1.0).min_w(0.0).gap(1.0).child(text(prompt.title).font(ty::CONTROL).color(i.text).truncate().a11y_hidden()).child(text(prompt.about).font(ty::META).color(i.muted).wrap().a11y_hidden());
+        let copy = button::<S>(k, &format!("agents-prompt-{}-copy", prompt.id), if copied { w::COPIED } else { w::COPY_PROMPT }, None, Act::CopyPrompt(prompt.id)).label(format!("{}, {}", if copied { w::COPIED } else { w::COPY_PROMPT }, prompt.title)).help(prompt.about);
+        c = c.child(row().key(format!("agents-prompt-{}", prompt.id)).w_full().min_h(52.0).px(24.0).py(4.0).gap(16.0).center_y().child(words).child(copy));
+    }
+    c
+}
+
 /// Settings › Advanced › Agents: what agents on this Mac may do, the two setups Crypt has on one
-/// row, then each agent that has connected with its two choices, and the hooks.
+/// row, then each agent that has connected with its two choices and its mail access, the prompts
+/// to copy for an agent, and the hooks.
 pub fn section<S: Host>(k: &Kit, mail: &Mail, agents: &Agents) -> El {
     let i = theme::ink(k.dark);
     let mut c = col().key("agents-section").w_full();
@@ -88,7 +177,9 @@ pub fn section<S: Host>(k: &Kit, mail: &Mail, agents: &Agents) -> El {
     sorted.sort_by_key(order);
     for client in sorted {
         c = c.child(agent::<S>(k, mail, agents, client));
+        c = c.child(access::<S>(k, mail, agents, client));
     }
+    c = c.child(prompts::<S>(k, agents));
     c = c.children(hooks(k, mail, agents));
     if let Some(p) = &agents.problem {
         c = c.child(row().key("agents-problem").w_full().min_h(30.0).px(24.0).pb(6.0).center_y().child(text(p.clone()).font(ty::UI).color(k.c.danger.fg).role("alert").wrap().shrink()));
@@ -116,7 +207,7 @@ fn last_run(mail: &Mail, hook: &Hook) -> (String, bool) {
     (line.trim_end_matches(" · ").trim_end().to_owned(), run.state == RunState::Failed)
 }
 
-/// "When mail comes in": each hook with how its last run went, or why hooks.json can't be used.
+/// "Hooks": each hook with how its last run went, or why hooks.json can't be used.
 /// Nothing at all while there are neither. Agents and the file change them; nothing here does.
 fn hooks(k: &Kit, mail: &Mail, agents: &Agents) -> Option<El> {
     if agents.hooks.is_empty() && agents.hooks_problem.is_none() {

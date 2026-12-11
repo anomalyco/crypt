@@ -275,3 +275,60 @@ pub fn shown(code: &str) -> String {
         _ => code.to_owned(),
     }
 }
+
+/// Deterministic check for whether a message is a one-time sign-in code or magic-link email
+/// (zero-AI): `intent(subject, text)` must hold, and either the subject says sign-in link,
+/// there is a device code, or there is a standalone 4–8 digit verification code in the subject
+/// or beginning of the body.
+pub fn looks_like_signin_code(subject: &str, text: &str) -> bool {
+    if !intent(subject, text) {
+        return false;
+    }
+    if says_link(subject) || device_code(subject, text).is_some() {
+        return true;
+    }
+    has_numeric_code(subject) || has_numeric_code(cut(text, 1024))
+}
+
+fn has_numeric_code(s: &str) -> bool {
+    for raw in s.split(|c: char| c.is_whitespace() || matches!(c, ',' | '.' | ':' | ';' | '(' | ')' | '"' | '\'' | '<' | '>' | '[' | ']')) {
+        let stripped = raw.trim_matches(|c: char| matches!(c, '-' | '#' | '*'));
+        if stripped.is_empty() {
+            continue;
+        }
+        // Plain 4..=8 digits (excluding bare 4-digit years like 2025/2026)
+        if (4..=8).contains(&stripped.len()) && stripped.bytes().all(|b| b.is_ascii_digit()) {
+            if stripped.len() == 4
+                && let Ok(year) = stripped.parse::<u32>()
+                && (1990..=2099).contains(&year)
+            {
+                continue;
+            }
+            return true;
+        }
+        // Hyphenated 3-3 or 4-4 digit codes (e.g. 482-910 or 1234-5678)
+        if let Some((a, b)) = stripped.split_once('-')
+            && !b.contains('-')
+            && ((a.len() == 3 && b.len() == 3) || (a.len() == 4 && b.len() == 4))
+            && a.bytes().all(|c| c.is_ascii_digit())
+            && b.bytes().all(|c| c.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_signin_codes_and_ignores_ordinary_mail() {
+        assert!(looks_like_signin_code("Your verification code is 482910", "Use this code to sign in."));
+        assert!(looks_like_signin_code("Sign in to Harbor", "Your one-time code: 123-456"));
+        assert!(looks_like_signin_code("Magic link for Crypt", "Click here to log in."));
+        assert!(!looks_like_signin_code("Your order receipt #482910", "Thanks for your purchase."));
+        assert!(!looks_like_signin_code("Meeting notes 2026", "Let's chat at 3pm."));
+    }
+}

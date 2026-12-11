@@ -334,14 +334,36 @@ impl Store {
         entry: &str,
         parts: Vec<FetchedPart>,
         warm: Option<(&str, &str, usize)>,
-    ) -> Result<()> {
+        keep: Option<(&str, &str)>,
+    ) -> Result<Vec<(String, String)>> {
+        self.google_manifest_with(a, entry, parts, warm, keep, super::body::CacheLimits::DEFAULT)
+    }
+    pub(crate) fn google_manifest_with(
+        &mut self,
+        a: &str,
+        entry: &str,
+        parts: Vec<FetchedPart>,
+        warm: Option<(&str, &str, usize)>,
+        keep: Option<(&str, &str)>,
+        limits: super::body::CacheLimits,
+    ) -> Result<Vec<(String, String)>> {
         let tx = self.db.transaction()?;
         let n = tx.execute(
             "DELETE FROM parts WHERE a=?1 AND entry=?2 AND id IN ('gmail-manifest','gmail-root-plain','gmail-root-html','gmail-complex')",
             [a, entry],
         )?;
         if n != 1 {
-            if !tx.query_row("SELECT EXISTS(SELECT 1 FROM parts p WHERE a=?1 AND entry=?2 AND mime='text/html' AND original IS NOT NULL AND NOT EXISTS(SELECT 1 FROM mime_descriptor d WHERE(d.a,d.entry,d.part)=(p.a,p.entry,p.id)))",params![a,entry],|r|r.get::<_,bool>(0))?{return Err(Error::Invalid("manifest already resolved or entry gone"))}
+            let can_replace: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM parts p WHERE p.a=?1 AND p.entry=?2 AND (
+                    (p.mime='text/html' AND p.original IS NOT NULL AND NOT EXISTS(SELECT 1 FROM mime_descriptor d WHERE (d.a,d.entry,d.part)=(p.a,p.entry,p.id)))
+                    OR (substr(p.id,1,6)='gpart:' AND p.filename IS NULL AND p.downloadable AND p.original IS NULL)
+                ))",
+                params![a, entry],
+                |r| r.get(0),
+            )?;
+            if !can_replace {
+                return Err(Error::Invalid("manifest already resolved or entry gone"));
+            }
             tx.execute(
                 "DELETE FROM parts WHERE a=?1 AND entry=?2",
                 params![a, entry],
@@ -354,11 +376,10 @@ impl Store {
                     + p.binary.as_ref().map_or(0, Vec::len)
             })
             .sum();
-        let cached:usize=tx.query_row("SELECT bytes FROM body_cache_bytes WHERE singleton=1",[],|r|r.get(0))?;
-        if bytes > 16 * 1024 * 1024 || bytes.saturating_add(cached) > 512 * 1024 * 1024 {
-            return Err(Error::Invalid("body cache budget exceeded"));
+        if bytes > super::body::MESSAGE_BODY_LIMIT {
+            return Err(Error::Invalid("body exceeds message limit"));
         }
-        if let Some((thread, hint, cap)) = warm {
+        if let Some((_, _, cap)) = warm {
             let used: usize = tx.query_row(
                 "SELECT coalesce(sum(bytes),0) FROM google_warm WHERE a=?1",
                 [a],
@@ -367,9 +388,30 @@ impl Store {
             if used.saturating_add(bytes) > cap {
                 return Err(Error::Invalid("speculative byte cap"));
             }
+        }
+        let Some(evicted) = super::body::make_body_cache_room(
+            &tx,
+            bytes,
+            a,
+            entry,
+            keep,
+            warm.is_some(),
+            limits,
+        )? else {
+            return Err(Error::Invalid("body cache budget exceeded"));
+        };
+        if let Some((thread, hint, _)) = warm {
+            let stored_hint = if matches!(
+                hint,
+                "gmail-manifest" | "gmail-root-plain" | "gmail-root-html" | "gmail-complex"
+            ) {
+                hint
+            } else {
+                "gmail-complex"
+            };
             tx.execute(
                 "INSERT INTO google_warm VALUES(?1,?2,?3,?4,?5)",
-                params![a, entry, thread, hint, bytes],
+                params![a, entry, thread, stored_hint, bytes],
             )?;
         }
         tx.execute(
@@ -395,13 +437,20 @@ impl Store {
             )?;
             super::body::descriptor(&tx, a, entry, &p.part)?;
         }
+        if tx.table_exists(Some(c"main"), c"search_dirty")? {
+            tx.execute(
+                "INSERT OR IGNORE INTO search_dirty SELECT row_id FROM entries WHERE (a,id)=(?1,?2)",
+                params![a, entry],
+            )?;
+        }
         // schema.org facts from the HTML just stored (Gmail bodies come this way).
         crate::markup::scan(&tx, a, entry)?;
         if self.indexed {
-            Self::publish(&tx, true)?;
+            // Defer FTS drain to the idle indexer when eviction dirtied many old rows.
+            Self::publish_inner(&tx, true, evicted.is_empty())?;
         }
         tx.commit()?;
-        Ok(())
+        Ok(evicted)
     }
     pub fn scope_count(&self, scope: &str) -> Result<usize> {
         Ok(self.db.query_row(

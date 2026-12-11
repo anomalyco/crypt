@@ -17,6 +17,7 @@ use crate::mail::dir::{Rights, sentence, sync_sentence};
 use crate::mail::Mail;
 use crate::parts::mark::{Provider, on_first_line, provider_mark};
 use crate::theme::{self, ty, weight};
+use crate::theme::Craft as _;
 
 /// Every form control is this wide, as Settings' are.
 /// The form's labels: the longest of them ("Email address") and a little.
@@ -43,7 +44,7 @@ fn button<S: Host>(k: &Kit, key: &str, label: &str, strong: bool, danger: bool, 
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT).cursor(rune::Cursor::Pointer)
         .child(text(label.to_owned()).font(if strong || danger { ty::UI_MEDIUM } else { ty::UI }).color(ink).a11y_hidden());
     if let Some(f) = fill {
-        b = b.fill(f);
+        b = if strong && !danger { b.craft_key(k.dark) } else { b.fill(f).press_scale(theme::craft::TRAVEL) };
     }
     if !enabled {
         return b.disabled(true).layer_opacity(0.5);
@@ -813,9 +814,8 @@ fn primary_button<S: Host>(k: &Kit, key: &str, label: &str, lead: Option<El>, en
         .h(36.0)
         .px(12.0)
         .center()
-        .radius(9.0)
-        .fill(i.primary)
-        .border(1.0, i.primary_edge)
+        .radius(theme::craft::KEY)
+        .craft_primary(k.dark)
         .focusable(enabled)
         .focus_ring(2.0, 2.0, i.accent)
         .hover_motion(theme::motion::HOVER_IN, theme::motion::HOVER_OUT)
@@ -1637,7 +1637,14 @@ fn imap_form<S: Host>(k: &Kit, accounts: &Accounts, body: El) -> El {
             body = body.children(links("bridge-links", vec![link::<S>(k, "get-bridge", crate::words::GET_BRIDGE, Action::OpenConsole(crate::words::BRIDGE_URL.to_owned()))]));
         }
     }
-    body = body.child(field::<S>(k, f, "password", if app.is_some() && !f.two_step() { "App password" } else { "Password" }, &f.password, Field::Password, true, Action::Add, None));
+    let pw_label = if bridge {
+        "Bridge password"
+    } else if app.is_some() && !f.two_step() {
+        "App password"
+    } else {
+        "Password"
+    };
+    body = body.child(field::<S>(k, f, "password", pw_label, &f.password, Field::Password, true, Action::Add, None));
     if open {
         body = body
             .child(server_field::<S>(k, f, "server", "IMAP server", "IMAP server", &f.server, Field::Server))

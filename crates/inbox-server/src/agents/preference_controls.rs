@@ -44,8 +44,8 @@ pub(super) fn commands() -> Vec<Spec> {
                 json!({
                     "value": {
                         "type": "string",
-                        "enum": ["All", "People", "Off"],
-                        "description": "\"All\" is everything that lands in an inbox except mail bundled as promotions or notifications; \"People\" is mail from people; \"Off\" posts none."
+                        "enum": ["All", "People", "Watched", "Off"],
+                        "description": "\"All\" is non-bulk mail; \"People\" is important mail from people; \"Watched\" notifies only for watched threads; \"Off\" mutes general notifications (watched threads still notify)."
                     }
                 }),
                 &["value"],
@@ -69,6 +69,73 @@ pub(super) fn commands() -> Vec<Spec> {
             confirm: false,
             schema: object(json!({"value": {"type": "string", "enum": Badge::ALL}}), &["value"]),
             action: Action::Preference { key: "badge", default: json!(Badge::default()), write: true },
+        },
+        Spec {
+            group: "Inbox",
+            name: "get_auto_archive_signin_codes",
+            description: "Whether untouched sign-in / 2FA code emails older than 15 minutes are automatically archived.",
+            tier: Tier::Read,
+            confirm: false,
+            schema: object(json!({}), &[]),
+            action: Action::Preference { key: "auto_archive_signin_codes", default: json!(false), write: false },
+        },
+        Spec {
+            group: "Inbox",
+            name: "set_auto_archive_signin_codes",
+            description: "Turns automatic archiving of untouched sign-in / 2FA code emails older than 15 minutes on or off.",
+            tier: Tier::Manage,
+            confirm: false,
+            schema: object(json!({"value": {"type": "boolean"}}), &["value"]),
+            action: Action::Preference { key: "auto_archive_signin_codes", default: json!(false), write: true },
+        },
+        Spec {
+            group: "General",
+            name: "get_keybindings_preset",
+            description: "Which keyboard shortcut preset is active: crypt, gmail, or superhuman.",
+            tier: Tier::Read,
+            confirm: false,
+            schema: object(json!({}), &[]),
+            action: Action::Preference { key: "keybindings_preset", default: json!("crypt"), write: false },
+        },
+        Spec {
+            group: "General",
+            name: "set_keybindings_preset",
+            description: "Switches the active keyboard shortcut preset (crypt, gmail, or superhuman) and updates keys.json.",
+            tier: Tier::Manage,
+            confirm: false,
+            schema: object(json!({"value": {"type": "string", "enum": ["crypt", "gmail", "superhuman"]}}), &["value"]),
+            action: Action::Preference { key: "keybindings_preset", default: json!("crypt"), write: true },
+        },
+        Spec {
+            group: "General",
+            name: "get_keybindings",
+            description: "Reads the keyboard shortcut preset, per-command overrides, and resolved bindings from keys.json.",
+            tier: Tier::Read,
+            confirm: false,
+            schema: object(json!({}), &[]),
+            action: Action::Keybindings { write: false },
+        },
+        Spec {
+            group: "General",
+            name: "set_keybindings",
+            description: "Updates keyboard shortcut preset and/or per-command overrides in keys.json.",
+            tier: Tier::Manage,
+            confirm: false,
+            schema: object(json!({
+                "preset": { "type": "string", "pattern": "^(crypt|gmail|superhuman)$", "description": "Optional preset name: crypt, gmail, or superhuman." },
+                "overrides": {
+                    "type": "object",
+                    "maxProperties": 64,
+                    "description": "Map of command id to list of portable shortcut strings (e.g. ['p'], ['cmd+shift+p']). Use null or omit to clear.",
+                    "additionalProperties": {
+                        "type": ["array", "null"],
+                        "maxItems": 6,
+                        "items": { "type": "string", "minLength": 1, "maxLength": 32 }
+                    }
+                },
+                "reset": { "type": "boolean", "default": false, "description": "Clear all per-command overrides before applying new ones." }
+            }), &[]),
+            action: Action::Keybindings { write: true },
         },
         Spec {
             group: "General",
@@ -310,6 +377,42 @@ pub(super) fn commands() -> Vec<Spec> {
             confirm: false,
             schema: object(json!({"value": {"type": "string", "enum": ["instant", "crossfade"], "description": "\"instant\": a cut, both ways; \"crossfade\": the list and the conversation fade into each other, and going back the rows slot up into place."}}), &["value"]),
             action: Action::Preference { key: "open_motion", default: json!("instant"), write: true },
+        },
+        Spec {
+            group: "Views",
+            name: "get_view_layout",
+            description: "How the window lays out the list and a conversation: \"zen\" (the list takes the whole window and an open conversation takes its place; the default) or \"split\" (the list keeps a column and the conversation reads beside it). A window narrower than 960 points lays out as zen whatever is chosen.",
+            tier: Tier::Read,
+            confirm: false,
+            schema: object(json!({}), &[]),
+            action: Action::Preference { key: "view_layout", default: json!("zen"), write: false },
+        },
+        Spec {
+            group: "Views",
+            name: "set_view_layout",
+            description: "Sets how the window lays out the list and a conversation (Settings › Appearance › View).",
+            tier: Tier::Manage,
+            confirm: false,
+            schema: object(json!({"value": {"type": "string", "enum": ["zen", "split"], "description": "\"zen\": the list full width, a conversation in its place; \"split\": the list in a column, the conversation beside it."}}), &["value"]),
+            action: Action::Preference { key: "view_layout", default: json!("zen"), write: true },
+        },
+        Spec {
+            group: "Views",
+            name: "get_split_width",
+            description: "The width of Split view's list column, in points (300 to 480; 360 unless changed).",
+            tier: Tier::Read,
+            confirm: false,
+            schema: object(json!({}), &[]),
+            action: Action::Preference { key: "split_width", default: json!(360), write: false },
+        },
+        Spec {
+            group: "Views",
+            name: "set_split_width",
+            description: "Sets the width of Split view's list column, as dragging the divider beside it does.",
+            tier: Tier::Manage,
+            confirm: false,
+            schema: object(json!({"value": {"type": "integer", "minimum": 300, "maximum": 480, "description": "Points."}}), &["value"]),
+            action: Action::Preference { key: "split_width", default: json!(360), write: true },
         },
         Spec {
             group: "Views",

@@ -37,4 +37,5 @@ pub mod shortcuts;
 pub mod tips;
 pub mod unsub;
 pub mod clean;
+pub mod suggest;
 pub mod coach;

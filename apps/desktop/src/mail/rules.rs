@@ -42,9 +42,10 @@ pub enum When {
     Is,
     List,
     File,
+    Outreach,
 }
 impl When {
-    pub const ALL: [When; 7] = [
+    pub const ALL: [When; 8] = [
         When::From,
         When::To,
         When::Subject,
@@ -52,6 +53,7 @@ impl When {
         When::Is,
         When::List,
         When::File,
+        When::Outreach,
     ];
     pub fn name(self) -> &'static str {
         match self {
@@ -62,6 +64,7 @@ impl When {
             When::Is => "Is",
             When::List => "Mailing list",
             When::File => "Has a file",
+            When::Outreach => "Cold sales outreach",
         }
     }
     /// The field beside it, when it takes words.
@@ -70,7 +73,7 @@ impl When {
             When::From => Some("Name, address or domain"),
             When::To => Some("Address"),
             When::Subject | When::Mentions => Some("Words"),
-            When::Is | When::List | When::File => None,
+            When::Is | When::List | When::File | When::Outreach => None,
         }
     }
     pub fn id(self) -> &'static str {
@@ -82,6 +85,7 @@ impl When {
             When::Is => "is",
             When::List => "list",
             When::File => "file",
+            When::Outreach => "outreach",
         }
     }
     pub fn from_id(id: &str) -> Option<When> {
@@ -97,14 +101,16 @@ pub enum Then {
     Star,
     Read,
     Remind,
+    Quiet,
 }
 impl Then {
-    pub const ALL: [Then; 5] = [
+    pub const ALL: [Then; 6] = [
         Then::Label,
         Then::Done,
         Then::Star,
         Then::Read,
         Then::Remind,
+        Then::Quiet,
     ];
     pub fn name(self) -> &'static str {
         match self {
@@ -113,13 +119,14 @@ impl Then {
             Then::Star => "Star",
             Then::Read => "Mark as read",
             Then::Remind => "Remind me",
+            Then::Quiet => "Move to Other",
         }
     }
     pub fn placeholder(self) -> Option<&'static str> {
         match self {
             Then::Label => Some("Label"),
             Then::Remind => Some("tomorrow 9, in 3 days, monday"),
-            Then::Done | Then::Star | Then::Read => None,
+            Then::Done | Then::Star | Then::Read | Then::Quiet => None,
         }
     }
     pub fn id(self) -> &'static str {
@@ -129,6 +136,7 @@ impl Then {
             Then::Star => "star",
             Then::Read => "read",
             Then::Remind => "remind",
+            Then::Quiet => "quiet",
         }
     }
     pub fn from_id(id: &str) -> Option<Then> {
@@ -159,6 +167,7 @@ impl WhenRow {
             Condition::Kind(k) => (When::Is, "", *k),
             Condition::List => (When::List, "", MailKind::default()),
             Condition::Attachment => (When::File, "", MailKind::default()),
+            Condition::Outreach => (When::Outreach, "", MailKind::default()),
         };
         WhenRow {
             kind,
@@ -176,6 +185,7 @@ impl WhenRow {
             When::Is => Condition::Kind(self.is),
             When::List => Condition::List,
             When::File => Condition::Attachment,
+            When::Outreach => Condition::Outreach,
         }
     }
 }
@@ -194,6 +204,7 @@ impl ThenRow {
             Action::Star => (Then::Star, ""),
             Action::Read => (Then::Read, ""),
             Action::Remind(x) => (Then::Remind, x.as_str()),
+            Action::Quiet => (Then::Quiet, ""),
         };
         ThenRow {
             kind,
@@ -208,6 +219,7 @@ impl ThenRow {
             Then::Star => Action::Star,
             Then::Read => Action::Read,
             Then::Remind => Action::Remind(words),
+            Then::Quiet => Action::Quiet,
         }
     }
 }
@@ -245,6 +257,8 @@ pub enum Act {
     Delete,
     /// Settings' switch: a kept rule on or off.
     Toggle(String),
+    /// Toggle the built-in "Quiet cold sales outreach" Autopilot rule template.
+    ToggleColdSales,
     /// Undo one time a rule acted.
     Undo(i64),
 }
@@ -535,7 +549,7 @@ pub(super) fn typed(query: &str) -> Vec<Row> {
         group: inbox_core::Group::Settings,
         label,
         event: Event::Rule(Act::New(q.to_owned())),
-        keys: &[],
+        keys: Vec::new(),
         chord: None,
         checked: None,
     }]
@@ -662,6 +676,30 @@ impl Mail {
                 self.set_overlay(Overlay::Rule { from_settings });
                 self.rules.dry_run();
                 fx.push(Effect::FocusKey(SENTENCE.to_owned()));
+            }
+            Act::ToggleColdSales => {
+                let mut rule = self
+                    .rules
+                    .rule(r::COLD_SALES_TEMPLATE_ID)
+                    .cloned()
+                    .map(|mut existing| {
+                        existing.on = !existing.on;
+                        existing.revision += 1;
+                        existing
+                    })
+                    .unwrap_or_else(|| r::cold_sales_template(true));
+                if rule.revision == 0 {
+                    rule.revision = 1;
+                }
+                if let Some(kept) = self.rules.kept.as_mut() {
+                    if let Some(slot) = kept.rules.iter_mut().find(|x| x.id == rule.id) {
+                        *slot = rule.clone();
+                    } else {
+                        kept.rules.push(rule.clone());
+                    }
+                }
+                self.rules.asks.push((Command::PutRule(rule), Ask::Toggle));
+                return;
             }
             Act::Toggle(id) => {
                 let Some(mut rule) = self.rules.rule(&id).cloned() else {
@@ -826,7 +864,7 @@ impl Mail {
                     self.rules.asks.push((Command::PutRule(rule), ask));
                 }
             }
-            Act::New(_) | Act::Edit(_) | Act::Toggle(_) | Act::Undo(_) => {}
+            Act::New(_) | Act::Edit(_) | Act::Toggle(_) | Act::ToggleColdSales | Act::Undo(_) => {}
         }
         if conditions {
             self.rules.dry_run();

@@ -348,6 +348,27 @@ pub enum Command {
     /// Persist whether remote images load automatically for ordinary mail (Settings › Images),
     /// so arrival-time image prefetching follows the user's current choice. Answers `Configured`.
     SetAutoImages(bool),
+    /// Pin or unpin one or more conversations to the top of their inbox/split. Answers
+    /// `Action(op)` (undoable via `UndoPin(op)` or `UndoMail(op)`) or `NoChange`.
+    Pin {
+        keys: Vec<Key>,
+        on: bool,
+    },
+    /// Undo a previous `Pin` action by its op id. Answers `Configured`.
+    UndoPin(i64),
+    /// List all pinned conversations. Answers `Pinned`.
+    Pinned,
+    /// Mark or unmark a conversation as watched (always notifies on new replies). Answers `Configured`.
+    WatchThread {
+        key: Key,
+        on: bool,
+    },
+    /// List all watched conversations. Answers `Watched`.
+    WatchedThreads,
+    /// Persist whether expired (15+ min old, untouched) sign-in code emails are auto-archived.
+    SetAutoArchiveSignin(bool),
+    /// Run one sweep of expired untouched sign-in code emails now (when enabled). Answers `Count`.
+    SweepExpiredSignin,
     /// Name which IMAP folder is the account's "sent", "drafts", "archive", "trash" or "junk"
     /// (mailbox None clears it), for servers without SPECIAL-USE. Sending files into the Sent
     /// folder, Drafts lists the Drafts folder, Archive and Trash become the write policy's
@@ -805,6 +826,42 @@ pub enum Command {
     },
     /// Whether the screener is on, and the senders it holds, newest first. Answers Screened.
     ScreenedSenders,
+    /// On-device adaptive triage recommendations derived from interactive behavior. Answers
+    /// `Recommendations`.
+    Recommendations {
+        #[serde(default)]
+        account: Option<String>,
+        #[serde(default = "default_rec_limit")]
+        limit: usize,
+    },
+    /// Per-sender learned engagement stats and transparent scoring reasons. Answers
+    /// `SenderInsights`.
+    SenderInsights {
+        #[serde(default)]
+        account: Option<String>,
+        #[serde(default)]
+        sender: Option<String>,
+        #[serde(default = "default_insight_limit")]
+        limit: usize,
+    },
+    /// Apply an adaptive recommendation (writes `sender_choice` and refiles immediately).
+    /// Answers `Configured`.
+    ApplyRecommendation {
+        id: String,
+        action: crate::adaptive::RecommendationAction,
+    },
+    /// Dismiss an adaptive recommendation with cooldown suppression so Crypt never nags twice.
+    /// Answers `Configured`.
+    DismissRecommendation {
+        id: String,
+    },
+}
+
+fn default_rec_limit() -> usize {
+    20
+}
+fn default_insight_limit() -> usize {
+    50
 }
 impl Command {
     /// Only a client on the engine's own computer may ask for it: it reads or writes a path the
@@ -966,9 +1023,14 @@ impl Command {
             | Self::SenderChoice { .. }
             | Self::Screener { .. }
             | Self::ScreenedSenders
+            | Self::Recommendations { .. }
+            | Self::SenderInsights { .. }
+            | Self::ApplyRecommendation { .. }
+            | Self::DismissRecommendation { .. }
             | Self::Undo(_) => false,
             Self::FollowUp { .. } | Self::Unfollow(_) | Self::FollowUps(_) => false,
             Self::Mute { .. } | Self::Block { .. } | Self::Quiet => false,
+            Self::Pin { .. } | Self::UndoPin(_) | Self::Pinned | Self::WatchThread { .. } | Self::WatchedThreads | Self::SetAutoArchiveSignin(_) | Self::SweepExpiredSignin => false,
             Self::Know(_) => false,
             // The server the app is on writes it, with the OpenCode its person connected there.
             Self::WriteDraft { .. } => false,
@@ -1140,10 +1202,15 @@ impl Command {
             | Self::UndoRuleRun(_)
             | Self::SenderChoice { .. }
             | Self::Screener { .. }
+            | Self::ApplyRecommendation { .. }
+            | Self::DismissRecommendation { .. }
             | Self::Undo(_) => false,
+            Self::Recommendations { .. } | Self::SenderInsights { .. } => true,
             // Changes that say how it is to be, and their read.
             Self::FollowUp { .. } | Self::Unfollow(_) | Self::FollowUps(_) => true,
             Self::Mute { .. } | Self::Block { .. } | Self::Quiet => true,
+            Self::Pin { .. } | Self::Pinned | Self::WatchThread { .. } | Self::WatchedThreads | Self::SetAutoArchiveSignin(_) => true,
+            Self::UndoPin(_) | Self::SweepExpiredSignin => false,
             // Reads, and a question: any server answers it the same.
             Self::Know(_) => true,
             // A model's answer differs each time: asked of the server the app is on, once.
@@ -1311,9 +1378,15 @@ impl Command {
             | Self::SenderChoice { .. }
             | Self::Screener { .. }
             | Self::ScreenedSenders
+            | Self::Recommendations { .. }
+            | Self::SenderInsights { .. }
+            | Self::ApplyRecommendation { .. }
+            | Self::DismissRecommendation { .. }
             | Self::Probe(_) => false,
             Self::FollowUp { .. } | Self::Unfollow(_) | Self::FollowUps(_) => false,
             Self::Mute { .. } | Self::Block { .. } | Self::Quiet => false,
+            Self::Pin { .. } | Self::Pinned | Self::WatchThread { .. } | Self::WatchedThreads | Self::SetAutoArchiveSignin(_) | Self::SweepExpiredSignin => false,
+            Self::UndoPin(_) => true,
             Self::Know(_) => false,
             Self::WriteDraft { .. } => false,
             Self::SuggestReplies { .. } => false,
@@ -1360,7 +1433,11 @@ impl Command {
             | Self::DraftRows { .. }
             | Self::Files { .. }
             | Self::SenderGroups
+            | Self::Recommendations { .. }
+            | Self::SenderInsights { .. }
             | Self::Quiet
+            | Self::Pinned
+            | Self::WatchedThreads
             | Self::Snoozes(_)
             | Self::NewMail { for_notification: false, .. }
         ) || matches!(self, Self::Know(k) if k.is_read())

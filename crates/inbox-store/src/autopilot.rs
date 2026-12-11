@@ -36,6 +36,8 @@ pub enum RunOp {
     Local(i64),
     /// A reminder set: undone by returning the conversation (Unsnooze).
     Snooze,
+    /// A deterministic filing override (Quiet to Other): undone by restoring the previous override.
+    Filing { prev: Option<String> },
 }
 
 /// One time a rule acted, as it is noted.
@@ -111,6 +113,7 @@ fn rule_mail(r: &rusqlite::Row<'_>) -> rusqlite::Result<RuleMail> {
             list: signals.list || signals.unsubscribe,
             attachment: r.get(10)?,
             text: r.get(12)?,
+            cold_outreach: false,
         },
     })
 }
@@ -200,7 +203,8 @@ impl Store {
        AND (e.endpoint IS NULL OR lower(e.endpoint) NOT IN(SELECT lower(endpoint) FROM accounts WHERE id=e.a AND endpoint IS NOT NULL UNION SELECT lower(address) FROM send_as WHERE a=e.a))
      ORDER BY v.seq LIMIT ?1"
         ))?;
-        let rows = st.query_map([limit as i64], rule_mail)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut rows = st.query_map([limit as i64], rule_mail)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        self.enrich_cold_outreach(&mut rows)?;
         Ok((rows, last))
     }
     /// The arrivals up to `seq` are looked at.
@@ -219,7 +223,9 @@ impl Store {
      WHERE x.scope='@inboxes' AND (?1 IS NULL OR x.a=?1) AND x.a IN(SELECT id FROM accounts WHERE kind!='synthetic' OR NOT EXISTS(SELECT 1 FROM accounts WHERE kind!='synthetic'))
      ORDER BY x.date DESC,x.a,x.id LIMIT ?2"
         ))?;
-        Ok(st.query_map(params![account, limit as i64, text], rule_mail)?.collect::<rusqlite::Result<_>>()?)
+        let mut rows = st.query_map(params![account, limit as i64, text], rule_mail)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        self.enrich_cold_outreach(&mut rows)?;
+        Ok(rows)
     }
     /// Whether this rule acted on this message already.
     pub fn rule_ran_on(&self, rule: &str, a: &str, entry: &str) -> Result<bool> {
@@ -286,6 +292,110 @@ impl Store {
     /// The row `seq` is undone.
     pub fn rule_row_undone(&self, seq: i64) -> Result<()> {
         self.db.execute("UPDATE autopilot_run SET undone=1 WHERE seq=?1", [seq])?;
+        Ok(())
+    }
+}
+
+/// Compute deterministic cold-sales outreach verdict for a batch of RuleMail candidates using
+/// local correspondent history, account org domain, message headers and HTML tracking pixels.
+impl Store {
+    fn enrich_cold_outreach(&self, mails: &mut [RuleMail]) -> Result<()> {
+        if mails.is_empty() {
+            return Ok(());
+        }
+        const FREEMAIL: &[&str] = &[
+            "gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com",
+            "msn.com", "icloud.com", "me.com", "mac.com", "yahoo.com", "ymail.com",
+            "aol.com", "proton.me", "protonmail.com", "pm.me", "fastmail.com", "hey.com",
+        ];
+        let mut own_map: std::collections::HashMap<String, Vec<String>> = Default::default();
+        for mail in mails.iter_mut() {
+            let addr = mail.facts.from_address.trim().to_ascii_lowercase();
+            if !addr.contains('@') {
+                continue;
+            }
+            if !own_map.contains_key(&mail.account) {
+                let addrs: Vec<String> = self
+                    .own_addresses(&mail.account)?
+                    .into_iter()
+                    .map(|v| v.trim().to_ascii_lowercase())
+                    .collect();
+                own_map.insert(mail.account.clone(), addrs);
+            }
+            let own = own_map.get(&mail.account).map(Vec::as_slice).unwrap_or_default();
+            // Gate 1: prior reply to sender or own message in this thread?
+            let sent_before: bool = self
+                .db
+                .prepare_cached("SELECT EXISTS(SELECT 1 FROM correspondent_sent WHERE a=?1 AND lower(address)=?2 AND n>0)")
+                .and_then(|mut s| s.query_row(params![&mail.account, &addr], |r| r.get(0)))
+                .unwrap_or(false);
+            let replied_in_thread: bool = if sent_before {
+                true
+            } else {
+                let senders: Vec<String> = self
+                    .db
+                    .prepare_cached("SELECT DISTINCT lower(trim(coalesce(endpoint,''))) FROM entries WHERE a=?1 AND conversation=?2")?
+                    .query_map(params![&mail.account, &mail.conversation], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                senders.iter().any(|s| own.iter().any(|o| o == s))
+            };
+            if sent_before || replied_in_thread {
+                continue;
+            }
+            let sender_domain = addr.rsplit_once('@').map_or("", |(_, d)| d);
+            let same_org = !sender_domain.is_empty()
+                && !FREEMAIL.contains(&sender_domain)
+                && own.iter().any(|o| {
+                    o.rsplit_once('@')
+                        .is_some_and(|(_, d)| d == sender_domain)
+                });
+            if same_org {
+                continue;
+            }
+            let header_hint: String = self
+                .db
+                .prepare_cached(
+                    "SELECT coalesce(mid,'') || ' ' || coalesce(reply_to,'') || ' ' || coalesce(refs,'') FROM compose_headers WHERE a=?1 AND entry=?2",
+                )?
+                .query_row(params![&mail.account, &mail.entry], |r| r.get(0))
+                .optional()?
+                .unwrap_or_default();
+            let preview_and_text = if mail.facts.text.is_empty() {
+                let preview: String = self
+                    .db
+                    .prepare_cached("SELECT coalesce(preview,'') FROM entries WHERE a=?1 AND id=?2")?
+                    .query_row(params![&mail.account, &mail.entry], |r| r.get(0))
+                    .optional()?
+                    .unwrap_or_default();
+                let body: String = self
+                    .db
+                    .prepare_cached("SELECT coalesce(substr(readable,1,2000),'') FROM parts WHERE a=?1 AND entry=?2 AND filename IS NULL AND readable IS NOT NULL ORDER BY mime='text/plain' DESC,id LIMIT 1")?
+                    .query_row(params![&mail.account, &mail.entry], |r| r.get(0))
+                    .optional()?
+                    .unwrap_or_default();
+                if body.is_empty() { preview } else { body }
+            } else {
+                mail.facts.text.clone()
+            };
+            let html: Option<String> = self
+                .db
+                .prepare_cached("SELECT readable FROM parts WHERE a=?1 AND entry=?2 AND filename IS NULL AND mime='text/html' AND readable IS NOT NULL LIMIT 1")?
+                .query_row(params![&mail.account, &mail.entry], |r| r.get(0))
+                .optional()?;
+            let has_tracking_pixel = html
+                .as_deref()
+                .is_some_and(|h| !inbox_mail::trackers::in_message(h).pictures.is_empty());
+            let signals = inbox_api::rules::OutreachSignals {
+                prior_reply: false,
+                same_org: false,
+                from_address: addr,
+                headers: header_hint,
+                subject: mail.facts.subject.clone(),
+                text: preview_and_text,
+                has_tracking_pixel,
+            };
+            mail.facts.cold_outreach = inbox_api::rules::is_cold_outreach(&signals);
+        }
         Ok(())
     }
 }
@@ -507,6 +617,7 @@ mod tests {
                 list: true,
                 attachment: true,
                 text: "plain text".into(),
+                cold_outreach: false,
             }
         );
         assert_eq!(mails[1].facts.subject, "Second title");

@@ -159,6 +159,9 @@ pub fn action_key(mail: &Mail) -> Option<&'static str> {
     }
 }
 
+/// The notice's corners: a float's (theme::depth).
+const RADIUS: f32 = theme::depth::FLOAT;
+
 /// The notice's one button: its words, a key beside them where it has one, what it does.
 fn button<S: Host>(k: &Kit, key: &'static str, words: &str, keycap: Option<&str>, press: impl Fn(&mut S, &mut Tx) + 'static) -> El {
     let i = theme::ink(k.dark);
@@ -171,7 +174,8 @@ fn button<S: Host>(k: &Kit, key: &'static str, words: &str, keycap: Option<&str>
         .pr(if keycap.is_some() && !f::touch() { 6.0 } else { 10.0 })
         .gap(8.0)
         .center_y()
-        .radius(7.0)
+        // Concentric with the notice: its corners less the inset the button keeps from its edge.
+        .radius(theme::depth::inner(RADIUS, 6.0))
         .focusable(true)
         .focus_ring(2.0, 1.0, i.accent)
         .hover(i.hover)
@@ -181,6 +185,8 @@ fn button<S: Host>(k: &Kit, key: &'static str, words: &str, keycap: Option<&str>
         .child(text(words.to_owned()).font(weight(ty::CONTROL, 520.0)).color(i.text).a11y_hidden())
         .children(keycap.filter(|_| !f::touch()).map(|c| keycap::chip(k, c)))
         .on_press_tx(press);
+    // A key in the notice: it gives under a press (theme::craft).
+    let b = theme::craft::press(theme::craft::key(b, k.dark));
     if let Some(c) = keycap { b.shortcut_hint(c.to_owned()) } else { b }
 }
 
@@ -289,8 +295,8 @@ pub fn notice<S: Host>(k: &Kit, mail: &Mail, timer: Option<&Tween<[f32; 4]>>, re
         .pr(if action.is_some() { 6.0 } else { 14.0 })
         .gap(10.0)
         .center_y()
-        .radius(10.0)
-        .fill(i.raised)
+        .radius(RADIUS)
+        .fill(i.float)
         .border(1.0, i.edge)
         // In at once in effect (a 120 ms fade, 4 points up from the foot), out on a slower fade
         // where it stands, as Superhuman's toasts fade over 250 to 450 ms: a 0.5 s spring, which
@@ -318,6 +324,7 @@ pub fn notice<S: Host>(k: &Kit, mail: &Mail, timer: Option<&Tween<[f32; 4]>>, re
         let bar = el().key("timer").fill(k.alpha(i.text, if k.dark { 0.28 } else { 0.18 })).radius(1.0).live_rect(t).a11y_hidden();
         sheet = sheet.child(el().key("timer-track").pin(Some(BAR_INSET), None, Some(BAR_INSET), Some(3.0)).h(2.0).a11y_hidden().child(bar));
     }
-    let sheet = k.elevate(sheet, &k.elevation.overlay);
+    // Tier 2: it floats over the tray as the bar at the foot does, and takes no keys.
+    let sheet = k.elevate(sheet, &k.elevation.floating);
     Some(layer.child(sheet))
 }

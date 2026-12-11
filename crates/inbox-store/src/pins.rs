@@ -1,0 +1,328 @@
+//! User-owned pinned conversations (with undo), watched threads, expired sign-in auto-archive
+//! tracking, and deterministic filing overrides (for Autopilot's Quiet-to-Other action).
+
+use crate::{Error, Result, Store};
+use rusqlite::{OptionalExtension, params};
+use std::collections::BTreeSet;
+
+/// Offset applied to `pin_undo.id` so pin undo operation IDs never collide with `write_group.id`
+/// or `local_actions.id`, allowing `UndoMail(op)` and `UndoPin(op)` to undo seamlessly.
+pub const PIN_OP_BASE: i64 = 1_000_000_000_000;
+
+/// An untouched inbox message old enough to check for expired sign-in / 2FA code auto-archiving.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExpiredSigninCandidate {
+    pub account: String,
+    pub conversation: String,
+    pub entry: String,
+    pub subject: String,
+    pub from: String,
+    pub preview: String,
+    pub text: String,
+    pub date_ms: i64,
+}
+
+impl Store {
+    pub(crate) fn init_wishlist(&self) -> Result<()> {
+        self.db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS pinned_conversation(a TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,conversation TEXT NOT NULL,at_ms INTEGER NOT NULL,PRIMARY KEY(a,conversation)) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS pin_undo(id INTEGER PRIMARY KEY AUTOINCREMENT,undone INTEGER NOT NULL DEFAULT 0,at_ms INTEGER NOT NULL,items TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS watched_conversation(a TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,conversation TEXT NOT NULL,at_ms INTEGER NOT NULL,PRIMARY KEY(a,conversation)) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS signin_auto_archived(a TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,entry TEXT NOT NULL,at_ms INTEGER NOT NULL,PRIMARY KEY(a,entry)) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS filing_override(a TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,conversation TEXT NOT NULL,bundle TEXT NOT NULL,at_ms INTEGER NOT NULL,PRIMARY KEY(a,conversation)) WITHOUT ROWID;",
+        )?;
+        Ok(())
+    }
+
+    /// Pin or unpin one or more conversations. Returns `Some(PIN_OP_BASE + undo_id)` if at least
+    /// one conversation changed state, or `None` if all were already in the target state.
+    pub fn pin_set(
+        &mut self,
+        keys: &[(String, String)],
+        on: bool,
+        now_ms: i64,
+    ) -> Result<Option<i64>> {
+        if keys.is_empty() {
+            return Ok(None);
+        }
+        let tx = self.db.transaction()?;
+        let mut changed: Vec<(String, String, Option<i64>)> = Vec::new();
+        for (a, conv) in keys {
+            let prev: Option<i64> = tx
+                .prepare_cached(
+                    "SELECT at_ms FROM pinned_conversation WHERE a=?1 AND conversation=?2",
+                )?
+                .query_row(params![a, conv], |r| r.get(0))
+                .optional()?;
+            if on && prev.is_none() {
+                tx.execute(
+                    "INSERT INTO pinned_conversation(a,conversation,at_ms) VALUES(?1,?2,?3)",
+                    params![a, conv, now_ms],
+                )?;
+                changed.push((a.clone(), conv.clone(), None));
+            } else if !on && prev.is_some() {
+                tx.execute(
+                    "DELETE FROM pinned_conversation WHERE a=?1 AND conversation=?2",
+                    params![a, conv],
+                )?;
+                changed.push((a.clone(), conv.clone(), prev));
+            }
+        }
+        if changed.is_empty() {
+            return Ok(None);
+        }
+        let items = serde_json::to_string(&changed).map_err(|_| Error::Invalid("pin undo"))?;
+        tx.execute(
+            "INSERT INTO pin_undo(undone,at_ms,items) VALUES(0,?1,?2)",
+            params![now_ms, items],
+        )?;
+        let id = tx.last_insert_rowid();
+        // Bump projection_rev so clients know to refresh list pages.
+        if tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='projection_rev')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )? {
+            tx.execute("UPDATE projection_rev SET value=value+1", [])?;
+        }
+        tx.commit()?;
+        Ok(Some(PIN_OP_BASE + id))
+    }
+
+    /// Undo a previous `pin_set` operation by its `op` (`>= PIN_OP_BASE`).
+    pub fn pin_undo(&mut self, op: i64) -> Result<Vec<(String, String)>> {
+        if op < PIN_OP_BASE {
+            return Err(Error::Invalid("unknown pin undo"));
+        }
+        let id = op - PIN_OP_BASE;
+        let tx = self.db.transaction()?;
+        let items_json: Option<String> = tx
+            .prepare_cached("SELECT items FROM pin_undo WHERE id=?1 AND undone=0")?
+            .query_row([id], |r| r.get(0))
+            .optional()?;
+        let Some(items_json) = items_json else {
+            return Err(Error::Invalid("unknown or already undone pin action"));
+        };
+        let items: Vec<(String, String, Option<i64>)> =
+            serde_json::from_str(&items_json).map_err(|_| Error::Invalid("pin undo"))?;
+        tx.execute("UPDATE pin_undo SET undone=1 WHERE id=?1", [id])?;
+        let mut keys = Vec::with_capacity(items.len());
+        for (a, conv, prev_at) in items {
+            match prev_at {
+                Some(at) => {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO pinned_conversation(a,conversation,at_ms) VALUES(?1,?2,?3)",
+                        params![a, conv, at],
+                    )?;
+                }
+                None => {
+                    tx.execute(
+                        "DELETE FROM pinned_conversation WHERE a=?1 AND conversation=?2",
+                        params![a, conv],
+                    )?;
+                }
+            }
+            keys.push((a, conv));
+        }
+        if tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='projection_rev')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )? {
+            tx.execute("UPDATE projection_rev SET value=value+1", [])?;
+        }
+        tx.commit()?;
+        Ok(keys)
+    }
+
+    pub fn pinned_keys(&self) -> Result<Vec<(String, String)>> {
+        if !self.wishlist_table_exists("pinned_conversation")? {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .db
+            .prepare_cached(
+                "SELECT a,conversation FROM pinned_conversation ORDER BY at_ms DESC,a,conversation",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn pinned_set(&self) -> Result<BTreeSet<(String, String)>> {
+        Ok(self.pinned_keys()?.into_iter().collect())
+    }
+
+    pub fn is_pinned(&self, a: &str, conversation: &str) -> Result<bool> {
+        if !self.wishlist_table_exists("pinned_conversation")? {
+            return Ok(false);
+        }
+        Ok(self
+            .db
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM pinned_conversation WHERE a=?1 AND conversation=?2)",
+            )?
+            .query_row(params![a, conversation], |r| r.get(0))?)
+    }
+
+    /// Mark or unmark a conversation as watched.
+    pub fn watch_set(&mut self, a: &str, conversation: &str, on: bool, now_ms: i64) -> Result<bool> {
+        let changed = if on {
+            let exists: bool = self
+                .db
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM watched_conversation WHERE a=?1 AND conversation=?2)",
+                )?
+                .query_row(params![a, conversation], |r| r.get(0))?;
+            if exists {
+                false
+            } else {
+                self.db.execute(
+                    "INSERT INTO watched_conversation(a,conversation,at_ms) VALUES(?1,?2,?3)",
+                    params![a, conversation, now_ms],
+                )?;
+                true
+            }
+        } else {
+            self.db.execute(
+                "DELETE FROM watched_conversation WHERE a=?1 AND conversation=?2",
+                params![a, conversation],
+            )? > 0
+        };
+        if changed
+            && self.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='projection_rev')",
+                [],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            self.db.execute("UPDATE projection_rev SET value=value+1", [])?;
+        }
+        Ok(changed)
+    }
+
+    pub fn watched_keys(&self) -> Result<Vec<(String, String)>> {
+        if !self.wishlist_table_exists("watched_conversation")? {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .db
+            .prepare_cached(
+                "SELECT a,conversation FROM watched_conversation ORDER BY at_ms DESC,a,conversation",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn watched_set(&self) -> Result<BTreeSet<(String, String)>> {
+        Ok(self.watched_keys()?.into_iter().collect())
+    }
+
+    pub fn is_watched(&self, a: &str, conversation: &str) -> Result<bool> {
+        if !self.wishlist_table_exists("watched_conversation")? {
+            return Ok(false);
+        }
+        Ok(self
+            .db
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM watched_conversation WHERE a=?1 AND conversation=?2)",
+            )?
+            .query_row(params![a, conversation], |r| r.get(0))?)
+    }
+
+    /// Set or clear a precious filing override (e.g. `"Promotions"` to move cold outreach to Other),
+    /// returning the previous override and republishing the conversation's projection slots.
+    pub fn set_filing_override(
+        &mut self,
+        a: &str,
+        conversation: &str,
+        bundle: Option<&str>,
+        now_ms: i64,
+    ) -> Result<Option<String>> {
+        let tx = self.db.transaction()?;
+        let prev: Option<String> = tx
+            .prepare_cached("SELECT bundle FROM filing_override WHERE a=?1 AND conversation=?2")?
+            .query_row(params![a, conversation], |r| r.get(0))
+            .optional()?;
+        match bundle {
+            Some(b) => {
+                tx.execute(
+                    "INSERT OR REPLACE INTO filing_override(a,conversation,bundle,at_ms) VALUES(?1,?2,?3,?4)",
+                    params![a, conversation, b, now_ms],
+                )?;
+            }
+            None => {
+                tx.execute(
+                    "DELETE FROM filing_override WHERE a=?1 AND conversation=?2",
+                    params![a, conversation],
+                )?;
+            }
+        }
+        if self.indexed {
+            tx.execute(
+                "INSERT OR IGNORE INTO projection_dirty(a,id) VALUES(?1,?2)",
+                params![a, conversation],
+            )?;
+            Self::publish(&tx, false)?;
+        }
+        tx.commit()?;
+        Ok(prev)
+    }
+
+    /// Untouched inbox messages in `[oldest_ms, cutoff_ms]` that are unread, unstarred, unpinned,
+    /// unwatched, not yet auto-archived, and not in Trash/Spam/Sent/Drafts.
+    pub fn expired_signin_candidates(
+        &self,
+        cutoff_ms: i64,
+        oldest_ms: i64,
+    ) -> Result<Vec<ExpiredSigninCandidate>> {
+        let mut st = self.db.prepare_cached(
+            "SELECT e.a,e.conversation,e.id,
+                    coalesce((SELECT h.subject FROM compose_headers h WHERE (h.a,h.entry)=(e.a,e.id)),c.title),
+                    coalesce(nullif(e.author,''),e.endpoint,''),
+                    coalesce(e.preview,''),
+                    coalesce((SELECT substr(p.readable,1,2000) FROM parts p WHERE (p.a,p.entry)=(e.a,e.id) AND p.filename IS NULL AND p.readable IS NOT NULL ORDER BY p.mime='text/plain' DESC,p.id LIMIT 1),''),
+                    e.date_ms
+             FROM entries e
+             JOIN conversations c ON (c.a,c.id)=(e.a,e.conversation)
+             WHERE e.date_ms<=?1 AND e.date_ms>=?2
+               AND e.unread=1 AND e.starred=0
+               AND EXISTS(SELECT 1 FROM memberships m JOIN collections b ON (b.a,b.id)=(m.a,m.box) WHERE (m.a,m.entry)=(e.a,e.id) AND b.role='inbox')
+               AND NOT EXISTS(SELECT 1 FROM memberships m JOIN collections b ON (b.a,b.id)=(m.a,m.box) WHERE (m.a,m.entry)=(e.a,e.id) AND b.role IN ('junk','trash','sent','drafts'))
+               AND NOT EXISTS(SELECT 1 FROM pinned_conversation pc WHERE (pc.a,pc.conversation)=(e.a,e.conversation))
+               AND NOT EXISTS(SELECT 1 FROM watched_conversation wc WHERE (wc.a,wc.conversation)=(e.a,e.conversation))
+               AND NOT EXISTS(SELECT 1 FROM signin_auto_archived sa WHERE (sa.a,sa.entry)=(e.a,e.id))
+               AND (SELECT count(*) FROM entries oe WHERE (oe.a,oe.conversation)=(e.a,e.conversation))=1
+             ORDER BY e.date_ms DESC
+             LIMIT 200",
+        )?;
+        Ok(st
+            .query_map(params![cutoff_ms, oldest_ms], |r| {
+                Ok(ExpiredSigninCandidate {
+                    account: r.get(0)?,
+                    conversation: r.get(1)?,
+                    entry: r.get(2)?,
+                    subject: r.get(3)?,
+                    from: r.get(4)?,
+                    preview: r.get(5)?,
+                    text: r.get(6)?,
+                    date_ms: r.get(7)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn mark_signin_auto_archived(&self, a: &str, entry: &str, now_ms: i64) -> Result<()> {
+        self.db.execute(
+            "INSERT OR IGNORE INTO signin_auto_archived(a,entry,at_ms) VALUES(?1,?2,?3)",
+            params![a, entry, now_ms],
+        )?;
+        Ok(())
+    }
+
+    fn wishlist_table_exists(&self, name: &str) -> Result<bool> {
+        Ok(self
+            .db
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)")?
+            .query_row([name], |r| r.get(0))?)
+    }
+}

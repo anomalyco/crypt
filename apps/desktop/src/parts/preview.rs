@@ -83,10 +83,10 @@ pub fn layer(s: &App, k: &Kit) -> Option<El> {
         .role("dialog")
         .label("Quick Look")
         .w(width)
-        .radius(14.0)
+        .radius(theme::depth::SHEET)
         .fill(i.raised)
         .border(1.0, i.edge)
-        .clip_rounded(14.0)
+        .clip_rounded(theme::depth::SHEET)
         // Whole the frame it opens and gone the frame it closes, as the command menu is; a step
         // to the next file lands at once too.
         .transition(rune::Transition::none())

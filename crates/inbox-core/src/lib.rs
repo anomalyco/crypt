@@ -6,13 +6,17 @@
 pub mod commands;
 pub mod data;
 pub mod format;
+pub mod hooks;
 mod html_text;
 pub mod inbox;
+pub mod keybindings;
 pub mod know_text;
 pub mod list;
 pub mod mailbox;
 pub mod model;
 mod random;
+pub mod agent_prompts;
+pub mod scope;
 pub mod search_text;
 pub mod settings;
 pub mod signin;
@@ -21,6 +25,7 @@ pub mod time;
 pub mod views;
 
 pub use commands::{COMMAND_MENU, Command, Group, Hotkey, Key};
+pub use keybindings::{KeybindingsConfig, KeymapPreset};
 pub use html_text::html_to_text;
 pub use inbox::{Effect, Effects, Event, Focus, FocusTarget, Inbox, Notice, NoticeKind, Overlay, Reply, Revisions, Selection, SwitchEntry, Undo};
 pub use list::{BuiltList, Item, ListItem, Route, Tab};
