@@ -1584,13 +1584,17 @@ async fn found(served: &Served, seen: &mut Seen, hook: &Hook, text: &str, conver
 mod tests {
     use super::*;
 
+    fn test_cmd() -> &'static str {
+        if cfg!(windows) { r"C:\Windows\System32\cmd.exe" } else { "/usr/bin/true" }
+    }
+
     fn hooks(value: Value) -> Result<Vec<Hook>, String> {
         parse(&value).map(|(hooks, _)| hooks)
     }
 
     #[test]
     fn a_file_from_before_events_still_reads_as_new_mail() {
-        let read = hooks(json!({"hooks": [{"name": "Invoices", "when": {"from": "@example.com", "important": true}, "run": {"command": ["/usr/bin/true"]}}]}));
+        let read = hooks(json!({"hooks": [{"name": "Invoices", "when": {"from": "@example.com", "important": true}, "run": {"command": [test_cmd()]}}]}));
         let read = read.unwrap_or_default();
         assert_eq!(read.len(), 1);
         assert_eq!(read[0].on, vec![EventKind::Arrived]);
@@ -1616,14 +1620,14 @@ mod tests {
     #[test]
     fn what_can_t_run_says_which_hook_and_why() {
         let bad = |hook: Value| hooks(json!({"hooks": [hook]})).err().unwrap_or_default();
-        assert!(bad(json!({"name": "x", "on": [], "run": {"command": ["/usr/bin/true"]}})).contains("at least one event"));
-        assert!(bad(json!({"name": "x", "on": ["mail.arrived", "mail.arrived"], "run": {"command": ["/usr/bin/true"]}})).contains("once"));
-        assert!(bad(json!({"name": "x", "on": ["mail.exploded"], "run": {"command": ["/usr/bin/true"]}})).contains("Hook 1"));
-        assert!(bad(json!({"name": "x", "on": ["mail.archived"], "when": {"split": "promos"}, "run": {"command": ["/usr/bin/true"]}})).contains("split"));
-        assert!(bad(json!({"name": "x", "on": ["mail.archived"], "when": {"search": "invoice"}, "run": {"command": ["/usr/bin/true"]}})).contains("mail.arrived alone"));
+        assert!(bad(json!({"name": "x", "on": [], "run": {"command": [test_cmd()]}})).contains("at least one event"));
+        assert!(bad(json!({"name": "x", "on": ["mail.arrived", "mail.arrived"], "run": {"command": [test_cmd()]}})).contains("once"));
+        assert!(bad(json!({"name": "x", "on": ["mail.exploded"], "run": {"command": [test_cmd()]}})).contains("Hook 1"));
+        assert!(bad(json!({"name": "x", "on": ["mail.archived"], "when": {"split": "promos"}, "run": {"command": [test_cmd()]}})).contains("split"));
+        assert!(bad(json!({"name": "x", "on": ["mail.archived"], "when": {"search": "invoice"}, "run": {"command": [test_cmd()]}})).contains("mail.arrived alone"));
         assert!(bad(json!({"name": "x", "on": ["mail.archived"], "run": {"command": ["true"]}})).contains("full path"));
         assert!(bad(json!({"name": "x", "on": ["mail.archived"], "run": {"url": "https://example.com/hook"}})).contains("allow_urls"));
-        assert!(bad(json!({"name": "x", "on": ["mail.archived"], "run": {"command": ["/usr/bin/true"]}, "secret": 1})).contains("Hook 1"));
+        assert!(bad(json!({"name": "x", "on": ["mail.archived"], "run": {"command": [test_cmd()]}, "secret": 1})).contains("Hook 1"));
     }
 
     #[test]
@@ -1642,7 +1646,7 @@ mod tests {
 
     #[test]
     fn the_event_s_json_is_what_the_tools_say_it_is() {
-        let hook = hooks(json!({"hooks": [{"name": "h", "on": ["mail.labeled"], "run": {"command": ["/usr/bin/true"]}}]})).unwrap_or_default().remove(0);
+        let hook = hooks(json!({"hooks": [{"name": "h", "on": ["mail.labeled"], "run": {"command": [test_cmd()]}}]})).unwrap_or_default().remove(0);
         let mail = Mail { key: Key::new("acct-a", "c1"), message: String::new(), subject: "Weekly digest".into(), from: "Ada".into(), address: Some("ada@example.com".into()), preview: "First line".into(), unread: false, split: Some("feed".into()), arrived_ms: 0, to: Vec::new() };
         let mut labeled = firing(&hook, EventKind::Labeled, "mail.labeled:5:0".into(), &mail, 1_765_476_245_000);
         labeled.label_id = Some("Label_7".into());
@@ -1668,7 +1672,7 @@ mod tests {
 
     #[test]
     fn a_sample_is_plainly_a_sample() {
-        let hook = hooks(json!({"hooks": [{"name": "h", "on": ["mail.snoozed"], "when": {"account": "work", "split": "feed"}, "run": {"command": ["/usr/bin/true"]}}]})).unwrap_or_default().remove(0);
+        let hook = hooks(json!({"hooks": [{"name": "h", "on": ["mail.snoozed"], "when": {"account": "work", "split": "feed"}, "run": {"command": [test_cmd()]}}]})).unwrap_or_default().remove(0);
         let made = payload(&sample(&hook, EventKind::Snoozed, "test:1:0".into(), 1_765_476_245_000));
         assert_eq!(made["test"], json!(true));
         assert_eq!(made["event"], json!("mail.snoozed"));
@@ -1704,8 +1708,8 @@ mod tests {
     #[test]
     fn a_limited_agent_sees_only_its_own_hooks() {
         let read = hooks(json!({"hooks": [
-            {"name": "person's", "on": ["mail.archived"], "run": {"command": ["/usr/bin/true"]}},
-            {"name": "agent's", "on": ["mail.archived"], "run": {"command": ["/usr/bin/true"]}, "by": "opencode"}
+            {"name": "person's", "on": ["mail.archived"], "run": {"command": [test_cmd()]}},
+            {"name": "agent's", "on": ["mail.archived"], "run": {"command": [test_cmd()]}, "by": "opencode"}
         ]}))
         .unwrap_or_default();
         let open = Caller { client: "opencode".into(), row: "opencode".into(), name: "OpenCode".into(), scope: inbox_core::scope::Scope::default() };

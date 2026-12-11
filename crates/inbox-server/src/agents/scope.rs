@@ -92,7 +92,7 @@ fn policy(name: &str) -> Policy {
         // Nothing of the mail: the agents and their hooks, how the app looks, this Mac's setup read.
         "get_agent_scope" | "set_agent_scope" | "list_agents" | "list_hooks" | "hook_runs" | "upsert_hook" | "remove_hook" | "test_hook" | "set_hooks" | "list_actions" | "set_actions" | "list_views"
         | "list_themes" | "install_theme" | "opencode_status" | "get_system_settings" | "current_mailbox" | "open_mailbox" | "open_split" | "sign_in_status" | "set_open_at_login" | "request_default_mail_app"
-        | "reset_appearance" | "list_macs" | "get_mac_reach" | "get_remote_access" | "list_devices" | "list_nearby_servers" => Policy::Open,
+        | "reset_appearance" | "get_keybindings" | "set_keybindings" | "list_macs" | "get_mac_reach" | "get_remote_access" | "list_devices" | "list_nearby_servers" => Policy::Open,
         // A choice in Settings (get_*/set_*): no mail in any of them.
         _ => match catalog::commands().iter().find(|spec| spec.name == name).map(|spec| &spec.action) {
             Some(Action::Preference { .. }) => Policy::Open,
@@ -753,7 +753,7 @@ mod tests {
             "account_state", "list_identities", "sync_account", "update_conversations", "write_draft", "send_email", "send_draft", "send_later", "attach_bytes", "attach_file", "discard_draft", "read_draft",
             "remove_attachment", "undo", "undo_send", "reschedule_send", "cancel_scheduled_send", "send_status", "get_agent_scope", "set_agent_scope", "list_agents", "list_hooks", "hook_runs", "upsert_hook",
             "remove_hook", "test_hook", "set_hooks", "list_actions", "set_actions", "list_views", "list_themes", "install_theme", "opencode_status", "get_system_settings", "current_mailbox", "open_mailbox",
-            "open_split", "sign_in_status", "set_open_at_login", "request_default_mail_app", "reset_appearance", "list_macs", "get_mac_reach", "get_remote_access", "list_devices", "list_nearby_servers",
+            "open_split", "sign_in_status", "set_open_at_login", "request_default_mail_app", "reset_appearance", "get_keybindings", "set_keybindings", "list_macs", "get_mac_reach", "get_remote_access", "list_devices", "list_nearby_servers",
         ] {
             assert!(names.iter().any(|known| known == name), "{name} is placed but isn't a tool");
             assert_ne!(policy(name), Policy::Denied, "{name}");
