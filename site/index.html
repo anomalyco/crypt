@@ -196,6 +196,9 @@
           <li>Linux AppImage: <a href="https://anoma.ly/release/crypt/desktop/dev/linux-x64-appimage">x64</a> or <a href="https://anoma.ly/release/crypt/desktop/dev/linux-arm64-appimage">arm64</a></li>
           <li><a href="https://anoma.ly/release/crypt/desktop/dev/linux-install">Linux install script</a> · Run with <code>CRYPT_CHANNEL=dev bash install-crypt.sh</code>.</li>
         </ul>
+        <h3>Headless Linux server</h3>
+        <p>Use your HTTPS proxy’s hostname. Open the one-time sign-in link the installer prints.</p>
+        <pre><code>curl -fsSL %VITE_SITE_URL%/install | CRYPT_CHANNEL=dev sh -s -- --server --host mail.example.com</code></pre>
         <p class="small">The source is on <a href="https://github.com/anomalyco/crypt">GitHub</a>.</p>
       </section>
     </main>

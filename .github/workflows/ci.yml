@@ -66,9 +66,12 @@ jobs:
             --config 'profile.dev.package."*".opt-level=0' -- --profile "$profile" --fixture directory
           # Opening a previously used fixture creates lazy tables that a just-created profile
           # lacks. Do that with the old binary, before asking the new one to migrate its copy.
-          "$previous_target/debug/inboxctl" --profile "$profile" --fixture directory
+          # Cargo selects the previous checkout's sole CLI, whichever name it built.
+          CARGO_TARGET_DIR="$previous_target" cargo run --locked --manifest-path "$previous/Cargo.toml" -p inboxctl \
+            --config 'profile.dev.package."*".opt-level=0' -- --profile "$profile" --fixture directory
           cargo build --locked -p inboxctl --config 'profile.dev.package."*".opt-level=0'
-          PATH="/usr/bin:/bin:/usr/sbin:/sbin:$PATH" bash scripts/check-migration.sh "$profile" "$CARGO_TARGET_DIR/debug/inboxctl"
+          cli=$(bash .github/release/cli-name.sh)
+          PATH="/usr/bin:/bin:/usr/sbin:/sbin:$PATH" bash scripts/check-migration.sh "$profile" "$CARGO_TARGET_DIR/debug/$cli"
       - name: Two-server suite (also run its ignored scenarios when merged)
         if: runner.os == 'macOS'
         run: |

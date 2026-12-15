@@ -32,6 +32,7 @@ jobs:
       channel: ${{ steps.plan.outputs.channel }}
       feed: ${{ steps.plan.outputs.feed }}
       version: ${{ steps.plan.outputs.version }}
+      cli: ${{ steps.plan.outputs.cli }}
     steps:
       - uses: &checkout actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with: &source {ref: '${{ github.sha }}', persist-credentials: false}
@@ -101,6 +102,7 @@ jobs:
           - {os: macos-15-intel, arch: x64}
     runs-on: ${{ matrix.os }}
     env: &stamp
+      CRYPT_CLI: ${{ needs.plan.outputs.cli }}
       CRYPT_RELEASE_CHANNEL: ${{ needs.plan.outputs.feed }}
       CRYPT_RELEASE_VERSION: ${{ needs.plan.outputs.version }}
     outputs: &matrix-ids
@@ -214,7 +216,8 @@ jobs:
           cp target/dist/*.AppImage "$RUNNER_TEMP/dist/Crypt-linux-$ARCH.AppImage"
           cp target/dist/*.deb "$RUNNER_TEMP/dist/Crypt-linux-$ARCH.deb"
           dpkg-deb --extract "$RUNNER_TEMP/dist/Crypt-linux-$ARCH.deb" "$RUNNER_TEMP/deb"
-          for bin in inbox inboxctl; do cmp "target/release/$bin" "$RUNNER_TEMP/deb/usr/bin/$bin"; done
+          for bin in inbox "$CRYPT_CLI"; do cmp "target/release/$bin" "$RUNNER_TEMP/deb/usr/bin/$bin"; done
+          cmp "target/release/$CRYPT_CLI" "$RUNNER_TEMP/deb/usr/bin/inboxctl"
       - id: upload
         uses: *upload
         with:
@@ -241,12 +244,13 @@ jobs:
           name: unsigned-win-bin
           path: |
             target/release/inbox.exe
-            target/release/inboxctl.exe
+            target/release/${{ needs.plan.outputs.cli }}.exe
           if-no-files-found: error
 
   sign-win-bin:
     if: *dev
-    needs: build-win
+    needs: [plan, build-win]
+    env: *stamp
     runs-on: windows-2025
     environment: release
     permissions: *sign
@@ -260,7 +264,8 @@ jobs:
         shell: pwsh
         run: |
           $names = (Get-ChildItem -Force "$env:RUNNER_TEMP/sign" | Sort-Object Name).Name -join ','
-          if ($names -ne 'inbox.exe,inboxctl.exe') { throw 'Unexpected Windows signing inputs' }
+          $expected = (@('inbox.exe', "$env:CRYPT_CLI.exe") | Sort-Object) -join ','
+          if ($names -ne $expected) { throw 'Unexpected Windows signing inputs' }
       - &azure-login
         uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906
         with:
@@ -338,7 +343,8 @@ jobs:
 
   verify-win:
     if: *dev
-    needs: [sign-win-setup, package-win]
+    needs: [plan, sign-win-setup, package-win]
+    env: *stamp
     runs-on: windows-2025
     steps:
       - uses: *checkout
@@ -351,19 +357,39 @@ jobs:
         shell: pwsh
         run: |
           $setup = "$env:RUNNER_TEMP/setup/Crypt-windows-x64-setup.exe"
-          $install = "$env:RUNNER_TEMP/install"
+          $install = Join-Path $env:RUNNER_TEMP 'install'
           $zip = "$env:RUNNER_TEMP/zip"
           $reg = 'Software\CryptReleaseCheck'
           .github/release/verify-authenticode.ps1 -Folders "$env:RUNNER_TEMP/setup"
           Expand-Archive -LiteralPath "$env:RUNNER_TEMP/portable/Crypt-windows-x64.zip" -DestinationPath $zip
-          & $setup --install-dir $install --reg-root $reg --no-start-menu --no-start
+          & $setup --install-dir $install --reg-root $reg --no-start-menu --no-start | Out-Host
           if ($LASTEXITCODE -ne 0) { throw 'Installer failed' }
           .github/release/verify-authenticode.ps1 -Folders @($zip, $install)
-          foreach ($name in 'inbox.exe','inboxctl.exe','Inbox.ico','README.txt') {
+          $names = @('inbox.exe','inboxctl.exe','Inbox.ico','README.txt')
+          if ($env:CRYPT_CLI -eq 'crypt') {
+            if ((Get-FileHash "$zip/crypt.exe").Hash -ne (Get-FileHash "$zip/inboxctl.exe").Hash) { throw 'CLI alias differs' }
+            $names += 'crypt.exe'
+            # The installer writes its user PATH under the isolated registry root in this check.
+            $pathKey = "HKCU:\$reg\Environment"
+            $userPath = Get-ItemPropertyValue -LiteralPath $pathKey -Name Path
+            if (($userPath -split ';') -notcontains $install) { throw 'Setup did not register the CLI directory' }
+            $env:Path = "$userPath;$env:Path"
+            foreach ($name in 'crypt','inboxctl') {
+              $exe = (Get-Command "$name.exe" -CommandType Application).Source
+              if ((Split-Path $exe) -ne $install) { throw "Wrong CLI on PATH: $exe" }
+              $version = & $exe --version
+              if ($LASTEXITCODE -ne 0 -or $version -notlike 'Crypt *') { throw "$name --version failed" }
+            }
+          }
+          foreach ($name in $names) {
             if ((Get-FileHash "$zip/$name").Hash -ne (Get-FileHash "$install/$name").Hash) { throw "$name differs" }
           }
-          & $setup --uninstall --install-dir $install --reg-root $reg --no-start-menu
+          & $setup --uninstall --install-dir $install --reg-root $reg --no-start-menu | Out-Host
           if ($LASTEXITCODE -ne 0 -or (Test-Path "$install/inbox.exe")) { throw 'Uninstall failed' }
+          if ($env:CRYPT_CLI -eq 'crypt') {
+            $remaining = Get-ItemPropertyValue -LiteralPath $pathKey -Name Path -ErrorAction SilentlyContinue
+            if (($remaining -split ';') -contains $install) { throw 'Uninstall left the CLI directory on PATH' }
+          }
 
   publish:
     name: Verify signed feed (publish on dev or stable)

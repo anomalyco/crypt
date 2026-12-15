@@ -7,7 +7,28 @@ public_key='@CRYPT_UPDATE_PUBLIC_KEY@'
 channel=${CRYPT_CHANNEL:-stable}
 case $channel in stable|dev) ;; *) exit 2;; esac
 case $(uname -sm) in 'Linux x86_64') arch=x64;; 'Linux aarch64') arch=arm64;; *) echo 'Unsupported platform' >&2; exit 1;; esac
-command -v unsquashfs >/dev/null || { echo 'Install squashfs-tools first.' >&2; exit 1; }
+# server-download-v1: the /crypt/install entry point asks for a verified server payload.
+# This branch only fills its caller's private staging directory, never installs an AppImage.
+if [[ ${1:-} == --server-download ]]; then
+  [[ $# == 2 && -d $2 ]] || exit 2
+  cd -- "$2"
+  base="https://anoma.ly/release/crypt/desktop/$channel"
+  get() { curl -fsSL --proto '=https' --proto-redir '=https' --max-filesize "$2" --max-time 300 "$base/$1" -o "$3"; }
+  get update-json 65536 update.json
+  get update-sig 64 update.sig
+  printf '%b' "$(sed 's/../\\x&/g' <<< "302a300506032b6570032100$public_key")" > update.der
+  openssl pkeyutl -verify -pubin -keyform DER -inkey update.der -rawin -in update.json -sigfile update.sig >/dev/null
+  # publish.sh signs this jq-formatted digest map. Match its exact fields, fail closed on a format change.
+  field() { sed -nE 's/^ *"'"$1"'": "([^"]+)",?$/\1/p' update.json; }
+  [[ $(field app) == crypt && $(field artifact) == desktop && $(field channel) == "$channel" ]]
+  build=$(sed -nE 's/^ *"build": ([1-9][0-9]{0,15}),$/\1/p' update.json)
+  hash=$(field "linux-$arch-deb")
+  [[ "$build" =~ ^[1-9][0-9]{0,15}$ && "$hash" =~ ^[0-9a-f]{64}$ ]]
+  printf '%s\n' "$build" > build
+  get "linux-$arch-deb" 1073741824 server.deb
+  printf '%s  server.deb\n' "$hash" | sha256sum -c --status
+  exit
+fi
 origin=https://anoma.ly
 target="linux-$arch-appimage"
 root="${XDG_DATA_HOME:-$HOME/.local/share}/crypt"
@@ -17,10 +38,29 @@ root=$(cd "$root" && pwd -P)
 # Serialize the build comparison and replacement with other installers and GUI updates.
 exec 9<"$root"
 flock -x 9
-bin="$HOME/.local/bin/inbox"
-if [[ ( -e "$bin" || -L "$bin" ) && "$(readlink "$bin" || true)" != "$root/Inbox.AppImage" ]]; then
-  echo "An existing $bin belongs to another install." >&2; exit 1
-fi
+bindir="$HOME/.local/bin"
+# Link crypt and inboxctl only when the image ships usr/bin/crypt: those images send both
+# names to the CLI. Earlier images, including Crypt-branded ones, start the GUI for any name.
+prepare_links() {
+  local name bin probe
+  probe=$(mktemp -d "$work/probe.XXXXXXXX")
+  (cd "$probe" && "$1" --appimage-extract > /dev/null) || { echo 'Cannot inspect the signed AppImage.' >&2; exit 1; }
+  names=(inbox)
+  if [[ -e "$probe/squashfs-root/usr/bin/crypt" || -L "$probe/squashfs-root/usr/bin/crypt" ]]; then names+=(crypt inboxctl); fi
+  rm -rf -- "$probe"
+  for name in "${names[@]}"; do
+    bin="$bindir/$name"
+    if [[ ( -e "$bin" || -L "$bin" ) && "$(readlink "$bin" || true)" != "$root/Inbox.AppImage" ]]; then
+      echo "An existing $bin belongs to another install." >&2; exit 1
+    fi
+  done
+}
+link_programs() {
+  mkdir -p "$bindir"
+  for name in "${names[@]}"; do
+    ln -s "$root/Inbox.AppImage" "$bindir/$name" 2>/dev/null || [[ "$(readlink "$bindir/$name")" == "$root/Inbox.AppImage" ]]
+  done
+}
 work=$(mktemp -d "$root/.install.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 if [[ -e "$root/Inbox.AppImage" && ! -f "$root/install.json" ]]; then echo "Existing unowned install at $root" >&2; exit 1; fi
@@ -51,20 +91,23 @@ if [[ -e "$root/Inbox.AppImage" || -L "$root/Inbox.AppImage" ]]; then
   # A fresh extraction queries the installed binary, even if its cached extraction is stale.
   version=$("$image" --appimage-extract-and-run --version)
   first_line=${version%%$'\n'*}
-  if [[ ! "$first_line" =~ ^Inbox[[:space:]][^[:space:]]+[[:space:]]\(([1-9][0-9]{0,15})\) ]]; then
-    echo 'Cannot establish the installed Inbox build number; keeping it.' >&2; exit 1
+  if [[ ! "$first_line" =~ ^(Inbox|Crypt)[[:space:]][^[:space:]]+[[:space:]]\(([1-9][0-9]{0,15})\) ]]; then
+    echo 'Cannot establish the installed Crypt build number; keeping it.' >&2; exit 1
   fi
-  current=${BASH_REMATCH[1]}
+  current=${BASH_REMATCH[2]}
   if (( build <= current )); then
+    prepare_links "$image"
+    link_programs
     echo "Keeping installed build $current; signed $channel build $build is not newer."
     exit 0
   fi
 fi
 file "$target" "$work/Inbox.AppImage" 1073741824
 chmod 755 "$work/Inbox.AppImage"
+# Check the new image's links before replacing the installed image.
+prepare_links "$work/Inbox.AppImage"
 jq -n --arg c "$channel" --arg r "$root" '{app:"crypt",artifact:"desktop",channel:$c,method:"direct",root:$r}' > "$work/install.json"
 mv -fT "$work/install.json" "$root/install.json"
 mv -fT "$work/Inbox.AppImage" "$root/Inbox.AppImage"
-mkdir -p "$HOME/.local/bin"
-ln -s "$root/Inbox.AppImage" "$HOME/.local/bin/inbox" 2>/dev/null || [[ "$(readlink "$HOME/.local/bin/inbox")" == "$root/Inbox.AppImage" ]]
+link_programs
 printf 'Installed %s\n' "$root/Inbox.AppImage"
