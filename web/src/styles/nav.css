@@ -1,0 +1,91 @@
+.nav-scroll {
+  flex: 1;
+  overflow-y: auto;
+  padding: 0.625rem var(--inset) 1rem;
+  scrollbar-gutter: stable;
+}
+
+.nav-group + .nav-group {
+  margin-top: 0.75rem;
+}
+
+.nav-item,
+.nav-account {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  width: 100%;
+  height: var(--row-1);
+  padding: 0 0.625rem;
+  border: 0;
+  border-radius: var(--r-row);
+  background: transparent;
+  color: var(--text);
+  font-size: var(--fs-sender);
+  line-height: var(--lh-row);
+  font-weight: 500;
+  text-align: start;
+}
+
+.nav-item .icon {
+  color: var(--text-secondary);
+}
+
+.nav-item.is-nested {
+  padding-inline-start: 1.875rem;
+}
+
+.nav-account {
+  color: var(--text-secondary);
+  font-size: var(--fs-section);
+  font-weight: 600;
+  padding-inline-start: 0.25rem;
+}
+
+.nav-chevron {
+  display: flex;
+  color: var(--text-tertiary);
+  transition: rotate var(--dur-chevron) ease-out;
+}
+
+.nav-chevron.is-open {
+  rotate: 90deg;
+}
+
+.nav-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.nav-count {
+  font-size: var(--fs-meta);
+  font-weight: 600;
+  color: var(--text-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+
+.nav-item.is-current {
+  background: var(--selection);
+  box-shadow: inset 0 0 0 1px var(--selection-outline);
+}
+
+.pane-nav:focus-within .nav-item.is-current {
+  background: var(--accent);
+  color: var(--on-accent);
+  box-shadow: none;
+}
+
+.pane-nav:focus-within .nav-item.is-current .icon,
+.pane-nav:focus-within .nav-item.is-current .nav-count {
+  color: var(--on-accent-secondary);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .nav-item:not(.is-current):hover,
+  .nav-account:hover {
+    background: var(--surface-alt);
+  }
+}

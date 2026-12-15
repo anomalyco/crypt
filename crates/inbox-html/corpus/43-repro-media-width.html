@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html><head><style>
+.wrap { width: 520px; margin: 0 auto; background: #ffffff; }
+.col { display: inline-block; width: 244px; vertical-align: top; }
+.btn { display: inline-block; padding: 10px 20px; background: #1d4ed8; color: #ffffff; text-decoration: none; border-radius: 4px; }
+/* Phone rules: a desktop pane wider than 640 px must not see them. */
+@media only screen and (max-width: 640px) {
+  .wrap { width: 100% !important; }
+  .col { display: block !important; width: 100% !important; box-sizing: border-box !important; padding: 0 16px !important; }
+  .btn { display: block !important; text-align: center; }
+  h1 { font-size: 20px !important; }
+}
+</style></head>
+<body style="margin:0;background:#f1f5f9">
+<div class="wrap" style="padding:24px 0;font-family:Helvetica,Arial,sans-serif;color:#1f2937">
+<h1 style="font-size:28px;margin:0 16px 12px">Spring workshop schedule</h1>
+<div class="col" style="padding:0 0 0 16px"><h3>Saturday</h3><p>Pottery from 10:00, with a lunch break at 12:30. Clay and aprons are provided.</p></div><div class="col" style="padding:0 16px 0 0"><h3>Sunday</h3><p>Woodworking from 9:00. Bring closed shoes; the lathe room is cold before noon.</p></div>
+<p style="margin:16px"><a class="btn" href="https://workshop.example/schedule">Book a place</a></p>
+</div>
+</body></html>

@@ -1,0 +1,7 @@
+:root { color-scheme: light dark; background: #fbfbfa; color: #1b1c1d; }
+@media (prefers-color-scheme: dark) { :root { background: #111112; color: #ececec; } }
+html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; overscroll-behavior: none; touch-action: none; }
+#status, .say { box-sizing: border-box; max-width: 440px; margin: 0; padding: calc(24px + env(safe-area-inset-top)) 24px 24px; font: 15px/1.5 system-ui, sans-serif; }
+#status:empty { display: none; }
+#status.loading { position: fixed; inset: 0; max-width: none; padding: 0; display: grid; place-content: center; font-size: 13px; opacity: .55; }
+#status a { color: inherit; }

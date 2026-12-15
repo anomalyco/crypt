@@ -1,0 +1,38 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<style>
+:root { --brand:#0f172a; --accent:#6366f1; --border:#e2e8f0; --muted:#64748b; }
+body { margin:0; padding:24px; background:#f8fafc; font-family:-apple-system,BlinkMacSystemFont,'Inter',sans-serif; color:var(--brand); }
+.wrap { max-width:580px; margin:0 auto; background:#fff; border:1px solid var(--border); border-radius:14px; box-shadow:0 4px 16px rgba(15,23,42,0.06); overflow:hidden; }
+.hdr { display:flex; justify-content:space-between; align-items:center; padding:18px 24px; border-bottom:1px solid var(--border); }
+.grid { display:flex; gap:12px; padding:0 24px 20px; }
+.tile { flex:1; padding:14px; border:1px solid var(--border); border-radius:10px; background:#f8fafc; }
+.pill { display:inline-block; padding:2px 8px; border-radius:999px; background:#eef2ff; color:var(--accent); font-size:11px; font-weight:600; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hdr">
+    <strong style="font-size:15px;">Changelog · Nov 2026</strong>
+    <span class="pill">v2.14</span>
+  </div>
+  <div style="padding:20px 24px 16px;">
+    <h2 style="margin:0 0 8px;font-size:20px;">Instant Search &amp; Native Shortcuts</h2>
+    <p style="margin:0;font-size:14px;line-height:1.6;color:var(--muted);">We rebuilt our query index with prefix FTS5 and added keyboard-first triage across all platforms.</p>
+  </div>
+  <div class="grid">
+    <div class="tile"><strong style="font-size:13px;">4.2× Faster Search</strong><p style="margin:6px 0 0;font-size:12px;color:var(--muted);">Median query under 6 ms on 50k messages.</p></div>
+    <div class="tile"><strong style="font-size:13px;">Offline Undo</strong><p style="margin:6px 0 0;font-size:12px;color:var(--muted);">24-hour inverse receipts with conflict detection.</p></div>
+  </div>
+  <div style="padding:0 24px 20px;">
+    <details open style="border:1px solid var(--border);border-radius:8px;padding:10px 14px;font-size:13px;">
+      <summary style="font-weight:600;cursor:pointer;">Full release notes (3 fixes)</summary>
+      <ul style="margin:8px 0 0;padding-left:18px;color:var(--muted);line-height:1.6;">
+        <li>Fixed Gmail history 404 recovery loop</li>
+        <li>Improved RTL paragraph alignment</li>
+        <li>Reduced idle RSS by 18%</li>
+      </ul>
+    </details>
+  </div>
+</div>
+</body></html>

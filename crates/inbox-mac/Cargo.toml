@@ -1,0 +1,24 @@
+[package]
+name = "inbox-mac"
+version = "0.1.0"
+description = "The few AppKit calls the desktop app makes that Rune doesn't offer: the About panel, the Window menu, bringing a running copy forward."
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# The objc2 Rune and rune-mac use (Cargo.lock already has it).
+objc2 = "0.5.2"
+# Completion handlers and notification observers (the version rune-notify uses).
+block2 = "0.5"
+
+# The app forbids unsafe code; this crate is where the Objective-C calls it needs live, each with
+# its reason. Everything else follows the workspace.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[lints.clippy]
+dbg_macro = "deny"
+expect_used = "warn"
+unwrap_used = "warn"

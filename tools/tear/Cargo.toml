@@ -1,0 +1,22 @@
+[package]
+name = "inbox-tear"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "tear models of Inbox: random action sequences driven through the real service and the real headless app, checked step by step."
+
+# Standalone, like tear's own examples: not part of the app's workspace or its lint gate.
+[workspace]
+
+[[bin]]
+name = "inbox-tear"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+tear-mbt-core = { git = "https://github.com/anomalyco/tear", rev = "ad341aaa96456ed958a7234baba8649dc5279839" }
+tear-pbt = { git = "https://github.com/anomalyco/tear", rev = "ad341aaa96456ed958a7234baba8649dc5279839" }
+tear-run = { git = "https://github.com/anomalyco/tear", rev = "ad341aaa96456ed958a7234baba8649dc5279839" }

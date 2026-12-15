@@ -1,0 +1,30 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<style>
+@media only screen and (max-width: 950px) {
+  .wd400 { width: 400px !important; }
+  .stack { display: block !important; margin: 0 auto !important; width: 100% !important; }
+  .hide { display: none !important; }
+  .full { width: 100% !important; }
+}
+</style></head>
+<body style="margin:0;background:#fafafa;font-family:Arial,sans-serif">
+<!-- Invented reduction: two columns of cards that a phone layout stacks (cells turned into
+     blocks), with a spacer cell between them that it hides. The hidden spacer ended the run of
+     stacked cells, so the columns stayed side by side and the right one ran past a 480 point
+     pane. -->
+<table width="700" class="wd400" align="center" cellpadding="0" cellspacing="0"><tr>
+<td align="left" valign="top" class="stack">
+  <table width="340" class="full" cellpadding="0" cellspacing="0">
+    <tr><td style="padding:0 0 8px"><table width="100%" cellpadding="0" cellspacing="0" style="border:1px solid #dadce0;border-radius:12px"><tr><td style="padding:12px;font-size:16px;color:#3c4043"><b>Delivery</b><br>Time <span style="background:#fce8e6;color:#c5221f">Incomplete</span></td></tr></table></td></tr>
+    <tr><td style="padding:0 0 8px"><table width="100%" cellpadding="0" cellspacing="0" style="border:1px solid #dadce0;border-radius:12px"><tr><td style="padding:12px;font-size:16px;color:#3c4043"><b>Returns</b><br>Window <span style="background:#e6f4ea;color:#137333">Good</span></td></tr></table></td></tr>
+  </table>
+</td>
+<td class="hide" width="20" style="font-size:0">&nbsp;</td>
+<td align="right" valign="top" class="stack">
+  <table width="340" class="full" cellpadding="0" cellspacing="0">
+    <tr><td style="padding:0 0 8px"><table width="100%" cellpadding="0" cellspacing="0" style="border:1px solid #dadce0;border-radius:12px"><tr><td style="padding:12px;font-size:16px;color:#3c4043"><b>Browsing</b><br>Photos <span style="background:#fce8e6;color:#c5221f">Incomplete</span></td></tr></table></td></tr>
+  </table>
+</td>
+</tr></table>
+</body></html>

@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>Crypt privacy policy</title>
+    <meta name="description" content="What Crypt reads from your Gmail and other mail accounts, where it keeps it on your own computer, when anything leaves it, and how to delete it." />
+    <meta name="color-scheme" content="dark" />
+    <meta name="theme-color" content="#000000" />
+    <style>html{background:#000;color:#fff;color-scheme:dark}</style>
+    <link rel="canonical" href="%VITE_SITE_URL%/privacy/" />
+    <link rel="icon" href="/favicon-32.png" sizes="32x32" type="image/png" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="manifest" href="/site.webmanifest" />
+    <link rel="describedby" href="%VITE_SITE_URL%/llms.txt" type="text/plain" />
+    <link rel="stylesheet" href="/src/styles.css" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Crypt" />
+    <meta property="og:locale" content="en_US" />
+    <meta property="og:url" content="%VITE_SITE_URL%/privacy/" />
+    <meta property="og:title" content="Crypt privacy policy" />
+    <meta property="og:description" content="What Crypt reads from your Gmail and other mail accounts, where it keeps it on your own computer, when anything leaves it, and how to delete it." />
+    <meta property="og:image" content="%VITE_SITE_URL%/og-privacy.png" />
+    <meta property="og:image:type" content="image/png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="Privacy policy, and the line “Your mail stays on your machines.”, on black." />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:site" content="@anomalyco" />
+    <meta name="twitter:title" content="Crypt privacy policy" />
+    <meta name="twitter:description" content="What Crypt reads from your Gmail and other mail accounts, where it keeps it on your own computer, when anything leaves it, and how to delete it." />
+    <meta name="twitter:image" content="%VITE_SITE_URL%/og-privacy.png" />
+    <meta name="twitter:image:alt" content="Privacy policy, and the line “Your mail stays on your machines.”, on black." />
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "WebPage",
+        "name": "Crypt privacy policy",
+        "url": "%VITE_SITE_URL%/privacy/",
+        "description": "What Crypt reads from your Gmail and other mail accounts, where it keeps it on your own computer, when anything leaves it, and how to delete it.",
+        "isPartOf": { "@type": "WebSite", "name": "Crypt", "url": "%VITE_SITE_URL%/" },
+        "publisher": { "@type": "Organization", "name": "Anomaly", "url": "https://anoma.ly" }
+      }
+    </script>
+  </head>
+  <body>
+    <a class="skip" href="#main">Skip to content</a>
+    <header class="top">
+      <a class="brand" href="../" aria-label="Crypt home"><img src="/icon-192.png" width="28" height="28" alt="" />Crypt</a>
+      <nav aria-label="Site">
+        <a class="optional" href="../#gmail">Gmail access</a>
+        <a href="../#download">Download</a>
+        <a href="../privacy/" aria-current="page">Privacy</a>
+        <a href="../terms/">Terms</a>
+      </nav>
+    </header>
+
+    <main id="main" class="doc">
+      <p class="label">Crypt</p>
+      <h1>Privacy policy</h1>
+      <p class="meta">Effective 30 November 2026 · Last updated 30 November 2026</p>
+
+      <h2 id="summary">Overview</h2>
+      <ul>
+        <li>Crypt runs locally on your Mac or PC. Your mail and sign-ins stay on your own computers and the devices you connect to them.</li>
+        <li>There is no Crypt account. Anomaly never receives your mail passwords or Google sign-in.</li>
+        <li>Anomaly does not sell your data, use it for advertising, or use it to train AI models. Remove an account in Crypt to delete its mail locally, and revoke access in your Google Account at any time.</li>
+      </ul>
+
+      <h2 id="who">Who we are</h2>
+      <p>
+        Crypt is made by Anomaly Innovations, Inc. (“Anomaly”, “we”). This policy covers the Crypt desktop app, its background server,
+        its browser and phone interfaces, and this website. Contact us at <a href="mailto:crypt@nightmail.dev">crypt@nightmail.dev</a>.
+      </p>
+
+      <h2 id="google">Data Crypt handles and Gmail access</h2>
+      <p>
+        Crypt handles the messages, threads, labels, drafts, attachments, account addresses and settings for the accounts you add. When you
+        add a Gmail account, you sign in on Google’s page in your browser (Crypt never sees your Google password) and Google asks for one
+        permission:
+      </p>
+      <table>
+        <thead>
+          <tr><th>Permission</th><th>Why Crypt asks for it</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>gmail.modify</code><br />“Read, compose, and send emails from your Gmail account”</td>
+            <td>
+              Downloads your messages, threads, labels and attachments so you can read and search them; archives, stars, labels, marks
+              read or unread and moves mail to and from Gmail’s Trash; syncs drafts and sends mail you write from your address or send-as
+              aliases; and stays in sync with changes made elsewhere. It cannot permanently delete mail.
+            </td>
+          </tr>
+        </tbody>
+      </table>
+      <p>
+        Crypt asks for no other Google permissions—not your contacts, calendar, files or profile. Other mail accounts (IMAP and Outlook)
+        use the sign-in or password you provide for that provider in the same way.
+      </p>
+
+      <h2 id="where">Where your data is stored</h2>
+      <ul>
+        <li>
+          <strong>Your computer.</strong> Mail, fetched attachments, drafts and settings are stored locally in Crypt’s data folder on the
+          computer running Crypt’s server.
+        </li>
+        <li>
+          <strong>Your credential store.</strong> Google OAuth tokens and mail passwords are stored in your system credential store
+          (macOS Keychain, Windows Credential Manager or Linux Secret Service).
+        </li>
+        <li>
+          <strong>Your other devices.</strong> Additional computers you join hold copies of the accounts they share. Connected browsers
+          and phones view mail from your server rather than storing your mailbox locally.
+        </li>
+      </ul>
+
+      <h2 id="leaves">When data leaves your computer</h2>
+      <p>
+        Crypt connects directly to Gmail (via the Gmail API) or your mail provider to sync mail and send messages to your recipients.
+        Your devices reach your server over your local network or tailnet after you pair them or enter your server password. If you
+        enable optional <strong>Remote access</strong> (off by default), traffic routes through OpenTunnel, an Anomaly relay; encryption
+        terminates on your computer so the relay cannot read your mail, though it sees connection metadata (route, IP addresses, times
+        and traffic volume).
+      </p>
+      <p>If you turn on the optional AI assistant in Settings, the mail it works on goes to the service you connect.</p>
+      <ul>
+        <li><strong>Custom agents, hooks and actions.</strong> Those you set up receive the data you direct to them.</li>
+        <li>
+          <strong>List unsubscribes.</strong> Unsubscribing sends a request from your computer, an email, or a page visit to the list
+          sender’s address.
+        </li>
+        <li>
+          <strong>Remote images.</strong> Images load automatically when you open a message, except in spam or mail flagged as suspicious.
+          Tracking pixels and images from known trackers stay blocked. Turn off automatic loading in Settings to choose by message or sender.
+          Your device (or Crypt’s server for browser and phone views) fetches images from the sender’s server over HTTPS, without cookies or a referrer.
+        </li>
+        <li>
+          <strong>Mail server lookup.</strong> When adding an unknown IMAP domain, Crypt may check that domain’s autoconfig server (which
+          may receive the email address) and Thunderbird’s public settings service (domain only).
+        </li>
+      </ul>
+
+      <h2 id="anomaly">What Anomaly receives</h2>
+      <p>From Crypt itself, Anomaly receives only:</p>
+      <ul>
+        <li><strong>Update checks and downloads:</strong> routine update checks from the desktop app and download requests, logged by our hosting provider with IP address, time, requested path and app version.</li>
+        <li><strong>Remote access (optional):</strong> OpenTunnel connection metadata described above if you enable Remote access.</li>
+        <li><strong>Support:</strong> whatever you choose to send us when you contact us.</li>
+      </ul>
+      <p>
+        Crypt includes no analytics or tracking, and crash reports remain on your computer unless you send one to us.
+      </p>
+
+      <h2 id="limited-use">Google user data and Limited Use</h2>
+      <div class="notice">
+        <p>
+          Crypt’s use and transfer to any other app of information received from Google APIs will adhere to the
+          <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>,
+          including the Limited Use requirements.
+        </p>
+        <p>
+          The use of raw or derived user data received from Google Workspace scopes will adhere to the
+          <a href="https://developers.google.com/workspace/workspace-api-user-data-developer-policy">Google User Data Policy</a>,
+          including the Limited Use requirements.
+        </p>
+      </div>
+      <ul>
+        <li>Google user data is used only to provide Crypt’s user-facing mail features.</li>
+        <li>It is transferred only to provide those features with your consent (as described above), for security, to comply with law, or with your explicit prior consent in a merger, acquisition or asset sale.</li>
+        <li>Crypt and Anomaly do not sell Google user data, use it for advertising or credit/lending decisions, or use it to train or improve AI or machine-learning models (other than a model personal to you).</li>
+        <li>Nobody at Anomaly reads your mail unless you explicitly share specific data with us for support, or as required for security or law.</li>
+      </ul>
+
+      <h2 id="delete">Keeping and deleting your data</h2>
+      <p>Crypt keeps an account’s mail locally until you remove it:</p>
+      <ol>
+        <li><strong>Remove the account in Crypt</strong> to delete its mailbox and sign-in from your computer.</li>
+        <li>
+          <strong>Revoke Crypt’s access at Google</strong> under
+          <a href="https://myaccount.google.com/connections">Third-party apps &amp; services</a> (removing the account in Crypt does not
+          revoke access at Google).
+        </li>
+        <li><strong>Uninstall Crypt and delete its data folder</strong> to remove all remaining local files on each computer where you used it.</li>
+      </ol>
+      <p>
+        Data sent to any external service or tool you configured is managed there. To delete anything Anomaly holds (such as support
+        messages), email <a href="mailto:crypt@nightmail.dev">crypt@nightmail.dev</a>.
+      </p>
+
+      <h2 id="security">Security</h2>
+      <p>
+        Google sign-in uses your browser with PKCE so Crypt never sees your password, Gmail traffic uses HTTPS, and credentials are stored
+        in your system credential store. Connected devices must pair with a link from Crypt or authenticate with your server password.
+      </p>
+
+      <h2 id="children">Children</h2>
+      <p>Crypt is not intended for children under 13, and we do not knowingly collect data from them.</p>
+
+      <h2 id="rights">Your rights</h2>
+      <p>
+        Because your mail stays on your own computer, you control and can delete it directly. For anything Anomaly holds, email
+        <a href="mailto:crypt@nightmail.dev">crypt@nightmail.dev</a> to request access, correction or deletion.
+      </p>
+
+      <h2 id="changes">Changes</h2>
+      <p>
+        If we change how Crypt handles your data, we will update this page and its date, and notify you in the app before using your data
+        in any new way.
+      </p>
+
+      <h2 id="contact">Contact</h2>
+      <p>
+        Anomaly Innovations, Inc. · 2443 Fillmore St #380-6343, San Francisco, CA 94115, United States · <a href="mailto:crypt@nightmail.dev">crypt@nightmail.dev</a>
+      </p>
+    </main>
+
+    <footer class="foot">
+      <span>© 2026 Anomaly Innovations, Inc.</span>
+      <nav aria-label="Footer">
+        <a href="../privacy/">Privacy</a>
+        <a href="../terms/">Terms</a>
+        <a href="https://github.com/anomalyco/crypt">Source</a>
+        <a href="mailto:crypt@nightmail.dev">crypt@nightmail.dev</a>
+        <a href="https://anoma.ly">Anomaly</a>
+      </nav>
+    </footer>
+  </body>
+</html>

@@ -1,0 +1,73 @@
+BEGIN:VCALENDAR
+METHOD:REQUEST
+PRODID:Microsoft Exchange Server 2010
+VERSION:2.0
+BEGIN:VTIMEZONE
+TZID:Pacific Standard Time
+BEGIN:STANDARD
+DTSTART:16010101T020000
+TZOFFSETFROM:-0700
+TZOFFSETTO:-0800
+RRULE:FREQ=YEARLY;INTERVAL=1;BYDAY=1SU;BYMONTH=11
+END:STANDARD
+BEGIN:DAYLIGHT
+DTSTART:16010101T020000
+TZOFFSETFROM:-0800
+TZOFFSETTO:-0700
+RRULE:FREQ=YEARLY;INTERVAL=1;BYDAY=2SU;BYMONTH=3
+END:DAYLIGHT
+END:VTIMEZONE
+BEGIN:VEVENT
+ORGANIZER;CN="Doe, Jane":mailto:jane.doe@contoso.com
+ATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE;CN="Lee, Sam"
+ :mailto:sam@example.org
+ATTENDEE;ROLE=OPT-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE;CN="Patel, Pr
+ iya (Finance)":MAILTO:priya.patel@contoso.com
+DESCRIPTION;LANGUAGE=en-US:Hi all\,\n\nLet's go over the Q3 plan before the
+  offsite.\n\n_____________________________________________________________
+ ___________________\nMicrosoft Teams meeting\nJoin on your computer\, mobi
+ le app or room device\nClick here to join the meeting<https://teams.micros
+ oft.com/l/meetup-join/19%3ameeting_NjA2ZTk1YjQtZDA4%40thread.v2/0?context=
+ %7b%22Tid%22%3a%22c0ffee00-1234%22%2c%22Oid%22%3a%22beef%22%7d>\nMeeting I
+ D: 123 456 789 012\nPasscode: aB3cD4\n____________________________________
+ ____________________________________________\n
+UID:040000008200E00074C5B7101A82E00800000000A0F3E1C2B4D9DC01000000000000000
+ 010000000F1B2C3D4E5F6A7B8C9D0E1F2A3B4C5D6
+SUMMARY;LANGUAGE=en-US:Q3 planning
+DTSTART;TZID=Pacific Standard Time:20260616T103000
+DTEND;TZID="Pacific Standard Time":20260616T113000
+CLASS:PUBLIC
+PRIORITY:5
+DTSTAMP:20260601T160210Z
+TRANSP:OPAQUE
+STATUS:CONFIRMED
+SEQUENCE:0
+LOCATION;LANGUAGE=en-US:Microsoft Teams Meeting
+X-MICROSOFT-CDO-APPT-SEQUENCE:0
+X-MICROSOFT-CDO-OWNERAPPTID:2120457345
+X-MICROSOFT-CDO-BUSYSTATUS:TENTATIVE
+X-MICROSOFT-CDO-INTENDEDSTATUS:BUSY
+X-MICROSOFT-CDO-IMPORTANCE:1
+X-MICROSOFT-CDO-INSTTYPE:0
+X-MICROSOFT-DONOTFORWARDMEETING:FALSE
+X-MICROSOFT-DISALLOW-COUNTER:FALSE
+X-MICROSOFT-CDO-ALLDAYEVENT:FALSE
+X-MICROSOFT-SKYPETEAMSMEETINGURL:https://teams.microsoft.com/l/meetup-join/
+ 19%3ameeting_NjA2ZTk1YjQtZDA4%40thread.v2/0?context=%7b%22Tid%22%3a%22c0ff
+ ee00-1234%22%2c%22Oid%22%3a%22beef%22%7d
+X-MICROSOFT-SCHEDULINGSERVICEUPDATEURL:https://api.scheduler.teams.microsof
+ t.com/teams/c0ffee00-1234/beef/19_meeting_NjA2ZTk1YjQtZDA4@thread.v2/0
+X-MICROSOFT-LOCATIONS:[ { "DisplayName" : "Microsoft Teams Meeting"\, "Loca
+ tionAnnotation" : ""\, "LocationUri" : ""\, "LocationStreet" : ""\, "Locat
+ ionCity" : ""\, "LocationState" : ""\, "LocationCountry" : ""\, "LocationP
+ ostalCode" : ""\, "LocationFullAddress" : "" } ]
+X-ALT-DESC;FMTTYPE=text/html:<html><head><meta name="Generator" content="Mi
+ crosoft Exchange Server"></head><body><p>Hi all\,</p><p>Let's go over the 
+ Q3 plan before the offsite.</p></body></html>
+BEGIN:VALARM
+DESCRIPTION:REMINDER
+TRIGGER;RELATED=START:-PT15M
+ACTION:DISPLAY
+END:VALARM
+END:VEVENT
+END:VCALENDAR

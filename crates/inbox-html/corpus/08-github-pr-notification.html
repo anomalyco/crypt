@@ -1,0 +1,22 @@
+<!doctype html>
+<html><head><meta charset="utf-8"></head>
+<body style="margin:0;padding:16px;background:#ffffff;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;font-size:14px;line-height:1.5;color:#1f2328;">
+<div style="max-width:600px;margin:0 auto;">
+  <p style="color:#656d76;font-size:12px;margin:0 0 12px;">Reply to this email directly or view it on GitHub.</p>
+  <table cellpadding="0" cellspacing="0" style="margin-bottom:12px;">
+    <tr>
+      <td valign="middle" style="padding-right:8px;"><img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACQAAAAkCAYAAADhAJiYAAAAf0lEQVR42u3YwQ2AMAwDwMzHBuzS3YP4IVQgRSQ2lR9+96Q8Gsfc3Zhi04KWtjoMtD8eTSpoBPIWlg4ZhZViIqhyzBMKgrlDwTBXKH5QJaaH4gYhMGeUQAJ9BkJijiiNTKC5QfpcIyAtaL/cqSlbB2Uvo2yulN2e9vpBex/KzAa6RGtCF7m7QwAAAABJRU5ErkJggg==" width="24" height="24" alt="@mchen" style="border-radius:12px;"></td>
+      <td valign="middle"><strong>@mchen</strong> commented on <code>crates/inbox-engine/src/read.rs</code> in <a href="https://example.test/pr/418" style="color:#0969da;">anomalyco/inbox#418</a></td>
+    </tr>
+  </table>
+  <pre style="margin:0 0 14px;padding:10px 12px;background:#f6f8fa;border:1px solid #d0d7de;border-radius:6px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;overflow-x:auto;line-height:1.45;">@@ -102,7 +102,8 @@ pub(super) fn reader(
+-    let (title, total, headers) = store.message_page(&amp;key.account, &amp;key.id, after, 16)?;
+<span style="background:#ffebe9;color:#82071e;display:block;">-    let next = if headers.len() == 16 { headers.last().map(|h| h.id.clone()) } else { None };</span><span style="background:#dafbe1;color:#116329;display:block;">+    let (title, total, mut headers) = store.message_page(&amp;key.account, &amp;key.id, after, 17)?;
++    let next = (headers.len() &gt; 16).then(|| { headers.truncate(16); headers.last().unwrap().id.clone() });</span></pre>
+  <blockquote style="margin:0 0 14px;padding:4px 12px;border-left:3px solid #d0d7de;color:#57606a;">
+    Fetching <code>limit + 1</code> avoids a phantom trailing page when the conversation has an exact multiple of 16 messages.
+  </blockquote>
+  <p style="margin:0 0 16px;">Good catch — also avoids an extra round-trip on the WAL reader thread when opening a 16-message thread. LGTM once CI is green.</p>
+  <p style="font-size:12px;color:#656d76;border-top:1px solid #d8dee4;padding-top:12px;">—<br><a href="https://example.test/pr/418#discussion_r91" style="color:#0969da;">View it on GitHub</a> · <a href="https://example.test/mute" style="color:#656d76;">Unsubscribe</a></p>
+</div>
+</body></html>

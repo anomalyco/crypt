@@ -1,0 +1,144 @@
+/* One grid whose three panes are permanent siblings. Layouts only change
+   track sizes and placement; panes are hidden, never unmounted or moved. */
+
+.shell {
+  --nav-w: 0px;
+  --list-w: 26.5rem;
+  display: grid;
+  height: 100dvh;
+  grid-template-areas: "nav list reader";
+  grid-template-columns: var(--nav-w) minmax(0, 1fr) 0;
+  grid-template-rows: minmax(0, 1fr);
+  background: var(--bg);
+}
+
+.shell.nav-on {
+  --nav-w: 15rem;
+}
+
+.pane {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.pane-nav {
+  grid-area: nav;
+  background: var(--bg);
+}
+
+.pane-list {
+  grid-area: list;
+  background: var(--surface);
+  container: list / inline-size;
+}
+
+.pane-reader {
+  grid-area: reader;
+  background: var(--bg);
+  container: reader / inline-size;
+}
+
+.pane-hidden {
+  visibility: hidden;
+  content-visibility: hidden;
+}
+
+.shell.reader-right {
+  grid-template-columns: var(--nav-w) minmax(20rem, var(--list-w)) minmax(0, 1fr);
+}
+
+.shell.preset-classic {
+  --nav-w: 14rem;
+}
+
+.shell.preset-classic.reader-right {
+  grid-template-columns: var(--nav-w) minmax(24rem, 1fr) minmax(0, 1fr);
+}
+
+.shell.reader-bottom {
+  grid-template-areas:
+    "nav list"
+    "nav reader";
+  grid-template-columns: var(--nav-w) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 2fr) minmax(0, 3fr);
+}
+
+.shell.reader-replace {
+  grid-template-areas: "nav main";
+  grid-template-columns: var(--nav-w) minmax(0, 1fr);
+}
+
+.shell.reader-replace .pane-list,
+.shell.reader-replace .pane-reader {
+  grid-area: main;
+}
+
+.shell.is-narrow {
+  grid-template-areas: "main";
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.shell.is-narrow .pane {
+  grid-area: main;
+}
+
+/* Bars */
+
+.bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  height: var(--bar-h);
+  padding: 0 0.625rem;
+}
+
+.bar-start,
+.bar-end {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  min-width: 0;
+}
+
+.bar-start {
+  flex: 1;
+}
+
+.bar-back {
+  padding-inline: 0.375rem 0.625rem;
+  gap: 0.125rem;
+}
+
+.back-label {
+  max-width: 12rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.list-title {
+  margin: 0 0.375rem;
+  font-size: var(--fs-sender);
+  line-height: var(--lh-row);
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.stable {
+  display: inline-grid;
+}
+
+.stable > span {
+  grid-area: 1 / 1;
+}
+
+.stable-ghost {
+  visibility: hidden;
+  font-weight: 600;
+}

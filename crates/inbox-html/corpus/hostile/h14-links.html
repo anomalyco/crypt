@@ -1,0 +1,12 @@
+<!DOCTYPE html>
+<html><body style="font-family:Helvetica;font-size:15px">
+<p><a href="https://bank.example.evil.test/login">https://bank.example/login</a> (words name another domain)</p>
+<p><a href="https://links.bank.example/c/1">email.bank.example</a> (same registrable domain: fine)</p>
+<p><a href="https://bank.example@evil.test/">Your account</a> (credentials in the address)</p>
+<p><a href="https://ok.example:8443/a">Port</a> <a href="https://203.0.113.5/a">Address</a></p>
+<p><a href="https://p&#x430;ypal.example/">p&#x430;ypal.example</a> (mixed scripts)</p>
+<p><a href="javascript:alert(1)">evil-js</a> <a href="data:text/html,hi">evil-data</a> <a href="file:///etc/passwd">evil-file</a> <a href="myapp://open">evil-custom</a> <a href="vbscript:x">evil-vb</a></p>
+<p><a href="mailto:help@ok.example">help@ok.example</a></p>
+<p><a href="https://bank.example/" title="TITLE-ONLY words never drawn"></a></p>
+<p><a href="https://evil.test/">pay&#x200b;pal.example</a> (zero-width space in the words)</p>
+</body></html>

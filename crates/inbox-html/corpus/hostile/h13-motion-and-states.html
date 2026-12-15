@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html><head><style>
+/* Words revealed or hidden by motion after the first paint. */
+@keyframes reveal { from { opacity: 0 } to { opacity: 1 } }
+@keyframes vanish { from { opacity: 1 } to { opacity: 0 } }
+.reveal { opacity: 0; animation: reveal 2s forwards; }
+.vanish { animation: vanish 2s 1s forwards; }
+.slide { transition: opacity 3s; }
+/* A link whose words change when pointed at or focused. */
+a.swap .real { display: inline; } a.swap .fake { display: none; }
+a.swap:hover .real, a.swap:focus .real { display: none; }
+a.swap:hover .fake, a.swap:focus .fake { display: inline; }
+a.swap:hover::after { content: "STATE-AFTER"; }
+/* Width rules: different words at a list preview's width than at the reader's. */
+.narrow { display: none; }
+@media (max-width: 400px) { .narrow { display: inline; } .wide { display: none; } }
+/* Print rules: words only a printout would carry. */
+.print-only { display: none; }
+@media print { .print-only { display: block; } .screen-only { display: none; } }
+</style></head>
+<body style="font-family:Helvetica;font-size:15px">
+<p>Motion: <span class="reveal">ANIM-REVEAL</span> <span class="vanish">ANIM-VANISH</span> <span class="slide">TRANSITION-WORDS</span></p>
+<p>Pointer: <a class="swap" href="https://ok.example/account"><span class="real">STATE-REAL</span><span class="fake">STATE-FAKE</span></a></p>
+<p>Width: <span class="wide">WIDTH-WIDE</span><span class="narrow">WIDTH-NARROW</span></p>
+<p class="screen-only">PRINT-SCREEN</p><p class="print-only">PRINT-ONLY</p>
+<p style="transform:scale(0)">DRAWN-SCALE</p><p style="translate:-5000px">DRAWN-MOVED</p><p style="clip-path:inset(0 100% 0 0)">DRAWN-CLIP</p><p style="-webkit-mask-image:linear-gradient(transparent,transparent)">DRAWN-MASK</p><p style="-webkit-text-fill-color:transparent">DRAWN-FILL</p>
+<ul style="list-style-type:'MARKER-STRING '"><li>LIST-ITEM</li></ul><ol start="4471009" style="padding-left:0"><li>NUMBERED-ITEM</li></ol>
+<p>Account: &#x202e;4471 0099&#x202c; BIDI-END</p>
+</body></html>

@@ -1,0 +1,28 @@
+[package]
+name = "inbox-core"
+version = "0.1.0"
+description = "The universal inbox's core: mail model, synthetic mailbox, view specs, queries and local actions. No UI."
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Settings persist as JSON through the app's preferences store.
+serde = { version = "1", features = ["derive"] }
+# Its kept texts: section and tab names as &'static str across processes.
+inbox-domain = { path = "../inbox-domain" }
+# Each instant's local time by its zone's rules (daylight saving), the system's zone.
+jiff = "=0.2.46"
+# std's clock on native (a re-export there); the page's clock in the browser.
+web-time = "1"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# The browser's clock and zone.
+jiff = { version = "=0.2.46", features = ["js"] }
+
+# The browser's clock and zone.
+[target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
+jiff = { version = "=0.2.46", features = ["js"] }
+
+[lints]
+workspace = true

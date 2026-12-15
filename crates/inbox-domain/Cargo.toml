@@ -1,0 +1,16 @@
+[package]
+name = "inbox-domain"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Already in the tree (url's); UTS 46 and punycode for the list's rules and the hosts asked.
+idna = "=1.1.0"
+# Already in the tree (reqwest's and blitz's): WHATWG URL parsing for web_target.
+url = "=2.5.9"
+serde = { version = "=1.0.229", features = ["derive"] }
+
+[lints]
+workspace = true

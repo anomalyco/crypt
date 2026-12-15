@@ -1,0 +1,27 @@
+// anoma.ly/crypt: static files only, on the work account's anoma.ly zone, next to anoma.ly/browse and anoma.ly/hex.
+// dist/ holds crypt/, so files map onto /crypt/ as they are. /crypt redirects to /crypt/, and unknown paths get
+// /crypt/404.html. Use `bun run deploy` for production or `bun run deploy:dev` for dev.anoma.ly/crypt.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "crypt-production-site",
+  "account_id": "15d29c8639fd3733b1b5486a2acfd968",
+  "compatibility_date": "2026-11-29",
+  "workers_dev": false,
+  "preview_urls": false,
+  "assets": { "directory": "dist", "html_handling": "auto-trailing-slash", "not_found_handling": "404-page" },
+  "routes": [
+    { "pattern": "anoma.ly/crypt", "zone_name": "anoma.ly" },
+    { "pattern": "anoma.ly/crypt/*", "zone_name": "anoma.ly" }
+  ],
+  "env": {
+    "dev": {
+      "name": "crypt-dev-site",
+      "workers_dev": false,
+      "preview_urls": false,
+      "routes": [
+        { "pattern": "dev.anoma.ly/crypt", "zone_name": "anoma.ly" },
+        { "pattern": "dev.anoma.ly/crypt/*", "zone_name": "anoma.ly" }
+      ]
+    }
+  }
+}

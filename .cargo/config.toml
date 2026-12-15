@@ -1,0 +1,5 @@
+# getrandom's browser backend (crypto.getRandomValues), which it takes only through this cfg; wasm
+# SIMD (every browser with WebGPU has it), which the CPU renderer's fills use; and an 8 MB stack:
+# mail's styles and layout recurse once per level of nesting.
+[target.wasm32-unknown-unknown]
+rustflags = ["--cfg", "getrandom_backend=\"wasm_js\"", "-C", "target-feature=+simd128", "-C", "link-arg=-zstack-size=8388608"]

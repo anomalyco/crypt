@@ -1,0 +1,1 @@
+{"events":[{"t":0.4,"type":"key","name":"j"},{"t":0.9,"type":"key","name":"k","cmd":true},{"t":1.25,"type":"type","text":"dark","every":0.04},{"t":1.51,"type":"key","name":"Enter"},{"t":3.6,"type":"key","name":"k","cmd":true},{"t":3.95,"type":"type","text":"light","every":0.04},{"t":4.25,"type":"key","name":"Enter"},{"t":6.2,"type":"mark","name":"end"}]}

@@ -1,0 +1,31 @@
+[package]
+name = "inbox-client"
+version = "0.1.0"
+description = "The engine's interface over the service's WebSocket: the desktop app and the web UI."
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+inbox-api = { path = "../inbox-api" }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+tokio = { version = "=1.54.1", default-features = false, features = ["sync"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+tokio = { version = "=1.54.1", features = ["rt", "time", "net", "macros"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "rustls-tls-native-roots"] }
+# Another server over wss, held to its key.
+inbox-mesh = { path = "../inbox-mesh" }
+ring = "0.17"
+rustls = { version = "=0.23.46", default-features = false, features = ["std", "ring"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["BinaryType", "CloseEvent", "Event", "Location", "MessageEvent", "Response", "WebSocket", "Window"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,386 @@
+[
+  {
+    "id": "01-cerberus-hybrid",
+    "file": "01-cerberus-hybrid.html",
+    "category": "table-newsletter",
+    "title": "Cerberus Hybrid responsive newsletter",
+    "source": "TedGoas/Cerberus (MIT)",
+    "bytes": 43254
+  },
+  {
+    "id": "02-cerberus-fluid",
+    "file": "02-cerberus-fluid.html",
+    "category": "table-newsletter",
+    "title": "Cerberus Fluid single-column newsletter",
+    "source": "TedGoas/Cerberus (MIT)",
+    "bytes": 22164
+  },
+  {
+    "id": "03-cerberus-responsive",
+    "file": "03-cerberus-responsive.html",
+    "category": "table-newsletter",
+    "title": "Cerberus Responsive + dark-mode newsletter",
+    "source": "TedGoas/Cerberus (MIT)",
+    "bytes": 34839
+  },
+  {
+    "id": "04-mjml-newsletter",
+    "file": "04-mjml-newsletter.html",
+    "category": "table-newsletter",
+    "title": "MJML-compiled multi-section newsletter",
+    "source": "Synthetic (MJML 4 compiled output pattern)",
+    "bytes": 23623
+  },
+  {
+    "id": "05-receipt-stripe",
+    "file": "05-receipt-stripe.html",
+    "category": "receipt",
+    "title": "SaaS payment receipt",
+    "source": "Synthetic (Stripe-style receipt layout)",
+    "bytes": 2248
+  },
+  {
+    "id": "06-receipt-ecommerce",
+    "file": "06-receipt-ecommerce.html",
+    "category": "receipt",
+    "title": "E-commerce order confirmation",
+    "source": "Synthetic (Shopify-style order email)",
+    "bytes": 4045
+  },
+  {
+    "id": "07-shipping-notice",
+    "file": "07-shipping-notice.html",
+    "category": "shipping",
+    "title": "Carrier shipping notice with table progress bar",
+    "source": "Synthetic (UPS/FedEx-style table progress bar)",
+    "bytes": 1872
+  },
+  {
+    "id": "08-github-pr-notification",
+    "file": "08-github-pr-notification.html",
+    "category": "code-notification",
+    "title": "Code-host PR review and diff",
+    "source": "Synthetic (GitHub PR notification style)",
+    "bytes": 2619
+  },
+  {
+    "id": "09-linear-issue-notification",
+    "file": "09-linear-issue-notification.html",
+    "category": "code-notification",
+    "title": "Issue tracker status & comment",
+    "source": "Synthetic (Linear-style notification)",
+    "bytes": 1887
+  },
+  {
+    "id": "10-calendar-invite",
+    "file": "10-calendar-invite.html",
+    "category": "calendar",
+    "title": "Calendar meeting invitation",
+    "source": "Synthetic (Google Calendar / iCal HTML invite)",
+    "bytes": 2931
+  },
+  {
+    "id": "11-bank-statement",
+    "file": "11-bank-statement.html",
+    "category": "statement",
+    "title": "Bank statement with colspan/rowspan table",
+    "source": "Synthetic (financial statement table)",
+    "bytes": 1998
+  },
+  {
+    "id": "12-utility-bill",
+    "file": "12-utility-bill.html",
+    "category": "statement",
+    "title": "Utility bill with table-cell bar chart",
+    "source": "Synthetic (utility usage report)",
+    "bytes": 2085
+  },
+  {
+    "id": "13-plain-reply-quoted",
+    "file": "13-plain-reply-quoted.html",
+    "category": "reply-quoted",
+    "title": "Gmail-style nested reply thread",
+    "source": "Synthetic (Gmail HTML reply markup)",
+    "bytes": 1631
+  },
+  {
+    "id": "14-outlook-reply-chain",
+    "file": "14-outlook-reply-chain.html",
+    "category": "reply-quoted",
+    "title": "Outlook-style reply with MsoNormal & font tags",
+    "source": "Synthetic (Outlook HTML reply markup)",
+    "bytes": 1392
+  },
+  {
+    "id": "15-marketing-heavy-inline",
+    "file": "15-marketing-heavy-inline.html",
+    "category": "marketing",
+    "title": "Heavy inline-CSS 3-column promo blast",
+    "source": "Synthetic (SaaS marketing campaign)",
+    "bytes": 3452
+  },
+  {
+    "id": "16-dark-mode-friendly",
+    "file": "16-dark-mode-friendly.html",
+    "category": "dark-mode",
+    "title": "Dark-mode media-query aware email",
+    "source": "Synthetic (prefers-color-scheme: dark)",
+    "bytes": 1480
+  },
+  {
+    "id": "17-dark-mode-hostile",
+    "file": "17-dark-mode-hostile.html",
+    "category": "dark-mode",
+    "title": "Dark-mode-hostile hardcoded colors",
+    "source": "Synthetic (real-world dark-mode trap)",
+    "bytes": 1262
+  },
+  {
+    "id": "18-rtl-arabic-mixed",
+    "file": "18-rtl-arabic-mixed.html",
+    "category": "rtl-bidi",
+    "title": "RTL Arabic email with mixed LTR tokens",
+    "source": "Synthetic (Arabic RTL + bidi)",
+    "bytes": 1979
+  },
+  {
+    "id": "19-rtl-hebrew-bidi",
+    "file": "19-rtl-hebrew-bidi.html",
+    "category": "rtl-bidi",
+    "title": "RTL Hebrew notification with English tokens",
+    "source": "Synthetic (Hebrew RTL + bidi)",
+    "bytes": 1270
+  },
+  {
+    "id": "20-long-digest",
+    "file": "20-long-digest.html",
+    "category": "long-digest",
+    "title": "Very long 42-item weekly digest (~85 KB)",
+    "source": "Synthetic (long newsletter stress test)",
+    "bytes": 89577
+  },
+  {
+    "id": "21-inline-images-cid-data",
+    "file": "21-inline-images-cid-data.html",
+    "category": "images-remote-inline",
+    "title": "Inline data:/SVG/cid: images + remote tracker",
+    "source": "Synthetic (mixed inline & remote media)",
+    "bytes": 21031
+  },
+  {
+    "id": "22-security-hostile",
+    "file": "22-security-hostile.html",
+    "category": "security-hostile",
+    "title": "Adversarial XSS/tracking/exfiltration test",
+    "source": "Synthetic (security verification suite)",
+    "bytes": 2304
+  },
+  {
+    "id": "23-cjk-multilingual",
+    "file": "23-cjk-multilingual.html",
+    "category": "multilingual-cjk",
+    "title": "Japanese / Korean / Chinese transactional notice",
+    "source": "Synthetic (CJK font & wrapping test)",
+    "bytes": 1663
+  },
+  {
+    "id": "24-legacy-html3-attrs",
+    "file": "24-legacy-html3-attrs.html",
+    "category": "legacy-html",
+    "title": "Legacy HTML 3.2/4 presentational tags & attrs",
+    "source": "Synthetic (legacy enterprise mailer)",
+    "bytes": 951
+  },
+  {
+    "id": "25-flexbox-modern-saas",
+    "file": "25-flexbox-modern-saas.html",
+    "category": "modern-css",
+    "title": "Modern Flexbox + CSS vars + shadows changelog",
+    "source": "Synthetic (modern Apple/Vercel-style mail)",
+    "bytes": 2326
+  },
+  {
+    "id": "26-malformed-broken-html",
+    "file": "26-malformed-broken-html.html",
+    "category": "malformed",
+    "title": "Broken tags, bad CSS, deep nesting, giant URL",
+    "source": "Synthetic (fuzz / real-world malformed mail)",
+    "bytes": 1770
+  },
+  {
+    "id": "27-repro-xhtml-style-leak",
+    "file": "27-repro-xhtml-style-leak.html",
+    "category": "repro-class1",
+    "title": "XHTML doctype without xmlns + <style> (Class 1 repro)",
+    "source": "Synthetic minimal reduction (Class 1)",
+    "bytes": 1288
+  },
+  {
+    "id": "28-repro-xhtml-collapsed-blocks",
+    "file": "28-repro-xhtml-collapsed-blocks.html",
+    "category": "repro-class2",
+    "title": "XHTML doctype without xmlns, collapsed blocks (Class 2 repro)",
+    "source": "Synthetic minimal reduction (Class 2)",
+    "bytes": 1354
+  },
+  {
+    "id": "29-repro-all-image-blocked",
+    "file": "29-repro-all-image-blocked.html",
+    "category": "repro-class3",
+    "title": "All-image email with tall blocked remote slices (Class 3 repro)",
+    "source": "Synthetic minimal reduction (Class 3)",
+    "bytes": 1642
+  },
+  {
+    "id": "30-repro-math-alnum-glyphs",
+    "file": "30-repro-math-alnum-glyphs.html",
+    "category": "repro-class4",
+    "title": "Unicode Mathematical Alphanumeric Symbols fallback (Class 4 repro)",
+    "source": "Synthetic minimal reduction (Class 4)",
+    "bytes": 527
+  },
+  {
+    "id": "31-repro-stacked-cells",
+    "file": "31-repro-stacked-cells.html",
+    "category": "repro",
+    "title": "Two-column rows a phone layout turns into blocks, and a cell turned into a table",
+    "source": "Synthetic (invented reduction of a real-mail failure class)",
+    "bytes": 1630
+  },
+  {
+    "id": "32-repro-fixed-width-design",
+    "file": "32-repro-fixed-width-design.html",
+    "category": "repro",
+    "title": "A fixed 640-pixel design and a data table that can't narrow (fit to the pane)",
+    "source": "Synthetic (invented reduction of a real-mail failure class)",
+    "bytes": 1453
+  },
+  {
+    "id": "33-repro-dark-marks",
+    "file": "33-repro-dark-marks.html",
+    "category": "repro",
+    "title": "Dark chart boxes, rules, list numbers, a text-fill heading and a white well (dark mode)",
+    "source": "Synthetic (invented reduction of a real-mail failure class)",
+    "bytes": 1581
+  },
+  {
+    "id": "34-repro-picture-places",
+    "file": "34-repro-picture-places.html",
+    "category": "repro",
+    "title": "Mostly pictures with only widths, numeric references and an unfilled description",
+    "source": "Synthetic (invented reduction of a real-mail failure class)",
+    "bytes": 971
+  },
+  {
+    "id": "35-repro-zero-width-table",
+    "file": "35-repro-zero-width-table.html",
+    "category": "repro",
+    "title": "A picture in a table set to width:0 beside text, in a right-to-left row",
+    "source": "Synthetic (invented reduction of a real-mail failure class)",
+    "bytes": 1593
+  },
+  {
+    "id": "36-repro-hidden-spacer-cell",
+    "file": "36-repro-hidden-spacer-cell.html",
+    "category": "repro",
+    "title": "Two card columns a phone layout stacks, with a hidden spacer cell between them",
+    "source": "Synthetic (invented reduction of a real-mail failure class)",
+    "bytes": 2068
+  },
+  {
+    "id": "37-repro-find-grounds",
+    "file": "37-repro-find-grounds.html",
+    "category": "repro",
+    "title": "Find's marks: accents and case, a word split over inline elements, hidden text, and white, dark, orange, yellow and pale grounds",
+    "source": "Synthetic (invented, for find in formatted mail)",
+    "bytes": 1167
+  },
+  {
+    "id": "38-repro-padded-inline-button",
+    "file": "38-repro-padded-inline-button.html",
+    "category": "repro",
+    "title": "A filled, padded inline link and span (a button and a badge), and two padded links left as they are",
+    "source": "Synthetic (invented reduction of a real-mail failure class)",
+    "bytes": 1123
+  },
+  {
+    "id": "39-repro-picture-link-names",
+    "file": "39-repro-picture-link-names.html",
+    "category": "repro",
+    "title": "Picture links with no description, a file name for one, a title, a real description, and a link whose text is a file name",
+    "source": "Synthetic (invented reduction of a real-mail failure class)",
+    "bytes": 673
+  },
+  {
+    "id": "40-repro-percent-height-in-cell",
+    "file": "40-repro-percent-height-in-cell.html",
+    "category": "repro",
+    "title": "An empty display:table at height:100% before a product's text in a builder's table-cell column: the text must stay above the picture that follows",
+    "source": "Synthetic (invented reduction of a real-mail failure class)",
+    "bytes": 1241
+  },
+  {
+    "id": "41-repro-dark-logos",
+    "file": "41-repro-dark-logos.html",
+    "category": "repro",
+    "title": "Dark logos on transparent grounds at the top (plated on the dark page), and a light logo, an opaque logo, a large picture and a footer logo that aren't",
+    "source": "Synthetic (invented; pictures generated)",
+    "bytes": 6812
+  },
+  {
+    "id": "42-repro-page-height",
+    "file": "42-repro-page-height.html",
+    "category": "repro",
+    "title": "html, body { height: 100% !important } around a height=100% table: the page is as tall as its content, not the layout viewport",
+    "source": "Synthetic (invented; reduced from public starter templates)",
+    "bytes": 1273
+  },
+  {
+    "id": "43-repro-media-width",
+    "file": "43-repro-media-width.html",
+    "category": "repro",
+    "title": "A 520 px design with max-width: 640px phone rules: side by side at its own width in a desktop pane, stacked at a phone's",
+    "source": "Synthetic (invented)",
+    "bytes": 1324
+  },
+  {
+    "id": "44-repro-bare-hex-colours",
+    "file": "44-repro-bare-hex-colours.html",
+    "category": "repro",
+    "title": "bgcolor and font color written without their # (bgcolor=\"2e7d32\"): read as hex, as browsers do",
+    "source": "Synthetic (invented)",
+    "bytes": 1100
+  },
+  {
+    "id": "45-repro-fixed-percent-cell",
+    "file": "45-repro-fixed-percent-cell.html",
+    "category": "repro",
+    "title": "A table-layout: fixed page table whose 100% cell has side padding: the padding stays inside, the card's right edge shows",
+    "source": "Synthetic (invented; reduced from public templates)",
+    "bytes": 1057
+  },
+  {
+    "id": "46-repro-dark-page-around-card",
+    "file": "46-repro-dark-page-around-card.html",
+    "category": "repro",
+    "title": "A white card on a dark page (the page goes) with footer words written straight on the page (it stays)",
+    "source": "Synthetic (invented)",
+    "bytes": 879
+  },
+  {
+    "id": "47-repro-table-narrower-than-cells",
+    "file": "47-repro-table-narrower-than-cells.html",
+    "category": "repro",
+    "title": "Tables given 300 px holding 400 px of content: a browser widens each to its cells, Blitz keeps 300, so the content spills right and centring uses the narrower width (open, section 13)",
+    "source": "Synthetic (invented)",
+    "bytes": 754
+  },
+  {
+    "id": "48-repro-double-break-reply",
+    "file": "48-repro-double-break-reply.html",
+    "category": "repro",
+    "title": "A reply written as one div split by <br><br> (Gmail, phone clients): every paragraph is drawn, copied and spoken (appearance 88)",
+    "source": "Synthetic (invented)",
+    "bytes": 434
+  }
+]

@@ -1,0 +1,95 @@
+name: CI
+on:
+  # Release calls this exact suite for each dev-branch release candidate.
+  push:
+    branches-ignore: [dev]
+    tags: ['**']
+  pull_request:
+  workflow_call:
+    inputs:
+      release-channel:
+        description: Keep a dev push from cancelling a check or stable cut's CI
+        type: string
+        default: ''
+      skip-cache:
+        description: Run release checks without restoring shared caches
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ inputs.release-channel }}
+  cancel-in-progress: true
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+defaults:
+  run:
+    shell: bash
+jobs:
+  native:
+    # Keep the check name `native (macos-15)` to match the dev branch required status check.
+    name: native (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: macos-15, os: blacksmith-6vcpu-macos-15}
+          - {name: windows-2025, os: windows-2025}
+          - {name: ubuntu-24.04, os: ubuntu-24.04}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: &checkout actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: ./.github/actions/toolchain
+        with: {cache: '${{ !inputs.skip-cache }}'}
+      - name: Check
+        run: cargo check --locked --workspace --all-targets --config 'profile.dev.package."*".opt-level=0'
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets --config 'profile.dev.package."*".opt-level=0'
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+      - name: Tests
+        run: |
+          prefix=()
+          if [[ "$RUNNER_OS" == Linux ]]; then prefix=(dbus-run-session -- xvfb-run -a); fi
+          "${prefix[@]}" cargo test --locked --workspace --config 'profile.dev.package."*".opt-level=0'
+      - name: Check migration on a disposable previous-revision profile
+        if: runner.os == 'macOS'
+        run: |
+          export CARGO_TARGET_DIR="$PWD/target"
+          previous="$RUNNER_TEMP/previous"
+          # The previous revision builds into a target directory of its own. Cargo names a
+          # workspace crate's output by its path inside the workspace, so in one shared directory
+          # the old revision's crates pass for this one's and the new build links against them.
+          previous_target="$RUNNER_TEMP/previous-target"
+          git worktree add --detach "$previous" "$(git rev-parse --verify HEAD^ || git rev-parse HEAD)"
+          profile="$RUNNER_TEMP/migration-fixture"
+          CARGO_TARGET_DIR="$previous_target" cargo run --locked --manifest-path "$previous/Cargo.toml" -p inboxctl \
+            --config 'profile.dev.package."*".opt-level=0' -- --profile "$profile" --fixture directory
+          # Opening a previously used fixture creates lazy tables that a just-created profile
+          # lacks. Do that with the old binary, before asking the new one to migrate its copy.
+          "$previous_target/debug/inboxctl" --profile "$profile" --fixture directory
+          cargo build --locked -p inboxctl --config 'profile.dev.package."*".opt-level=0'
+          PATH="/usr/bin:/bin:/usr/sbin:/sbin:$PATH" bash scripts/check-migration.sh "$profile" "$CARGO_TARGET_DIR/debug/inboxctl"
+      - name: Two-server suite (also run its ignored scenarios when merged)
+        if: runner.os == 'macOS'
+        run: |
+          cargo metadata --locked --no-deps --format-version 1 > "$RUNNER_TEMP/workspace.json"
+          if jq -e '.packages[] | select(.name == "inbox-server") | .targets[] |
+              select(.name == "mesh" and (.kind | index("test")))' "$RUNNER_TEMP/workspace.json" >/dev/null; then
+            cargo test --locked -p inbox-server --test mesh --config 'profile.dev.package."*".opt-level=0' -- --ignored
+          fi
+  wasm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: *checkout
+        with: {persist-credentials: false}
+      - run: rustup target add wasm32-unknown-unknown
+      - if: ${{ !inputs.skip-cache }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with: {shared-key: wasm}
+      - run: cargo check --locked -p inbox-web --target wasm32-unknown-unknown --config 'profile.dev.package."*".opt-level=0'

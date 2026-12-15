@@ -1,0 +1,141 @@
+/* Plainspoken tokens. Root classes only reassign variables; component rules
+   read them and never use attribute selectors. */
+
+:root {
+  color-scheme: light;
+  --bg: #f2f4f6;
+  --surface: #fdfdfe;
+  --surface-alt: #e7eaed;
+  --zebra: #f6f8fa;
+  --border: #d8dbdf;
+  --control-border: #848a90;
+  --text: #191d23;
+  --text-secondary: #50565d;
+  --text-tertiary: #5e646b;
+  --accent: #1a68bf;
+  --on-accent: #ffffff;
+  --on-accent-secondary: #deedff;
+  --selection: #daeafe;
+  --focus-ring: #1a68bf;
+  --danger: #c22826;
+  --on-danger: #ffffff;
+  --success: #21763c;
+  --warning: #975c16;
+  --flag: #be6517;
+  --overlay-shadow: 0 16px 40px rgb(15 20 28 / 0.16), 0 2px 8px rgb(15 20 28 / 0.08);
+
+  /* Increased contrast turns these on. */
+  --hairline: transparent;
+  --card-outline: transparent;
+  --selection-outline: transparent;
+
+  --r-control: 8px;
+  --r-row: 6px;
+  --r-container: 12px;
+  --r-chip: 4px;
+
+  --font-ui: system-ui, -apple-system, "Segoe UI Variable Text", "Segoe UI", sans-serif;
+  --font-serif: "Iowan Old Style", "Palatino Linotype", Georgia, serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+
+  /* Type roles in rem, so OS and browser text size scale them. */
+  --fs-sender: 0.875rem;
+  --fs-subject: 0.875rem;
+  --fs-snippet: 0.8125rem;
+  --fs-meta: 0.75rem;
+  --fs-section: 0.8125rem;
+  --fs-title: 1.25rem;
+  --fs-body: 0.9375rem;
+  --fs-button: 0.8125rem;
+  --lh-row: 1.125rem;
+  --lh-meta: 1rem;
+  --lh-title: 1.625rem;
+  --lh-body: 1.4375rem;
+  --lh-button: 1rem;
+
+  --w-sender: 500;
+  --w-sender-unread: 700;
+  --w-subject: 400;
+  --w-subject-unread: 600;
+  --w-meta: 500;
+  --w-meta-unread: 600;
+
+  /* Fixed row heights per density, written in px by the app so the list
+     virtualiser and CSS agree. These are the 16 px defaults. */
+  --row-1: 40px;
+  --row-2: 56px;
+  --row-3: 76px;
+
+  --control-h: 2rem;
+  --bar-h: 3.25rem;
+  --inset: 6px;
+
+  --dur-collapse: 160ms;
+  --dur-pop: 120ms;
+  --pop-scale: 0.98;
+  --dur-chevron: 120ms;
+}
+
+:root.theme-dark {
+  color-scheme: dark;
+  --bg: #121416;
+  --surface: #1a1c1f;
+  --surface-alt: #26292d;
+  --zebra: #1e2124;
+  --border: #2d3135;
+  --control-border: #646970;
+  --text: #e9ebee;
+  --text-secondary: #b2b8bf;
+  --text-tertiary: #9a9fa6;
+  --accent: #619eea;
+  --on-accent: #0e141d;
+  --on-accent-secondary: #182230;
+  --selection: #21344c;
+  --focus-ring: #619eea;
+  --danger: #f17871;
+  --on-danger: #0e141d;
+  --success: #69c27e;
+  --warning: #e6b55d;
+  --flag: #f19a4b;
+  --overlay-shadow: 0 16px 40px rgb(0 0 0 / 0.5), 0 0 0 1px #2d3135;
+}
+
+:root.contrast-more {
+  --text-tertiary: var(--text-secondary);
+  --hairline: var(--border);
+  --card-outline: var(--control-border);
+  --selection-outline: var(--accent);
+}
+
+:root.density-compact {
+  --pad-1: 0.4375rem;
+  --pad-2: 0.375rem;
+  --pad-3: 0.3125rem;
+  --line-gap: 0rem;
+  --pad-x: 0.75rem;
+}
+
+:root.density-default {
+  --pad-1: 0.6875rem;
+  --pad-2: 0.5625rem;
+  --pad-3: 0.5625rem;
+  --line-gap: 0.125rem;
+  --pad-x: 0.875rem;
+}
+
+:root.density-roomy {
+  --pad-1: 0.9375rem;
+  --pad-2: 0.875rem;
+  --pad-3: 0.8125rem;
+  --line-gap: 0.25rem;
+  --pad-x: 1rem;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --dur-collapse: 0ms;
+    --dur-pop: 80ms;
+    --pop-scale: 1;
+    --dur-chevron: 0ms;
+  }
+}

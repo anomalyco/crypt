@@ -1,0 +1,21 @@
+<!doctype html>
+<html><head><meta charset="utf-8"></head>
+<body style="margin:0;background:#fafafa;font-family:Arial,sans-serif">
+<!-- Invented reduction: a two-column row (picture right, text left, the builder's dir="rtl"
+     trick) whose picture sits in a table set to width:0 so it shrinks around the picture. A
+     browser makes that table as wide as the picture; Blitz took the zero and the picture spilled
+     past the design's right edge. -->
+<table width="600" align="center" cellpadding="0" cellspacing="0" style="background:#ffffff"><tr><td style="padding:40px">
+<table width="100%" cellpadding="0" cellspacing="0" dir="rtl" style="direction:rtl"><tr>
+<td align="left" valign="top" style="width:50%"><table style="width:0" cellpadding="0" cellspacing="0"><tr><td>
+<img src="https://example.test/kit.png" width="240" height="240" alt="Design kit preview" style="display:block;height:240px;max-height:100%;width:auto;border-radius:20px">
+</td></tr></table></td>
+<td style="padding-right:10px;padding-left:10px"></td>
+<td align="left" valign="top" dir="ltr" style="width:50%">
+<p style="margin:0 0 10px;font:700 20px Arial,sans-serif;color:#000000">Your seasonal kit is ready</p>
+<p style="margin:0 0 20px;font:16px/1.3 Arial,sans-serif;color:#596080">Banners, ads and emails for the holidays, ready to use in every size.</p>
+<a href="https://example.test/kit" style="display:inline-block;padding:6px 12px;border:1px solid #13a4ec;border-radius:40px;color:#000000;text-decoration:none;font:14px Arial,sans-serif">Get the kit</a>
+</td>
+</tr></table>
+</td></tr></table>
+</body></html>

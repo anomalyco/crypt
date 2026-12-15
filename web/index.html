@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Inbox</title>
+    <script>
+      // Apply the stored appearance before first paint so dark mode never flashes light.
+      (function () {
+        var appearance = "system";
+        try {
+          var prefs = JSON.parse(localStorage.getItem("inbox.prefs") || "null");
+          if (prefs && prefs.appearance) appearance = prefs.appearance;
+        } catch (e) {}
+        var dark = appearance === "dark" || (appearance === "system" && matchMedia("(prefers-color-scheme: dark)").matches);
+        document.documentElement.className = (dark ? "theme-dark" : "theme-light") + " density-default";
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

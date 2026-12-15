@@ -1,0 +1,46 @@
+[package]
+name = "inbox-html"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+anyrender = "0.15"
+anyrender_vello_cpu = "0.19"
+blitz-html = "0.3.0-beta.5"
+blitz-paint = "0.3.0-beta.5"
+blitz-traits = "0.3.0-beta.5"
+data-url = "0.3"
+fontique = "0.13"
+# The public suffix list and the one web rule (registrable domains, web_target), shared with the
+# engine and the store.
+inbox-domain = { path = "../inbox-domain" }
+markup5ever = "0.40"
+parley = "0.13"
+peniko = "0.6.1"
+# std's Instant on native (a re-export there); the page's clock in the browser.
+web-time = "1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+anyrender_vello_cpu = { version = "0.19", features = ["multithreading"] }
+blitz-dom = { version = "0.3.0-beta.5", features = ["svg", "system-fonts", "accessibility", "complex-scripts", "text-transform-icu", "floats"] }
+# fontconfig-dlopen: Rune's fontique 0.12 turns on yeslogic-fontconfig-sys's dlopen, which
+# removes the linked functions 0.13 imports without this feature (E0432 on Linux).
+fontique = { version = "0.13", features = ["fontconfig-dlopen"] }
+
+# The browser: no system fonts (the host hands faces in, `set_fonts`), no threads, and no word
+# dictionaries (4 MB: Thai, Lao, Khmer and Burmese lines break between phrases only).
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+blitz-dom = { version = "0.3.0-beta.5", default-features = false, features = ["svg", "woff", "accessibility", "custom-widget", "text-transform-icu", "floats"] }
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+web-sys = { version = "0.3", features = ["Window"] }
+
+[dev-dependencies]
+png = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints]
+workspace = true
