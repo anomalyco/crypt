@@ -125,7 +125,7 @@ try {
             ForEach-Object { $_.Matches[0].Groups[1].Value.Trim() } |
             Sort-Object -Unique)
         $mingw = @($dlls | Where-Object { $_ -match '(?i)^(libgcc|libstdc|libwinpthread|msys|mingwm|zlib1|libssp|libc\+\+)' })
-        if ($mingw.Count -gt 0) { throw "Zero-MinGW gate failed for $exe: $($mingw -join ', ')" }
+        if ($mingw.Count -gt 0) { throw "Zero-MinGW gate failed for $($exe): $($mingw -join ', ')" }
         Write-Host ("Verified {0}: {1} bytes, {2} DLLs: {3}" -f (Split-Path -Leaf $exe), $b.Length, $dlls.Count, ($dlls -join ', '))
     }
 

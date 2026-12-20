@@ -49,7 +49,7 @@ try {
 
     $zip = Join-Path $OutDir 'Crypt-windows-x64.zip'
     if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
-    & tar.exe -a -c -f $zip -C $pkgDir .
+    & "$env:SystemRoot\System32\tar.exe" -a -c -f $zip -C $pkgDir .
     if ($LASTEXITCODE -ne 0) { throw "tar.exe zip creation failed ($LASTEXITCODE)" }
 
     $setup = Join-Path $OutDir 'Crypt-windows-x64-setup.exe'
